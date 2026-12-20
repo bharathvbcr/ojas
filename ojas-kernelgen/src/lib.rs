@@ -14,6 +14,7 @@ pub mod emit_cuda;
 pub mod emit_msl;
 pub mod emit_rust;
 pub mod emit_wgsl;
+mod ftz;
 /// Generated Rust host-mirror kernels emitted by [`emit_rust()`] for bit-exact validation.
 #[rustfmt::skip]
 pub mod generated_host;
@@ -1297,6 +1298,268 @@ mod tests {
         assert!(
             !cuda.contains("float chk = (float)loss_d"),
             "CUDA stage-1 BCE-opts reduction must not prematurely narrow double term to float"
+        );
+    }
+
+    const FLUSH_CALL: &str = "gen_flush_subnormal(";
+
+    /// The `f32` storage bindings every generated WGSL kernel shares.
+    const WGSL_F32_BUFFERS: [&str; 8] = ["x0", "x1", "x2", "x3", "x4", "x5", "y0", "y1"];
+
+    /// Text of the top-level function whose definition starts with
+    /// `signature`, through its closing brace.
+    fn fn_text<'a>(src: &'a str, signature: &str) -> &'a str {
+        let start = src
+            .find(signature)
+            .unwrap_or_else(|| panic!("no `{signature}` in the generated source"));
+        let len = src[start..]
+            .find("\n}\n")
+            .unwrap_or_else(|| panic!("`{signature}` has no closing brace"));
+        &src[start..start + len + 2]
+    }
+
+    fn is_ident_byte(b: u8) -> bool {
+        b.is_ascii_alphanumeric() || b == b'_'
+    }
+
+    /// Every access to one of the `f32` buffers `names` in `body` that does
+    /// not go through the flush helper (a load must be the helper's argument,
+    /// a store's right-hand side must be a helper call), and how many
+    /// accesses were examined.
+    fn unflushed_accesses(body: &str, names: &[&str]) -> (usize, Vec<String>) {
+        let bytes = body.as_bytes();
+        let mut examined = 0usize;
+        let mut bad = Vec::new();
+        for name in names {
+            let pat = format!("{name}[");
+            let mut from = 0;
+            while let Some(off) = body[from..].find(&pat) {
+                let at = from + off;
+                from = at + pat.len();
+                if at > 0 && is_ident_byte(bytes[at - 1]) {
+                    continue;
+                }
+                let line_start = body[..at].rfind('\n').map_or(0, |p| p + 1);
+                if body[line_start..at].contains("//") {
+                    continue; // inside a comment
+                }
+                examined += 1;
+                let mut depth = 0usize;
+                let mut close = at + name.len();
+                for (k, &b) in bytes.iter().enumerate().skip(at + name.len()) {
+                    match b {
+                        b'[' => depth += 1,
+                        b']' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                close = k;
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let access = &body[at..=close];
+                if body[..at].ends_with(FLUSH_CALL) {
+                    continue;
+                }
+                let rest = body[close + 1..].trim_start();
+                if let Some(rhs) = rest.strip_prefix('=') {
+                    if !rhs.starts_with('=') {
+                        if rhs.trim_start().starts_with(FLUSH_CALL) {
+                            continue;
+                        }
+                        let line_end = rhs.find('\n').unwrap_or(rhs.len());
+                        bad.push(format!("store {access} ={}", &rhs[..line_end]));
+                        continue;
+                    }
+                }
+                let line_end = body[at..].find('\n').map_or(body.len(), |p| at + p);
+                bad.push(format!(
+                    "load {access} in `{}`",
+                    body[line_start..line_end].trim()
+                ));
+            }
+        }
+        (examined, bad)
+    }
+
+    /// `(kernel name, f32 device buffer names, body)` for every MSL kernel.
+    fn msl_kernels(msl: &str) -> Vec<MslKernel> {
+        let declared = |header: &str, decls: &[&str]| -> Vec<String> {
+            let mut names = Vec::new();
+            for decl in decls {
+                for (at, _) in header.match_indices(decl) {
+                    let ident: String = header[at + decl.len()..]
+                        .bytes()
+                        .take_while(|&b| is_ident_byte(b))
+                        .map(char::from)
+                        .collect();
+                    names.push(ident);
+                }
+            }
+            names
+        };
+        let mut kernels = Vec::new();
+        let starts: Vec<usize> = msl.match_indices("kernel void ").map(|(i, _)| i).collect();
+        for (k, &start) in starts.iter().enumerate() {
+            let end = starts.get(k + 1).copied().unwrap_or(msl.len());
+            let chunk = &msl[start..end];
+            let name_end = chunk.find('(').expect("kernel parameter list");
+            let body_start = chunk.find("\n{").expect("kernel body");
+            let header = &chunk[..body_start];
+            kernels.push(MslKernel {
+                name: chunk["kernel void ".len()..name_end].to_string(),
+                floats: declared(header, &["device const float *", "device float *"]),
+                others: declared(
+                    header,
+                    &[
+                        "device const GenWideFloat *",
+                        "device GenWideFloat *",
+                        "device const uint *",
+                        "device uint *",
+                    ],
+                ),
+                body: chunk[body_start..].to_string(),
+            });
+        }
+        kernels
+    }
+
+    /// One generated MSL kernel: its name, its `f32` device buffers, its
+    /// other (`GenWideFloat`, `uint`) device buffers, and its body.
+    struct MslKernel {
+        name: String,
+        floats: Vec<String>,
+        others: Vec<String>,
+        body: String,
+    }
+
+    #[test]
+    fn generated_msl_and_wgsl_flush_subnormals_explicitly() {
+        let msl = generate_msl();
+        let wgsl = generate_wgsl();
+
+        // One shared helper per language, the bit-level flush from
+        // `ojas-kernels/src/wgsl/quant.wgsl`: no float multiply.
+        for (lang, src, signature, bits) in [
+            (
+                "MSL",
+                &msl,
+                "inline float gen_flush_subnormal(float x)",
+                "as_type<float>(w & 0x80000000u)",
+            ),
+            (
+                "WGSL",
+                &wgsl,
+                "fn gen_flush_subnormal(x: f32) -> f32",
+                "bitcast<f32>(w & 0x80000000u)",
+            ),
+        ] {
+            assert_eq!(
+                src.matches(signature).count(),
+                1,
+                "{lang}: the flush helper must be defined exactly once"
+            );
+            let helper = fn_text(src, signature);
+            assert!(
+                helper.contains("(w & 0x7f800000u) == 0u") && helper.contains(bits),
+                "{lang}: the helper must map a zero exponent field to the signed zero from the bits:\n{helper}"
+            );
+            assert!(
+                !helper.contains(" * "),
+                "{lang}: the helper must not multiply:\n{helper}"
+            );
+        }
+
+        // The wide-float helpers: one path, no float-multiply subnormal branch.
+        for (lang, src, normalize, to_f32) in [
+            (
+                "MSL",
+                &msl,
+                "inline GenWideFloat gen_wide_normalize(",
+                "inline float gen_wide_to_f32(",
+            ),
+            (
+                "WGSL",
+                &wgsl,
+                "fn gen_wide_normalize(",
+                "fn gen_wide_to_f32(",
+            ),
+        ] {
+            let body = fn_text(src, normalize);
+            assert!(
+                body.contains(FLUSH_CALL),
+                "{lang}: gen_wide_normalize must flush its input:\n{body}"
+            );
+            assert!(
+                !body.contains("16777216"),
+                "{lang}: gen_wide_normalize still rescales subnormals by 2^24:\n{body}"
+            );
+            let body = fn_text(src, to_f32);
+            assert!(
+                !body.contains("0x00800000u") && !body.contains("-150"),
+                "{lang}: gen_wide_to_f32 still builds subnormal results:\n{body}"
+            );
+        }
+
+        // Every f32 load from, and store to, a device buffer is flushed.
+        let bindings_end = wgsl.find("const GEN_CHUNK").expect("WGSL binding block");
+        let (examined, bad) = unflushed_accesses(&wgsl[bindings_end..], &WGSL_F32_BUFFERS);
+        assert!(
+            examined >= 100,
+            "WGSL: only {examined} f32 buffer accesses found"
+        );
+        assert!(
+            bad.is_empty(),
+            "WGSL f32 buffer accesses without the flush:\n{}",
+            bad.join("\n")
+        );
+        // ...and no wide-float or u32 buffer is passed through it.
+        let (others, not_flushed) =
+            unflushed_accesses(&wgsl[bindings_end..], &["wx0", "wy0", "uy0", "u0"]);
+        assert!(
+            others > 0,
+            "WGSL: no wide-float or u32 buffer accesses found"
+        );
+        assert_eq!(
+            not_flushed.len(),
+            others,
+            "WGSL: a wide-float or u32 buffer access goes through the f32 flush"
+        );
+
+        let kernels = msl_kernels(&msl);
+        assert!(
+            kernels.len() >= 45,
+            "expected every MSL kernel, found {}",
+            kernels.len()
+        );
+        let mut examined = 0usize;
+        let mut bad = Vec::new();
+        for kernel in &kernels {
+            let names: Vec<&str> = kernel.floats.iter().map(String::as_str).collect();
+            let (n, accesses) = unflushed_accesses(&kernel.body, &names);
+            examined += n;
+            for access in accesses {
+                bad.push(format!("{}: {access}", kernel.name));
+            }
+            let names: Vec<&str> = kernel.others.iter().map(String::as_str).collect();
+            let (n, not_flushed) = unflushed_accesses(&kernel.body, &names);
+            assert_eq!(
+                not_flushed.len(),
+                n,
+                "{}: a wide-float or uint buffer access goes through the f32 flush",
+                kernel.name
+            );
+        }
+        assert!(
+            examined >= 100,
+            "MSL: only {examined} f32 buffer accesses found"
+        );
+        assert!(
+            bad.is_empty(),
+            "MSL f32 buffer accesses without the flush:\n{}",
+            bad.join("\n")
         );
     }
 }

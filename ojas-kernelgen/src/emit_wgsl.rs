@@ -7,9 +7,13 @@
 //! - `@workgroup_size(256, 1, 1)` with folded 2D grid (`flat_group(wg, nwg)`) and tail guard
 //!   before any buffer access.
 //! - Bit-exact 64-bit SplitMix64 counter RNG emulated with `vec2<u32>` (`lo`, `hi`).
+//! - Flushes subnormal `f32` loads and stores explicitly through the shared
+//!   `gen_flush_subnormal` helper (`crate::ftz`), whether or not the adapter flushes.
 
 use std::collections::HashMap;
 use std::fmt::Write;
+
+use crate::ftz::{flush, flush_subnormal_fn, Lang};
 
 use crate::ir::{
     infer_expr_type, validate_spec, BinaryOp, Expr, KernelKind, KernelSpec, ScalarType,
@@ -121,24 +125,24 @@ pub fn emit_wgsl(specs: &[KernelSpec]) -> String {
              let top24 = z.y >> 8u;\n\
              return f32(top24) / 16777216.0;\n\
          }\n\
-         \n\
-         // Extended-range float: value = m * 2^e, with |m| in [1, 2) for finite non-zero values.\n\
+         \n",
+    );
+    out.push_str(&flush_subnormal_fn(Lang::Wgsl));
+    out.push_str(
+        "// Extended-range float: value = m * 2^e, with |m| in [1, 2) for finite non-zero values.\n\
          struct GenWideFloat {\n\
              m: f32,\n\
              e: i32,\n\
          }\n\
          \n\
-         fn gen_wide_normalize(m: f32, e: i32) -> GenWideFloat {\n\
+         // A subnormal m is flushed to the zero of its sign first, so a zero exponent field\n\
+         // is always a zero here.\n\
+         fn gen_wide_normalize(m_in: f32, e: i32) -> GenWideFloat {\n\
+             let m = gen_flush_subnormal(m_in);\n\
              let u = bitcast<u32>(m);\n\
              let exp_bits = u & 0x7f800000u;\n\
-             if (exp_bits == 0x7f800000u || (u & 0x7fffffffu) == 0u) {\n\
+             if (exp_bits == 0x7f800000u || exp_bits == 0u) {\n\
                  return GenWideFloat(m, 0);\n\
-             }\n\
-             if (exp_bits == 0u) {\n\
-                 let u2 = bitcast<u32>(m * 16777216.0);\n\
-                 let de = i32((u2 >> 23u) & 0xffu) - 127 - 24;\n\
-                 let mn = bitcast<f32>((u2 & 0x807fffffu) | 0x3f800000u);\n\
-                 return GenWideFloat(mn, e + de);\n\
              }\n\
              let de = i32((u >> 23u) & 0xffu) - 127;\n\
              let mn = bitcast<f32>((u & 0x807fffffu) | 0x3f800000u);\n\
@@ -212,11 +216,7 @@ pub fn emit_wgsl(specs: &[KernelSpec]) -> String {
                  let biased = u32(a.e + 127) << 23u;\n\
                  return bitcast<f32>((u & 0x807fffffu) | biased);\n\
              }\n\
-             if (a.e >= -150) {\n\
-                 let shift = a.e + 126;\n\
-                 let scaled = bitcast<f32>((u & 0x807fffffu) | (u32(127 + shift) << 23u));\n\
-                 return scaled * bitcast<f32>(0x00800000u);\n\
-             }\n\
+             // Below the normal range the f32 result would be subnormal: flush to signed zero.\n\
              return bitcast<f32>(sign_bit);\n\
          }\n\
          \n\
@@ -328,7 +328,7 @@ pub fn emit_wgsl(specs: &[KernelSpec]) -> String {
                          out_v = gen_wide_to_f32(gen_wide_div(total, gen_wide_from_u32(denom)));\n\
                      }\n\
                      report(out_v);\n\
-                     y0[0] = out_v;\n\
+                     y0[0] = gen_flush_subnormal(out_v);\n\
                  }\n\
              }\n\n",
         );
@@ -360,7 +360,7 @@ pub fn emit_wgsl(specs: &[KernelSpec]) -> String {
                          }\n\
                      }\n\
                      report(res);\n\
-                     y0[0] = res;\n\
+                     y0[0] = gen_flush_subnormal(res);\n\
                  }\n\
              }\n\n\
              // Stage 1 active-element count for masked BCE backward Mean (exact u32).\n\
@@ -375,7 +375,7 @@ pub fn emit_wgsl(specs: &[KernelSpec]) -> String {
                  for (var j = 0u; j < GEN_CHUNK / 256u; j = j + 1u) {\n\
                      let i = start + j * 256u + lid.x;\n\
                      if (i < n) {\n\
-                         let mv = x0[i];\n\
+                         let mv = gen_flush_subnormal(x0[i]);\n\
                          if (nonfinite(mv)) {\n\
                              raise();\n\
                          } else {\n\
@@ -403,7 +403,7 @@ pub fn emit_wgsl(specs: &[KernelSpec]) -> String {
                  if (lid.x == 0u) {\n\
                      var g = 1.0;\n\
                      if (has_grad != 0u) {\n\
-                         g = x1[0];\n\
+                         g = gen_flush_subnormal(x1[0]);\n\
                          report(g);\n\
                      }\n\
                      var res = gen_nan();\n\
@@ -411,7 +411,7 @@ pub fn emit_wgsl(specs: &[KernelSpec]) -> String {
                          res = gen_wide_to_f32(gen_wide_div(gen_wide_from_f32(g), gen_wide_from_u32(total)));\n\
                      }\n\
                      report(res);\n\
-                     y0[0] = res;\n\
+                     y0[0] = gen_flush_subnormal(res);\n\
                  }\n\
              }\n",
         );
@@ -431,8 +431,8 @@ pub fn emit_wgsl(specs: &[KernelSpec]) -> String {
                  for (var j = 0u; j < GEN_CHUNK / 256u; j = j + 1u) {\n\
                      let i = start + j * 256u + lid.x;\n\
                      if (i < n) {\n\
-                         let p = x0[i];\n\
-                         let t = x1[i];\n\
+                         let p = gen_flush_subnormal(x0[i]);\n\
+                         let t = gen_flush_subnormal(x1[i]);\n\
                          report(p);\n\
                          report(t);\n\
                          if (!nonfinite(p) && !nonfinite(t)) {\n\
@@ -442,7 +442,7 @@ pub fn emit_wgsl(specs: &[KernelSpec]) -> String {
                  }\n\
                  let peak = tree_max(lid.x, m_acc);\n\
                  if (lid.x == 0u) {\n\
-                     y0[group] = peak;\n\
+                     y0[group] = gen_flush_subnormal(peak);\n\
                  }\n\
              }\n\
              \n\
@@ -453,11 +453,11 @@ pub fn emit_wgsl(specs: &[KernelSpec]) -> String {
                  let count = pw(0u);\n\
                  var m_acc = 0.0;\n\
                  for (var j = lid.x; j < count; j = j + 256u) {\n\
-                     m_acc = max(m_acc, x0[j]);\n\
+                     m_acc = max(m_acc, gen_flush_subnormal(x0[j]));\n\
                  }\n\
                  let peak = tree_max(lid.x, m_acc);\n\
                  if (lid.x == 0u) {\n\
-                     y0[0] = peak;\n\
+                     y0[0] = gen_flush_subnormal(peak);\n\
                  }\n\
              }\n\
              \n\
@@ -469,11 +469,11 @@ pub fn emit_wgsl(specs: &[KernelSpec]) -> String {
                  let count = pw(0u);\n\
                  var acc = 0.0;\n\
                  for (var j = lid.x; j < count; j = j + 256u) {\n\
-                     acc = acc + x0[j];\n\
+                     acc = acc + gen_flush_subnormal(x0[j]);\n\
                  }\n\
                  let total = tree_sum(lid.x, acc);\n\
                  if (lid.x == 0u) {\n\
-                     let m = x1[0];\n\
+                     let m = gen_flush_subnormal(x1[0]);\n\
                      var res = 0.0;\n\
                      if (m > 0.0) {\n\
                          let mean = total / pf(1u);\n\
@@ -496,7 +496,7 @@ pub fn emit_wgsl(specs: &[KernelSpec]) -> String {
                          }\n\
                      }\n\
                      report(res);\n\
-                     y0[0] = res;\n\
+                     y0[0] = gen_flush_subnormal(res);\n\
                  }\n\
              }\n",
         );
@@ -519,21 +519,21 @@ fn emit_log_softmax_fwd_wgsl(out: &mut String, spec: &KernelSpec) {
              let base = row * cols;\n\
              var local_max = -3.40282347e+38;\n\
              for (var c = lid.x; c < cols; c = c + 256u) {{\n\
-                 let v = x0[base + c];\n\
+                 let v = gen_flush_subnormal(x0[base + c]);\n\
                  report(v);\n\
                  local_max = max(local_max, v);\n\
              }}\n\
              let peak = tree_max(lid.x, local_max);\n\
              var local_sum = 0.0;\n\
              for (var c = lid.x; c < cols; c = c + 256u) {{\n\
-                 local_sum = local_sum + exp(x0[base + c] - peak);\n\
+                 local_sum = local_sum + exp(gen_flush_subnormal(x0[base + c]) - peak);\n\
              }}\n\
              let sum_exp = tree_sum(lid.x, local_sum);\n\
              let lse = peak + log(sum_exp);\n\
              for (var c = lid.x; c < cols; c = c + 256u) {{\n\
-                 let res = x0[base + c] - lse;\n\
+                 let res = gen_flush_subnormal(x0[base + c]) - lse;\n\
                  report(res);\n\
-                 y0[base + c] = res;\n\
+                 y0[base + c] = gen_flush_subnormal(res);\n\
              }}\n\
          }}\n",
         spec.kernel_name
@@ -555,17 +555,17 @@ fn emit_log_softmax_bwd_wgsl(out: &mut String, spec: &KernelSpec) {
              let base = row * cols;\n\
              var local_sum = 0.0;\n\
              for (var c = lid.x; c < cols; c = c + 256u) {{\n\
-                 let yv = x0[base + c];\n\
-                 let gv = x1[base + c];\n\
+                 let yv = gen_flush_subnormal(x0[base + c]);\n\
+                 let gv = gen_flush_subnormal(x1[base + c]);\n\
                  report(yv);\n\
                  report(gv);\n\
                  local_sum = local_sum + gv;\n\
              }}\n\
              let sum_g = tree_sum(lid.x, local_sum);\n\
              for (var c = lid.x; c < cols; c = c + 256u) {{\n\
-                 let res = x1[base + c] - exp(x0[base + c]) * sum_g;\n\
+                 let res = gen_flush_subnormal(x1[base + c]) - exp(gen_flush_subnormal(x0[base + c])) * sum_g;\n\
                  report(res);\n\
-                 y0[base + c] = res;\n\
+                 y0[base + c] = gen_flush_subnormal(res);\n\
              }}\n\
          }}\n",
         spec.kernel_name
@@ -600,7 +600,7 @@ fn emit_nll_loss_fwd_wgsl(out: &mut String, spec: &KernelSpec) {
                          if (t >= cols) {{\n\
                              report(gen_nan());\n\
                          }} else {{\n\
-                             let lp = x0[r * cols + t];\n\
+                             let lp = gen_flush_subnormal(x0[r * cols + t]);\n\
                              report(lp);\n\
                              acc = gen_wide_sub(acc, gen_wide_from_f32(lp));\n\
                          }}\n\
@@ -632,7 +632,7 @@ fn emit_nll_loss_bwd_wgsl(out: &mut String, spec: &KernelSpec) {
              let has_ignore = pw(2u);\n\
              let ignore_idx = pw(3u);\n\
              let scale = pf(4u);\n\
-             let lp = x0[i];\n\
+             let lp = gen_flush_subnormal(x0[i]);\n\
              report(lp);\n\
              let r = i / cols;\n\
              let c = i - r * cols;\n\
@@ -646,7 +646,7 @@ fn emit_nll_loss_bwd_wgsl(out: &mut String, spec: &KernelSpec) {
                  }}\n\
              }}\n\
              report(res);\n\
-             y0[i] = res;\n\
+             y0[i] = gen_flush_subnormal(res);\n\
          }}\n",
         spec.kernel_name
     )
@@ -655,8 +655,8 @@ fn emit_nll_loss_bwd_wgsl(out: &mut String, spec: &KernelSpec) {
 
 fn emit_bce_opts_fwd_wgsl(out: &mut String, spec: &KernelSpec, from_logits: bool) {
     let body_elem = if from_logits {
-        "let x = x0[i];\n\
-         let t = x1[i];\n\
+        "let x = gen_flush_subnormal(x0[i]);\n\
+         let t = gen_flush_subnormal(x1[i]);\n\
          report(x);\n\
          report(t);\n\
          let u = exp(-abs(x));\n\
@@ -668,8 +668,8 @@ fn emit_bce_opts_fwd_wgsl(out: &mut String, spec: &KernelSpec, from_logits: bool
          let raw_loss = base + log_weight * l1p;\n\
          let loss_i = select(0.0, w_v * raw_loss, dom_ok);"
     } else {
-        "let p = x0[i];\n\
-         let t = x1[i];\n\
+        "let p = gen_flush_subnormal(x0[i]);\n\
+         let t = gen_flush_subnormal(x1[i]);\n\
          report(p);\n\
          report(t);\n\
          if (!nonfinite(p) && (p < 0.0 || p > 1.0)) { dom_ok = false; }\n\
@@ -686,8 +686,8 @@ fn emit_bce_opts_fwd_wgsl(out: &mut String, spec: &KernelSpec, from_logits: bool
     };
 
     let body_partial = if from_logits {
-        "let x = x0[i];\n\
-         let t = x1[i];\n\
+        "let x = gen_flush_subnormal(x0[i]);\n\
+         let t = gen_flush_subnormal(x1[i]);\n\
          report(x);\n\
          report(t);\n\
          let u = exp(-abs(x));\n\
@@ -699,8 +699,8 @@ fn emit_bce_opts_fwd_wgsl(out: &mut String, spec: &KernelSpec, from_logits: bool
          let raw_loss = base + log_weight * l1p;\n\
          let loss_w = gen_wide_select(GenWideFloat(0.0, 0), gen_wide_mul(gen_wide_from_f32(w_v), gen_wide_from_f32(raw_loss)), dom_ok);"
     } else {
-        "let p = x0[i];\n\
-         let t = x1[i];\n\
+        "let p = gen_flush_subnormal(x0[i]);\n\
+         let t = gen_flush_subnormal(x1[i]);\n\
          report(p);\n\
          report(t);\n\
          if (!nonfinite(p) && (p < 0.0 || p > 1.0)) { dom_ok = false; }\n\
@@ -735,25 +735,25 @@ fn emit_bce_opts_fwd_wgsl(out: &mut String, spec: &KernelSpec, from_logits: bool
              var dom_ok = true;\n\
              var is_active = true;\n\
              if (has_mask != 0u) {{\n\
-                 let mv = x4[i];\n\
+                 let mv = gen_flush_subnormal(x4[i]);\n\
                  if (nonfinite(mv)) {{ raise(); }} else if (mv < 0.0) {{ dom_ok = false; }}\n\
                  if (mv == 0.0) {{ is_active = false; }}\n\
              }}\n\
              var pw_v = 1.0;\n\
              if (pw_len != 0u) {{\n\
-                 pw_v = x2[i % pw_len];\n\
+                 pw_v = gen_flush_subnormal(x2[i % pw_len]);\n\
                  if (nonfinite(pw_v)) {{ raise(); }} else if (pw_v < 0.0) {{ dom_ok = false; }}\n\
              }}\n\
              var w_v = 1.0;\n\
              if (has_weight != 0u) {{\n\
-                 w_v = x3[i];\n\
+                 w_v = gen_flush_subnormal(x3[i]);\n\
                  if (nonfinite(w_v)) {{ raise(); }} else if (w_v < 0.0) {{ dom_ok = false; }}\n\
              }}\n\
              {body_elem}\n\
              if (!dom_ok) {{ raise_range(); }}\n\
              let out_v = select(0.0, loss_i, dom_ok && is_active);\n\
              report(out_v);\n\
-             y0[i] = out_v;\n\
+             y0[i] = gen_flush_subnormal(out_v);\n\
          }}\n",
         spec.kernel_name
     )
@@ -785,18 +785,18 @@ fn emit_bce_opts_fwd_wgsl(out: &mut String, spec: &KernelSpec, from_logits: bool
                      var dom_ok = true;\n\
                      var is_active = true;\n\
                      if (has_mask != 0u) {{\n\
-                         let mv = x4[i];\n\
+                         let mv = gen_flush_subnormal(x4[i]);\n\
                          if (nonfinite(mv)) {{ raise(); }} else if (mv < 0.0) {{ dom_ok = false; }}\n\
                          if (mv == 0.0) {{ is_active = false; }}\n\
                      }}\n\
                      var pw_v = 1.0;\n\
                      if (pw_len != 0u) {{\n\
-                         pw_v = x2[i % pw_len];\n\
+                         pw_v = gen_flush_subnormal(x2[i % pw_len]);\n\
                          if (nonfinite(pw_v)) {{ raise(); }} else if (pw_v < 0.0) {{ dom_ok = false; }}\n\
                      }}\n\
                      var w_v = 1.0;\n\
                      if (has_weight != 0u) {{\n\
-                         w_v = x3[i];\n\
+                         w_v = gen_flush_subnormal(x3[i]);\n\
                          if (nonfinite(w_v)) {{ raise(); }} else if (w_v < 0.0) {{ dom_ok = false; }}\n\
                      }}\n\
                      {body_partial}\n\
@@ -827,8 +827,8 @@ fn emit_bce_opts_fwd_wgsl(out: &mut String, spec: &KernelSpec, from_logits: bool
 
 fn emit_bce_opts_bwd_wgsl(out: &mut String, spec: &KernelSpec, from_logits: bool) {
     let deriv = if from_logits {
-        "let x = x0[i];\n\
-         let t = x1[i];\n\
+        "let x = gen_flush_subnormal(x0[i]);\n\
+         let t = gen_flush_subnormal(x1[i]);\n\
          report(x);\n\
          report(t);\n\
          var sig = 0.0;\n\
@@ -840,8 +840,8 @@ fn emit_bce_opts_bwd_wgsl(out: &mut String, spec: &KernelSpec, from_logits: bool
          }\n\
          let d_i = select(0.0, sig * (1.0 + (pw_v - 1.0) * t) - pw_v * t, dom_ok);"
     } else {
-        "let p = x0[i];\n\
-         let t = x1[i];\n\
+        "let p = gen_flush_subnormal(x0[i]);\n\
+         let t = gen_flush_subnormal(x1[i]);\n\
          report(p);\n\
          report(t);\n\
          if (!nonfinite(p) && (p < 0.0 || p > 1.0)) { dom_ok = false; }\n\
@@ -868,33 +868,33 @@ fn emit_bce_opts_bwd_wgsl(out: &mut String, spec: &KernelSpec, from_logits: bool
              var dom_ok = true;\n\
              var is_active = true;\n\
              if (has_mask != 0u) {{\n\
-                 let mv = x4[i];\n\
+                 let mv = gen_flush_subnormal(x4[i]);\n\
                  if (nonfinite(mv)) {{ raise(); }} else if (mv < 0.0) {{ dom_ok = false; }}\n\
                  if (mv == 0.0) {{ is_active = false; }}\n\
              }}\n\
              var pw_v = 1.0;\n\
              if (pw_len != 0u) {{\n\
-                 pw_v = x2[i % pw_len];\n\
+                 pw_v = gen_flush_subnormal(x2[i % pw_len]);\n\
                  if (nonfinite(pw_v)) {{ raise(); }} else if (pw_v < 0.0) {{ dom_ok = false; }}\n\
              }}\n\
              var w_v = 1.0;\n\
              if (has_weight != 0u) {{\n\
-                 w_v = x3[i];\n\
+                 w_v = gen_flush_subnormal(x3[i]);\n\
                  if (nonfinite(w_v)) {{ raise(); }} else if (w_v < 0.0) {{ dom_ok = false; }}\n\
              }}\n\
              var g_v = 1.0;\n\
              if (grad_mode == 1u) {{\n\
-                 g_v = x5[0];\n\
+                 g_v = gen_flush_subnormal(x5[0]);\n\
                  report(g_v);\n\
              }} else if (grad_mode == 2u) {{\n\
-                 g_v = x5[i];\n\
+                 g_v = gen_flush_subnormal(x5[i]);\n\
                  report(g_v);\n\
              }}\n\
              {deriv}\n\
              if (!dom_ok) {{ raise_range(); }}\n\
              let out_v = select(0.0, d_i * w_v * g_v * scale, dom_ok && is_active);\n\
              report(out_v);\n\
-             y0[i] = out_v;\n\
+             y0[i] = gen_flush_subnormal(out_v);\n\
          }}\n",
         spec.kernel_name
     )
@@ -988,7 +988,7 @@ fn emit_block_reduce_max_scaled_wgsl(out: &mut String, spec: &KernelSpec, loss: 
     )
     .unwrap();
     writeln!(out, "    let start = group * GEN_CHUNK;").unwrap();
-    writeln!(out, "    let m = x2[0];").unwrap();
+    writeln!(out, "    let m = gen_flush_subnormal(x2[0]);").unwrap();
     writeln!(out, "    var acc = 0.0;").unwrap();
     writeln!(out, "    if (m > 0.0) {{").unwrap();
     if loss == ScaledLossKind::Huber {
@@ -1007,8 +1007,8 @@ fn emit_block_reduce_max_scaled_wgsl(out: &mut String, spec: &KernelSpec, loss: 
     .unwrap();
     writeln!(out, "            let i = start + j * 256u + lid.x;").unwrap();
     writeln!(out, "            if (i < n) {{").unwrap();
-    writeln!(out, "                let p = x0[i];").unwrap();
-    writeln!(out, "                let t = x1[i];").unwrap();
+    writeln!(out, "                let p = gen_flush_subnormal(x0[i]);").unwrap();
+    writeln!(out, "                let t = gen_flush_subnormal(x1[i]);").unwrap();
     writeln!(
         out,
         "                if (!nonfinite(p) && !nonfinite(t)) {{"
@@ -1048,7 +1048,7 @@ fn emit_block_reduce_max_scaled_wgsl(out: &mut String, spec: &KernelSpec, loss: 
     writeln!(out, "    let total = tree_sum(lid.x, acc);").unwrap();
     writeln!(out, "    if (lid.x == 0u) {{").unwrap();
     writeln!(out, "        report(total);").unwrap();
-    writeln!(out, "        y0[group] = total;").unwrap();
+    writeln!(out, "        y0[group] = gen_flush_subnormal(total);").unwrap();
     writeln!(out, "    }}").unwrap();
     writeln!(out, "}}\n").unwrap();
 }
@@ -1083,9 +1083,10 @@ fn emit_stmt_wgsl(
             if *check_finite {
                 writeln!(out, "{indent}let _{buf}_v = {e};").unwrap();
                 writeln!(out, "{indent}report(_{buf}_v);").unwrap();
-                writeln!(out, "{indent}{buf}[i] = _{buf}_v;").unwrap();
+                let v = flush(&format!("_{buf}_v"));
+                writeln!(out, "{indent}{buf}[i] = {v};").unwrap();
             } else {
-                writeln!(out, "{indent}{buf}[i] = {e};").unwrap();
+                writeln!(out, "{indent}{buf}[i] = {};", flush(&e)).unwrap();
             }
         }
     }
@@ -1146,7 +1147,7 @@ fn fmt_expr_wgsl(
         Expr::NanF32 => "gen_nan()".to_string(),
         Expr::ConstU32(v) => format!("{v}u"),
         Expr::ConstBool(b) => if *b { "true" } else { "false" }.to_string(),
-        Expr::Load { buf } => format!("{buf}[i]"),
+        Expr::Load { buf } => flush(&format!("{buf}[i]")),
         Expr::WidenF32(inner) => {
             let x = fmt_expr_wgsl(spec, inner, env);
             format!("gen_wide_from_f32({x})")

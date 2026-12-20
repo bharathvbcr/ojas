@@ -100,23 +100,29 @@ let top24 = z.y >> 8u;
 return f32(top24) / 16777216.0;
 }
 
+// Subnormal f32 -> zero of the same sign, from the bits (the declared FTZ contract).
+fn gen_flush_subnormal(x: f32) -> f32 {
+let w = bitcast<u32>(x);
+if ((w & 0x7f800000u) == 0u) {
+return bitcast<f32>(w & 0x80000000u);
+}
+return x;
+}
+
 // Extended-range float: value = m * 2^e, with |m| in [1, 2) for finite non-zero values.
 struct GenWideFloat {
 m: f32,
 e: i32,
 }
 
-fn gen_wide_normalize(m: f32, e: i32) -> GenWideFloat {
+// A subnormal m is flushed to the zero of its sign first, so a zero exponent field
+// is always a zero here.
+fn gen_wide_normalize(m_in: f32, e: i32) -> GenWideFloat {
+let m = gen_flush_subnormal(m_in);
 let u = bitcast<u32>(m);
 let exp_bits = u & 0x7f800000u;
-if (exp_bits == 0x7f800000u || (u & 0x7fffffffu) == 0u) {
+if (exp_bits == 0x7f800000u || exp_bits == 0u) {
 return GenWideFloat(m, 0);
-}
-if (exp_bits == 0u) {
-let u2 = bitcast<u32>(m * 16777216.0);
-let de = i32((u2 >> 23u) & 0xffu) - 127 - 24;
-let mn = bitcast<f32>((u2 & 0x807fffffu) | 0x3f800000u);
-return GenWideFloat(mn, e + de);
 }
 let de = i32((u >> 23u) & 0xffu) - 127;
 let mn = bitcast<f32>((u & 0x807fffffu) | 0x3f800000u);
@@ -190,11 +196,7 @@ if (a.e >= -126) {
 let biased = u32(a.e + 127) << 23u;
 return bitcast<f32>((u & 0x807fffffu) | biased);
 }
-if (a.e >= -150) {
-let shift = a.e + 126;
-let scaled = bitcast<f32>((u & 0x807fffffu) | (u32(127 + shift) << 23u));
-return scaled * bitcast<f32>(0x00800000u);
-}
+// Below the normal range the f32 result would be subnormal: flush to signed zero.
 return bitcast<f32>(sign_bit);
 }
 
@@ -245,13 +247,13 @@ return total;
 fn gen_sub_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let i = gen_lane_index(wg, nwg, lid);
     if (i >= pw(0u)) { return; }
-    let a = x0[i];
-    let b = x1[i];
+    let a = gen_flush_subnormal(x0[i]);
+    let b = gen_flush_subnormal(x1[i]);
     report(a);
     report(b);
     let _y0_v = (a - b);
     report(_y0_v);
-    y0[i] = _y0_v;
+    y0[i] = gen_flush_subnormal(_y0_v);
 }
 
 // sub_backward: Subtraction backward: ga = g, gb = -g.
@@ -259,16 +261,16 @@ fn gen_sub_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nw
 fn gen_sub_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let i = gen_lane_index(wg, nwg, lid);
     if (i >= pw(0u)) { return; }
-    report(x0[i]);
-    report(x1[i]);
-    let g = x2[i];
+    report(gen_flush_subnormal(x0[i]));
+    report(gen_flush_subnormal(x1[i]));
+    let g = gen_flush_subnormal(x2[i]);
     report(g);
     let _y0_v = g;
     report(_y0_v);
-    y0[i] = _y0_v;
+    y0[i] = gen_flush_subnormal(_y0_v);
     let _y1_v = (-(g));
     report(_y1_v);
-    y1[i] = _y1_v;
+    y1[i] = gen_flush_subnormal(_y1_v);
 }
 
 // div_forward: Elementwise division y = a / b (b == 0 produces NaN fault).
@@ -276,14 +278,14 @@ fn gen_sub_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nw
 fn gen_div_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let i = gen_lane_index(wg, nwg, lid);
     if (i >= pw(0u)) { return; }
-    let a = x0[i];
-    let b = x1[i];
+    let a = gen_flush_subnormal(x0[i]);
+    let b = gen_flush_subnormal(x1[i]);
     report(a);
     report(b);
     let out = select((a / b), gen_nan(), (b == 0.0));
     let _y0_v = out;
     report(_y0_v);
-    y0[i] = _y0_v;
+    y0[i] = gen_flush_subnormal(_y0_v);
 }
 
 // div_backward: Division backward: ga = g / b, gb = -g * a / (b * b).
@@ -291,9 +293,9 @@ fn gen_div_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nw
 fn gen_div_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let i = gen_lane_index(wg, nwg, lid);
     if (i >= pw(0u)) { return; }
-    let a = x0[i];
-    let b = x1[i];
-    let g = x2[i];
+    let a = gen_flush_subnormal(x0[i]);
+    let b = gen_flush_subnormal(x1[i]);
+    let g = gen_flush_subnormal(x2[i]);
     report(a);
     report(b);
     report(g);
@@ -305,10 +307,10 @@ fn gen_div_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nw
     let gb = select(gen_wide_to_f32(gen_wide_div(gen_wide_mul(gen_wide_neg(gw), aw), gen_wide_mul(bw, bw))), gen_nan(), zero_b);
     let _y0_v = ga;
     report(_y0_v);
-    y0[i] = _y0_v;
+    y0[i] = gen_flush_subnormal(_y0_v);
     let _y1_v = gb;
     report(_y1_v);
-    y1[i] = _y1_v;
+    y1[i] = gen_flush_subnormal(_y1_v);
 }
 
 // pow_forward: Elementwise power y = x^exponent.
@@ -316,11 +318,11 @@ fn gen_div_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nw
 fn gen_pow_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let i = gen_lane_index(wg, nwg, lid);
     if (i >= pw(0u)) { return; }
-    let x = x0[i];
+    let x = gen_flush_subnormal(x0[i]);
     report(x);
     let _y0_v = gen_pow(x, pf(1u));
     report(_y0_v);
-    y0[i] = _y0_v;
+    y0[i] = gen_flush_subnormal(_y0_v);
 }
 
 // pow_backward: Power backward: dx = g * exponent * x^(exponent - 1).
@@ -328,8 +330,8 @@ fn gen_pow_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nw
 fn gen_pow_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let i = gen_lane_index(wg, nwg, lid);
     if (i >= pw(0u)) { return; }
-    let x = x0[i];
-    let g = x1[i];
+    let x = gen_flush_subnormal(x0[i]);
+    let g = gen_flush_subnormal(x1[i]);
     let e = pf(1u);
     report(x);
     report(g);
@@ -339,7 +341,7 @@ fn gen_pow_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nw
     let dx = select(select(select(gen_wide_to_f32(gen_wide_mul(gen_wide_mul(gw, ew), gen_wide_from_f32(gen_pow(x, (e - 1.0))))), gen_wide_to_f32(gen_wide_mul(gen_wide_mul(gen_wide_from_f32(2.0), xw), gw)), (e == 2.0)), g, (e == 1.0)), 0.0, (e == 0.0));
     let _y0_v = dx;
     report(_y0_v);
-    y0[i] = _y0_v;
+    y0[i] = gen_flush_subnormal(_y0_v);
 }
 
 // sqrt_forward: Elementwise square root y = sqrt(x) (negative x faults).
@@ -347,12 +349,12 @@ fn gen_pow_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nw
 fn gen_sqrt_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let i = gen_lane_index(wg, nwg, lid);
     if (i >= pw(0u)) { return; }
-    let x = x0[i];
+    let x = gen_flush_subnormal(x0[i]);
     report(x);
     let out = select(sqrt(x), gen_nan(), (x < 0.0));
     let _y0_v = out;
     report(_y0_v);
-    y0[i] = _y0_v;
+    y0[i] = gen_flush_subnormal(_y0_v);
 }
 
 // sqrt_backward: Square root backward from saved output: dx = g / (2 * output).
@@ -360,14 +362,14 @@ fn gen_sqrt_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) n
 fn gen_sqrt_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let i = gen_lane_index(wg, nwg, lid);
     if (i >= pw(0u)) { return; }
-    let y = x0[i];
-    let g = x1[i];
+    let y = gen_flush_subnormal(x0[i]);
+    let g = gen_flush_subnormal(x1[i]);
     report(y);
     report(g);
     let dx = select(gen_wide_to_f32(gen_wide_div(gen_wide_from_f32(g), gen_wide_mul(gen_wide_from_f32(2.0), gen_wide_from_f32(y)))), gen_nan(), (y <= 0.0));
     let _y0_v = dx;
     report(_y0_v);
-    y0[i] = _y0_v;
+    y0[i] = gen_flush_subnormal(_y0_v);
 }
 
 // exp_forward: Elementwise exponential y = exp(x).
@@ -375,11 +377,11 @@ fn gen_sqrt_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) n
 fn gen_exp_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let i = gen_lane_index(wg, nwg, lid);
     if (i >= pw(0u)) { return; }
-    let x = x0[i];
+    let x = gen_flush_subnormal(x0[i]);
     report(x);
     let _y0_v = exp(x);
     report(_y0_v);
-    y0[i] = _y0_v;
+    y0[i] = gen_flush_subnormal(_y0_v);
 }
 
 // exp_backward: Exponential backward from saved output: dx = g * output.
@@ -387,13 +389,13 @@ fn gen_exp_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nw
 fn gen_exp_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let i = gen_lane_index(wg, nwg, lid);
     if (i >= pw(0u)) { return; }
-    let y = x0[i];
-    let g = x1[i];
+    let y = gen_flush_subnormal(x0[i]);
+    let g = gen_flush_subnormal(x1[i]);
     report(y);
     report(g);
     let _y0_v = (g * y);
     report(_y0_v);
-    y0[i] = _y0_v;
+    y0[i] = gen_flush_subnormal(_y0_v);
 }
 
 // log_forward: Elementwise natural logarithm y = ln(x) (x <= 0 faults).
@@ -401,12 +403,12 @@ fn gen_exp_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nw
 fn gen_log_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let i = gen_lane_index(wg, nwg, lid);
     if (i >= pw(0u)) { return; }
-    let x = x0[i];
+    let x = gen_flush_subnormal(x0[i]);
     report(x);
     let out = select(log(x), gen_nan(), (x <= 0.0));
     let _y0_v = out;
     report(_y0_v);
-    y0[i] = _y0_v;
+    y0[i] = gen_flush_subnormal(_y0_v);
 }
 
 // log_backward: Natural logarithm backward: dx = g / x (x <= 0 faults).
@@ -414,14 +416,14 @@ fn gen_log_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nw
 fn gen_log_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let i = gen_lane_index(wg, nwg, lid);
     if (i >= pw(0u)) { return; }
-    let x = x0[i];
-    let g = x1[i];
+    let x = gen_flush_subnormal(x0[i]);
+    let g = gen_flush_subnormal(x1[i]);
     report(x);
     report(g);
     let dx = select((g / x), gen_nan(), (x <= 0.0));
     let _y0_v = dx;
     report(_y0_v);
-    y0[i] = _y0_v;
+    y0[i] = gen_flush_subnormal(_y0_v);
 }
 
 // dropout_forward: Deterministic inverted dropout with SplitMix64 counter RNG.
@@ -429,7 +431,7 @@ fn gen_log_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nw
 fn gen_dropout_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let i = gen_lane_index(wg, nwg, lid);
     if (i >= pw(0u)) { return; }
-    let x = x0[i];
+    let x = gen_flush_subnormal(x0[i]);
     report(x);
     let p_val = pf(1u);
     let scale_val = pf(2u);
@@ -439,10 +441,10 @@ fn gen_dropout_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups
     let out = select(select(0.0, (x * scale_val), keep), x, (p_val == 0.0));
     let _y0_v = out;
     report(_y0_v);
-    y0[i] = _y0_v;
+    y0[i] = gen_flush_subnormal(_y0_v);
     let _y1_v = m;
     report(_y1_v);
-    y1[i] = _y1_v;
+    y1[i] = gen_flush_subnormal(_y1_v);
 }
 
 // dropout_backward: Dropout backward: dx = (mask == 0) ? 0 : g * mask.
@@ -450,14 +452,14 @@ fn gen_dropout_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups
 fn gen_dropout_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let i = gen_lane_index(wg, nwg, lid);
     if (i >= pw(0u)) { return; }
-    let m = x0[i];
-    let g = x1[i];
+    let m = gen_flush_subnormal(x0[i]);
+    let g = gen_flush_subnormal(x1[i]);
     report(m);
     report(g);
     let dx = select((g * m), 0.0, (m == 0.0));
     let _y0_v = dx;
     report(_y0_v);
-    y0[i] = _y0_v;
+    y0[i] = gen_flush_subnormal(_y0_v);
 }
 
 // mse_loss_forward (pass 2 stage 1 max-scaled partial): Mean squared error loss reduction: mean((pred - target)^2).
@@ -467,14 +469,14 @@ fn gen_mse_loss_fwd_partial(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_w
     let n = pw(0u);
     if (group >= chunks_of(n, GEN_CHUNK)) { return; }
     let start = group * GEN_CHUNK;
-    let m = x2[0];
+    let m = gen_flush_subnormal(x2[0]);
     var acc = 0.0;
     if (m > 0.0) {
         for (var j = 0u; j < GEN_CHUNK / 256u; j = j + 1u) {
             let i = start + j * 256u + lid.x;
             if (i < n) {
-                let p = x0[i];
-                let t = x1[i];
+                let p = gen_flush_subnormal(x0[i]);
+                let t = gen_flush_subnormal(x1[i]);
                 if (!nonfinite(p) && !nonfinite(t)) {
                     let u = (0.5 * p - 0.5 * t) / m;
                     let ua = min(abs(u), 1.0);
@@ -486,7 +488,7 @@ fn gen_mse_loss_fwd_partial(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_w
     let total = tree_sum(lid.x, acc);
     if (lid.x == 0u) {
         report(total);
-        y0[group] = total;
+        y0[group] = gen_flush_subnormal(total);
     }
 }
 
@@ -495,15 +497,15 @@ fn gen_mse_loss_fwd_partial(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_w
 fn gen_mse_loss_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let i = gen_lane_index(wg, nwg, lid);
     if (i >= pw(0u)) { return; }
-    let p = x0[i];
-    let t = x1[i];
+    let p = gen_flush_subnormal(x0[i]);
+    let t = gen_flush_subnormal(x1[i]);
     report(p);
     report(t);
     let d = (p - t);
     let s = pf(1u);
     let _y0_v = select(((s * p) - (s * t)), (s * d), (!nonfinite(d)));
     report(_y0_v);
-    y0[i] = _y0_v;
+    y0[i] = gen_flush_subnormal(_y0_v);
 }
 
 // l1_loss_forward (pass 2 stage 1 max-scaled partial): Mean absolute error loss reduction: mean(|pred - target|).
@@ -513,14 +515,14 @@ fn gen_l1_loss_fwd_partial(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_wo
     let n = pw(0u);
     if (group >= chunks_of(n, GEN_CHUNK)) { return; }
     let start = group * GEN_CHUNK;
-    let m = x2[0];
+    let m = gen_flush_subnormal(x2[0]);
     var acc = 0.0;
     if (m > 0.0) {
         for (var j = 0u; j < GEN_CHUNK / 256u; j = j + 1u) {
             let i = start + j * 256u + lid.x;
             if (i < n) {
-                let p = x0[i];
-                let t = x1[i];
+                let p = gen_flush_subnormal(x0[i]);
+                let t = gen_flush_subnormal(x1[i]);
                 if (!nonfinite(p) && !nonfinite(t)) {
                     let u = (0.5 * p - 0.5 * t) / m;
                     let ua = min(abs(u), 1.0);
@@ -532,7 +534,7 @@ fn gen_l1_loss_fwd_partial(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_wo
     let total = tree_sum(lid.x, acc);
     if (lid.x == 0u) {
         report(total);
-        y0[group] = total;
+        y0[group] = gen_flush_subnormal(total);
     }
 }
 
@@ -541,8 +543,8 @@ fn gen_l1_loss_fwd_partial(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_wo
 fn gen_l1_loss_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let i = gen_lane_index(wg, nwg, lid);
     if (i >= pw(0u)) { return; }
-    let p = x0[i];
-    let t = x1[i];
+    let p = gen_flush_subnormal(x0[i]);
+    let t = gen_flush_subnormal(x1[i]);
     report(p);
     report(t);
     let d = (p - t);
@@ -550,7 +552,7 @@ fn gen_l1_loss_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups
     let dx = select(select(0.0, (-(s)), (d < 0.0)), s, (d > 0.0));
     let _y0_v = dx;
     report(_y0_v);
-    y0[i] = _y0_v;
+    y0[i] = gen_flush_subnormal(_y0_v);
 }
 
 // huber_loss_forward (pass 2 stage 1 max-scaled partial): Huber loss reduction with threshold delta > 0.
@@ -560,7 +562,7 @@ fn gen_huber_loss_fwd_partial(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num
     let n = pw(0u);
     if (group >= chunks_of(n, GEN_CHUNK)) { return; }
     let start = group * GEN_CHUNK;
-    let m = x2[0];
+    let m = gen_flush_subnormal(x2[0]);
     var acc = 0.0;
     if (m > 0.0) {
         let half_delta = 0.5 * pf(1u);
@@ -569,8 +571,8 @@ fn gen_huber_loss_fwd_partial(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num
         for (var j = 0u; j < GEN_CHUNK / 256u; j = j + 1u) {
             let i = start + j * 256u + lid.x;
             if (i < n) {
-                let p = x0[i];
-                let t = x1[i];
+                let p = gen_flush_subnormal(x0[i]);
+                let t = gen_flush_subnormal(x1[i]);
                 if (!nonfinite(p) && !nonfinite(t)) {
                     let u = (0.5 * p - 0.5 * t) / m;
                     let ua = min(abs(u), 1.0);
@@ -588,7 +590,7 @@ fn gen_huber_loss_fwd_partial(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num
     let total = tree_sum(lid.x, acc);
     if (lid.x == 0u) {
         report(total);
-        y0[group] = total;
+        y0[group] = gen_flush_subnormal(total);
     }
 }
 
@@ -597,8 +599,8 @@ fn gen_huber_loss_fwd_partial(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num
 fn gen_huber_loss_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let i = gen_lane_index(wg, nwg, lid);
     if (i >= pw(0u)) { return; }
-    let p = x0[i];
-    let t = x1[i];
+    let p = gen_flush_subnormal(x0[i]);
+    let t = gen_flush_subnormal(x1[i]);
     report(p);
     report(t);
     let d = (p - t);
@@ -606,7 +608,7 @@ fn gen_huber_loss_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgro
     let g = select(select((-(dd)), dd, (d > 0.0)), d, (abs(d) <= dd));
     let _y0_v = (g * pf(2u));
     report(_y0_v);
-    y0[i] = _y0_v;
+    y0[i] = gen_flush_subnormal(_y0_v);
 }
 
 // bce_loss_forward (stage 1 partial): Binary cross-entropy loss reduction: -mean(t * ln(p) + (1 - t) * ln(1 - p)).
@@ -620,8 +622,8 @@ fn gen_bce_loss_fwd_partial(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_w
     for (var j = 0u; j < GEN_CHUNK / 256u; j = j + 1u) {
         let i = start + j * 256u + lid.x;
         if (i < n) {
-            let p = x0[i];
-            let t = x1[i];
+            let p = gen_flush_subnormal(x0[i]);
+            let t = gen_flush_subnormal(x1[i]);
             report(p);
             report(t);
             let dom_ok = (((!((!nonfinite(p)))) || ((p >= 0.0) && (p <= 1.0))) && ((!((!nonfinite(t)))) || ((t >= 0.0) && (t <= 1.0))));
@@ -645,8 +647,8 @@ fn gen_bce_loss_fwd_partial(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_w
 fn gen_bce_loss_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let i = gen_lane_index(wg, nwg, lid);
     if (i >= pw(0u)) { return; }
-    let p = x0[i];
-    let t = x1[i];
+    let p = gen_flush_subnormal(x0[i]);
+    let t = gen_flush_subnormal(x1[i]);
     report(p);
     report(t);
     let dom_ok = (((!((!nonfinite(p)))) || ((p >= 0.0) && (p <= 1.0))) && ((!((!nonfinite(t)))) || ((t >= 0.0) && (t <= 1.0))));
@@ -655,7 +657,7 @@ fn gen_bce_loss_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroup
     let dx = select(0.0, select(gen_nan(), (((p - t) / (p * (1.0 - p))) * pf(1u)), in_open), dom_ok);
     let _y0_v = dx;
     report(_y0_v);
-    y0[i] = _y0_v;
+    y0[i] = gen_flush_subnormal(_y0_v);
 }
 
 // bce_with_logits_forward (stage 1 partial): Numerically stable BCE-with-logits forward reduction.
@@ -669,8 +671,8 @@ fn gen_bce_with_logits_fwd_partial(@builtin(workgroup_id) wg: vec3<u32>, @builti
     for (var j = 0u; j < GEN_CHUNK / 256u; j = j + 1u) {
         let i = start + j * 256u + lid.x;
         if (i < n) {
-            let x = x0[i];
-            let t = x1[i];
+            let x = gen_flush_subnormal(x0[i]);
+            let t = gen_flush_subnormal(x1[i]);
             report(x);
             report(t);
             let mx = max(x, 0.0);
@@ -695,14 +697,14 @@ fn gen_bce_with_logits_fwd_partial(@builtin(workgroup_id) wg: vec3<u32>, @builti
 fn gen_bce_with_logits_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let i = gen_lane_index(wg, nwg, lid);
     if (i >= pw(0u)) { return; }
-    let x = x0[i];
-    let t = x1[i];
+    let x = gen_flush_subnormal(x0[i]);
+    let t = gen_flush_subnormal(x1[i]);
     report(x);
     report(t);
     let sig = select((exp(x) / (1.0 + exp(x))), (1.0 / (1.0 + exp((-(x))))), (x >= 0.0));
     let _y0_v = ((sig - t) * pf(1u));
     report(_y0_v);
-    y0[i] = _y0_v;
+    y0[i] = gen_flush_subnormal(_y0_v);
 }
 
 // bce_loss_with_opts_forward (elementwise): Configurable BCE loss forward (pos_weight, weight, mask, reduction).
@@ -717,22 +719,22 @@ let has_mask = pw(3u);
 var dom_ok = true;
 var is_active = true;
 if (has_mask != 0u) {
-let mv = x4[i];
+let mv = gen_flush_subnormal(x4[i]);
 if (nonfinite(mv)) { raise(); } else if (mv < 0.0) { dom_ok = false; }
 if (mv == 0.0) { is_active = false; }
 }
 var pw_v = 1.0;
 if (pw_len != 0u) {
-pw_v = x2[i % pw_len];
+pw_v = gen_flush_subnormal(x2[i % pw_len]);
 if (nonfinite(pw_v)) { raise(); } else if (pw_v < 0.0) { dom_ok = false; }
 }
 var w_v = 1.0;
 if (has_weight != 0u) {
-w_v = x3[i];
+w_v = gen_flush_subnormal(x3[i]);
 if (nonfinite(w_v)) { raise(); } else if (w_v < 0.0) { dom_ok = false; }
 }
-let p = x0[i];
-let t = x1[i];
+let p = gen_flush_subnormal(x0[i]);
+let t = gen_flush_subnormal(x1[i]);
 report(p);
 report(t);
 if (!nonfinite(p) && (p < 0.0 || p > 1.0)) { dom_ok = false; }
@@ -749,7 +751,7 @@ let loss_i = select(0.0, -w_v * (term1 + term2), dom_ok);
 if (!dom_ok) { raise_range(); }
 let out_v = select(0.0, loss_i, dom_ok && is_active);
 report(out_v);
-y0[i] = out_v;
+y0[i] = gen_flush_subnormal(out_v);
 }
 
 // bce_loss_with_opts_forward (stage 1 partial): Configurable BCE loss forward (pos_weight, weight, mask, reduction).
@@ -771,22 +773,22 @@ if (i < n) {
 var dom_ok = true;
 var is_active = true;
 if (has_mask != 0u) {
-let mv = x4[i];
+let mv = gen_flush_subnormal(x4[i]);
 if (nonfinite(mv)) { raise(); } else if (mv < 0.0) { dom_ok = false; }
 if (mv == 0.0) { is_active = false; }
 }
 var pw_v = 1.0;
 if (pw_len != 0u) {
-pw_v = x2[i % pw_len];
+pw_v = gen_flush_subnormal(x2[i % pw_len]);
 if (nonfinite(pw_v)) { raise(); } else if (pw_v < 0.0) { dom_ok = false; }
 }
 var w_v = 1.0;
 if (has_weight != 0u) {
-w_v = x3[i];
+w_v = gen_flush_subnormal(x3[i]);
 if (nonfinite(w_v)) { raise(); } else if (w_v < 0.0) { dom_ok = false; }
 }
-let p = x0[i];
-let t = x1[i];
+let p = gen_flush_subnormal(x0[i]);
+let t = gen_flush_subnormal(x1[i]);
 report(p);
 report(t);
 if (!nonfinite(p) && (p < 0.0 || p > 1.0)) { dom_ok = false; }
@@ -835,30 +837,30 @@ let scale = pf(5u);
 var dom_ok = true;
 var is_active = true;
 if (has_mask != 0u) {
-let mv = x4[i];
+let mv = gen_flush_subnormal(x4[i]);
 if (nonfinite(mv)) { raise(); } else if (mv < 0.0) { dom_ok = false; }
 if (mv == 0.0) { is_active = false; }
 }
 var pw_v = 1.0;
 if (pw_len != 0u) {
-pw_v = x2[i % pw_len];
+pw_v = gen_flush_subnormal(x2[i % pw_len]);
 if (nonfinite(pw_v)) { raise(); } else if (pw_v < 0.0) { dom_ok = false; }
 }
 var w_v = 1.0;
 if (has_weight != 0u) {
-w_v = x3[i];
+w_v = gen_flush_subnormal(x3[i]);
 if (nonfinite(w_v)) { raise(); } else if (w_v < 0.0) { dom_ok = false; }
 }
 var g_v = 1.0;
 if (grad_mode == 1u) {
-g_v = x5[0];
+g_v = gen_flush_subnormal(x5[0]);
 report(g_v);
 } else if (grad_mode == 2u) {
-g_v = x5[i];
+g_v = gen_flush_subnormal(x5[i]);
 report(g_v);
 }
-let p = x0[i];
-let t = x1[i];
+let p = gen_flush_subnormal(x0[i]);
+let t = gen_flush_subnormal(x1[i]);
 report(p);
 report(t);
 if (!nonfinite(p) && (p < 0.0 || p > 1.0)) { dom_ok = false; }
@@ -870,7 +872,7 @@ let d_i = select(0.0, select(gen_nan(), num / den, in_open), dom_ok);
 if (!dom_ok) { raise_range(); }
 let out_v = select(0.0, d_i * w_v * g_v * scale, dom_ok && is_active);
 report(out_v);
-y0[i] = out_v;
+y0[i] = gen_flush_subnormal(out_v);
 }
 
 // bce_with_logits_with_opts_forward (elementwise): Configurable BCE-with-logits forward (pos_weight, weight, mask, reduction).
@@ -885,22 +887,22 @@ let has_mask = pw(3u);
 var dom_ok = true;
 var is_active = true;
 if (has_mask != 0u) {
-let mv = x4[i];
+let mv = gen_flush_subnormal(x4[i]);
 if (nonfinite(mv)) { raise(); } else if (mv < 0.0) { dom_ok = false; }
 if (mv == 0.0) { is_active = false; }
 }
 var pw_v = 1.0;
 if (pw_len != 0u) {
-pw_v = x2[i % pw_len];
+pw_v = gen_flush_subnormal(x2[i % pw_len]);
 if (nonfinite(pw_v)) { raise(); } else if (pw_v < 0.0) { dom_ok = false; }
 }
 var w_v = 1.0;
 if (has_weight != 0u) {
-w_v = x3[i];
+w_v = gen_flush_subnormal(x3[i]);
 if (nonfinite(w_v)) { raise(); } else if (w_v < 0.0) { dom_ok = false; }
 }
-let x = x0[i];
-let t = x1[i];
+let x = gen_flush_subnormal(x0[i]);
+let t = gen_flush_subnormal(x1[i]);
 report(x);
 report(t);
 let u = exp(-abs(x));
@@ -914,7 +916,7 @@ let loss_i = select(0.0, w_v * raw_loss, dom_ok);
 if (!dom_ok) { raise_range(); }
 let out_v = select(0.0, loss_i, dom_ok && is_active);
 report(out_v);
-y0[i] = out_v;
+y0[i] = gen_flush_subnormal(out_v);
 }
 
 // bce_with_logits_with_opts_forward (stage 1 partial): Configurable BCE-with-logits forward (pos_weight, weight, mask, reduction).
@@ -936,22 +938,22 @@ if (i < n) {
 var dom_ok = true;
 var is_active = true;
 if (has_mask != 0u) {
-let mv = x4[i];
+let mv = gen_flush_subnormal(x4[i]);
 if (nonfinite(mv)) { raise(); } else if (mv < 0.0) { dom_ok = false; }
 if (mv == 0.0) { is_active = false; }
 }
 var pw_v = 1.0;
 if (pw_len != 0u) {
-pw_v = x2[i % pw_len];
+pw_v = gen_flush_subnormal(x2[i % pw_len]);
 if (nonfinite(pw_v)) { raise(); } else if (pw_v < 0.0) { dom_ok = false; }
 }
 var w_v = 1.0;
 if (has_weight != 0u) {
-w_v = x3[i];
+w_v = gen_flush_subnormal(x3[i]);
 if (nonfinite(w_v)) { raise(); } else if (w_v < 0.0) { dom_ok = false; }
 }
-let x = x0[i];
-let t = x1[i];
+let x = gen_flush_subnormal(x0[i]);
+let t = gen_flush_subnormal(x1[i]);
 report(x);
 report(t);
 let u = exp(-abs(x));
@@ -997,30 +999,30 @@ let scale = pf(5u);
 var dom_ok = true;
 var is_active = true;
 if (has_mask != 0u) {
-let mv = x4[i];
+let mv = gen_flush_subnormal(x4[i]);
 if (nonfinite(mv)) { raise(); } else if (mv < 0.0) { dom_ok = false; }
 if (mv == 0.0) { is_active = false; }
 }
 var pw_v = 1.0;
 if (pw_len != 0u) {
-pw_v = x2[i % pw_len];
+pw_v = gen_flush_subnormal(x2[i % pw_len]);
 if (nonfinite(pw_v)) { raise(); } else if (pw_v < 0.0) { dom_ok = false; }
 }
 var w_v = 1.0;
 if (has_weight != 0u) {
-w_v = x3[i];
+w_v = gen_flush_subnormal(x3[i]);
 if (nonfinite(w_v)) { raise(); } else if (w_v < 0.0) { dom_ok = false; }
 }
 var g_v = 1.0;
 if (grad_mode == 1u) {
-g_v = x5[0];
+g_v = gen_flush_subnormal(x5[0]);
 report(g_v);
 } else if (grad_mode == 2u) {
-g_v = x5[i];
+g_v = gen_flush_subnormal(x5[i]);
 report(g_v);
 }
-let x = x0[i];
-let t = x1[i];
+let x = gen_flush_subnormal(x0[i]);
+let t = gen_flush_subnormal(x1[i]);
 report(x);
 report(t);
 var sig = 0.0;
@@ -1034,7 +1036,7 @@ let d_i = select(0.0, sig * (1.0 + (pw_v - 1.0) * t) - pw_v * t, dom_ok);
 if (!dom_ok) { raise_range(); }
 let out_v = select(0.0, d_i * w_v * g_v * scale, dom_ok && is_active);
 report(out_v);
-y0[i] = out_v;
+y0[i] = gen_flush_subnormal(out_v);
 }
 
 // kl_div_forward (stage 1 partial): KL divergence forward reduction: mean(targets * (ln(targets) - log_probs)).
@@ -1048,8 +1050,8 @@ fn gen_kl_div_fwd_partial(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_wor
     for (var j = 0u; j < GEN_CHUNK / 256u; j = j + 1u) {
         let i = start + j * 256u + lid.x;
         if (i < n) {
-            let lp = x0[i];
-            let q = x1[i];
+            let lp = gen_flush_subnormal(x0[i]);
+            let q = gen_flush_subnormal(x1[i]);
             report(lp);
             report(q);
             if (!(((!((!nonfinite(q)))) || (q >= 0.0)))) { raise_range(); }
@@ -1070,15 +1072,15 @@ fn gen_kl_div_fwd_partial(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_wor
 fn gen_kl_div_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let i = gen_lane_index(wg, nwg, lid);
     if (i >= pw(0u)) { return; }
-    let lp = x0[i];
-    let q = x1[i];
+    let lp = gen_flush_subnormal(x0[i]);
+    let q = gen_flush_subnormal(x1[i]);
     report(lp);
     report(q);
     if (!(((!((!nonfinite(q)))) || (q >= 0.0)))) { raise_range(); }
     let dx = select(((-(q)) * pf(1u)), 0.0, (q <= 0.0));
     let _y0_v = dx;
     report(_y0_v);
-    y0[i] = _y0_v;
+    y0[i] = gen_flush_subnormal(_y0_v);
 }
 
 // log_softmax_forward: Numerically stable row-wise log-softmax forward.
@@ -1092,21 +1094,21 @@ if (row >= rows) { return; }
 let base = row * cols;
 var local_max = -3.40282347e+38;
 for (var c = lid.x; c < cols; c = c + 256u) {
-let v = x0[base + c];
+let v = gen_flush_subnormal(x0[base + c]);
 report(v);
 local_max = max(local_max, v);
 }
 let peak = tree_max(lid.x, local_max);
 var local_sum = 0.0;
 for (var c = lid.x; c < cols; c = c + 256u) {
-local_sum = local_sum + exp(x0[base + c] - peak);
+local_sum = local_sum + exp(gen_flush_subnormal(x0[base + c]) - peak);
 }
 let sum_exp = tree_sum(lid.x, local_sum);
 let lse = peak + log(sum_exp);
 for (var c = lid.x; c < cols; c = c + 256u) {
-let res = x0[base + c] - lse;
+let res = gen_flush_subnormal(x0[base + c]) - lse;
 report(res);
-y0[base + c] = res;
+y0[base + c] = gen_flush_subnormal(res);
 }
 }
 
@@ -1121,17 +1123,17 @@ if (row >= rows) { return; }
 let base = row * cols;
 var local_sum = 0.0;
 for (var c = lid.x; c < cols; c = c + 256u) {
-let yv = x0[base + c];
-let gv = x1[base + c];
+let yv = gen_flush_subnormal(x0[base + c]);
+let gv = gen_flush_subnormal(x1[base + c]);
 report(yv);
 report(gv);
 local_sum = local_sum + gv;
 }
 let sum_g = tree_sum(lid.x, local_sum);
 for (var c = lid.x; c < cols; c = c + 256u) {
-let res = x1[base + c] - exp(x0[base + c]) * sum_g;
+let res = gen_flush_subnormal(x1[base + c]) - exp(gen_flush_subnormal(x0[base + c])) * sum_g;
 report(res);
-y0[base + c] = res;
+y0[base + c] = gen_flush_subnormal(res);
 }
 }
 
@@ -1155,7 +1157,7 @@ if (has_ignore == 0u || t != ignore_idx) {
 if (t >= cols) {
 report(gen_nan());
 } else {
-let lp = x0[r * cols + t];
+let lp = gen_flush_subnormal(x0[r * cols + t]);
 report(lp);
 acc = gen_wide_sub(acc, gen_wide_from_f32(lp));
 }
@@ -1180,7 +1182,7 @@ let cols = pw(1u);
 let has_ignore = pw(2u);
 let ignore_idx = pw(3u);
 let scale = pf(4u);
-let lp = x0[i];
+let lp = gen_flush_subnormal(x0[i]);
 report(lp);
 let r = i / cols;
 let c = i - r * cols;
@@ -1194,7 +1196,7 @@ res = scale;
 }
 }
 report(res);
-y0[i] = res;
+y0[i] = gen_flush_subnormal(res);
 }
 
 // softplus_forward: Numerically stable elementwise softplus(x) = log(1 + exp(x)).
@@ -1202,7 +1204,7 @@ y0[i] = res;
 fn gen_softplus_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let i = gen_lane_index(wg, nwg, lid);
     if (i >= pw(0u)) { return; }
-    let x = x0[i];
+    let x = gen_flush_subnormal(x0[i]);
     report(x);
     let u = exp((-(abs(x))));
     let s = (1.0 + u);
@@ -1210,7 +1212,7 @@ fn gen_softplus_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroup
     let lp = select((u * (log(s) / d)), u, (d == 0.0));
     let _y0_v = select(lp, (x + lp), (x >= 0.0));
     report(_y0_v);
-    y0[i] = _y0_v;
+    y0[i] = gen_flush_subnormal(_y0_v);
 }
 
 // softplus_backward: Softplus backward: dx = g * sigmoid(x).
@@ -1218,8 +1220,8 @@ fn gen_softplus_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroup
 fn gen_softplus_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let i = gen_lane_index(wg, nwg, lid);
     if (i >= pw(0u)) { return; }
-    let x = x0[i];
-    let g = x1[i];
+    let x = gen_flush_subnormal(x0[i]);
+    let g = gen_flush_subnormal(x1[i]);
     report(x);
     report(g);
     let u = exp((-(abs(x))));
@@ -1227,7 +1229,7 @@ fn gen_softplus_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroup
     let sig = select((u / denom), (1.0 / denom), (x >= 0.0));
     let _y0_v = (g * sig);
     report(_y0_v);
-    y0[i] = _y0_v;
+    y0[i] = gen_flush_subnormal(_y0_v);
 }
 
 // Stage 2 of deterministic BlockReduceMean: sum GenWideFloat chunk partials and divide by denom.
@@ -1247,7 +1249,7 @@ if (denom != 0u) {
 out_v = gen_wide_to_f32(gen_wide_div(total, gen_wide_from_u32(denom)));
 }
 report(out_v);
-y0[0] = out_v;
+y0[0] = gen_flush_subnormal(out_v);
 }
 }
 
@@ -1275,7 +1277,7 @@ res = gen_wide_to_f32(gen_wide_div(total_s, gen_wide_from_u32(total_c)));
 }
 }
 report(res);
-y0[0] = res;
+y0[0] = gen_flush_subnormal(res);
 }
 }
 
@@ -1291,7 +1293,7 @@ var acc = 0u;
 for (var j = 0u; j < GEN_CHUNK / 256u; j = j + 1u) {
 let i = start + j * 256u + lid.x;
 if (i < n) {
-let mv = x0[i];
+let mv = gen_flush_subnormal(x0[i]);
 if (nonfinite(mv)) {
 raise();
 } else {
@@ -1320,7 +1322,7 @@ let total = gen_tree_sum_u32(lid.x, acc);
 if (lid.x == 0u) {
 var g = 1.0;
 if (has_grad != 0u) {
-g = x1[0];
+g = gen_flush_subnormal(x1[0]);
 report(g);
 }
 var res = gen_nan();
@@ -1328,7 +1330,7 @@ if (total > 0u) {
 res = gen_wide_to_f32(gen_wide_div(gen_wide_from_f32(g), gen_wide_from_u32(total)));
 }
 report(res);
-y0[0] = res;
+y0[0] = gen_flush_subnormal(res);
 }
 }
 // Pass 1 stage 1 of two-pass max-rescaled loss reduction: max |0.5 * p - 0.5 * t| per chunk.
@@ -1343,8 +1345,8 @@ var m_acc = 0.0;
 for (var j = 0u; j < GEN_CHUNK / 256u; j = j + 1u) {
 let i = start + j * 256u + lid.x;
 if (i < n) {
-let p = x0[i];
-let t = x1[i];
+let p = gen_flush_subnormal(x0[i]);
+let t = gen_flush_subnormal(x1[i]);
 report(p);
 report(t);
 if (!nonfinite(p) && !nonfinite(t)) {
@@ -1354,7 +1356,7 @@ m_acc = max(m_acc, abs(0.5 * p - 0.5 * t));
 }
 let peak = tree_max(lid.x, m_acc);
 if (lid.x == 0u) {
-y0[group] = peak;
+y0[group] = gen_flush_subnormal(peak);
 }
 }
 
@@ -1365,11 +1367,11 @@ fn gen_diff_max_finish(@builtin(local_invocation_id) lid: vec3<u32>) {
 let count = pw(0u);
 var m_acc = 0.0;
 for (var j = lid.x; j < count; j = j + 256u) {
-m_acc = max(m_acc, x0[j]);
+m_acc = max(m_acc, gen_flush_subnormal(x0[j]));
 }
 let peak = tree_max(lid.x, m_acc);
 if (lid.x == 0u) {
-y0[0] = peak;
+y0[0] = gen_flush_subnormal(peak);
 }
 }
 
@@ -1381,11 +1383,11 @@ fn gen_reduce_max_scaled_finish(@builtin(local_invocation_id) lid: vec3<u32>) {
 let count = pw(0u);
 var acc = 0.0;
 for (var j = lid.x; j < count; j = j + 256u) {
-acc = acc + x0[j];
+acc = acc + gen_flush_subnormal(x0[j]);
 }
 let total = tree_sum(lid.x, acc);
 if (lid.x == 0u) {
-let m = x1[0];
+let m = gen_flush_subnormal(x1[0]);
 var res = 0.0;
 if (m > 0.0) {
 let mean = total / pf(1u);
@@ -1408,6 +1410,6 @@ res = ((2.0 * mean) * m) * delta;
 }
 }
 report(res);
-y0[0] = res;
+y0[0] = gen_flush_subnormal(res);
 }
 }
