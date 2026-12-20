@@ -516,9 +516,20 @@ const LINEAR_QUANT_K: Kernel = k(
     "linear_quant_fwd",
     &[R(2), R(3), R(4), R(5), W(6)],
 );
-const PAGED_KV_WRITE_F32_K: Kernel = k(PagedKvBlock, "paged_kv_write_f32", &[R(2), R(5), W(7)]);
-const PAGED_KV_WRITE_BF16_K: Kernel = k(PagedKvBlock, "paged_kv_write_bf16", &[R(2), R(5), W(7)]);
-const PAGED_KV_WRITE_Q8_K: Kernel = k(PagedKvBlock, "paged_kv_write_q8", &[R(2), R(5), W(7)]);
+const PAGED_KV_SLOT_PREP_K: Kernel = k(PagedKvBlock, "paged_kv_slot_prep", &[R(5), W(9), W(10)]);
+const PAGED_KV_BITONIC_STEP_K: Kernel = k(PagedKvBlock, "paged_kv_bitonic_step", &[W(9), W(10)]);
+const PAGED_KV_SLOT_MASK_K: Kernel = k(PagedKvBlock, "paged_kv_slot_mask", &[W(9), W(10), W(11)]);
+const PAGED_KV_WRITE_F32_K: Kernel = k(
+    PagedKvBlock,
+    "paged_kv_write_f32",
+    &[R(2), R(5), R(6), W(7)],
+);
+const PAGED_KV_WRITE_BF16_K: Kernel = k(
+    PagedKvBlock,
+    "paged_kv_write_bf16",
+    &[R(2), R(5), R(6), W(7)],
+);
+const PAGED_KV_WRITE_Q8_K: Kernel = k(PagedKvBlock, "paged_kv_write_q8", &[R(2), R(5), R(6), W(7)]);
 const PAGED_ATTN_FWD_K: Kernel = k(
     PagedKvBlock,
     "paged_attn_fwd",
@@ -5968,9 +5979,73 @@ impl BackendModule for WgpuBackend {
                 detail: "num_blocks * block_size overflows".to_string(),
             })?;
         let cb = exclusive(op, cache_pool)?;
+        if dims.num_tokens == 0 {
+            return Ok(());
+        }
         let mut job = self.job(op);
         let sb = bind(op, &mut job, &sv)?;
         let mb = bind(op, &mut job, &mv)?;
+        let pad_n = dims
+            .num_tokens
+            .checked_next_power_of_two()
+            .ok_or_else(|| overflow(op, "num_tokens next_power_of_two overflows"))?;
+        let pad_bytes = (pad_n as u64)
+            .checked_mul(4)
+            .ok_or_else(|| overflow(op, "slot resolution scratch byte length overflows"))?;
+        let keys = job.scratch(pad_bytes)?;
+        let vals = job.scratch(pad_bytes)?;
+        let status = job.scratch(HOLD_SLOT_BYTES)?;
+
+        // Pre-validate src finiteness and slot bounds into a local status buffer
+        // before mutating cache_pool so any fault leaves the pool untouched and
+        // preserves NonFinite > OutOfRange precedence (common.wgsl:38-43).
+        job.local_fault(&status);
+        self.check_finite(op, &mut job, &sb, sv.elems)?;
+        job.dispatch(
+            &PAGED_KV_SLOT_PREP_K,
+            &[u(op, pad_n)?, u(op, dims.num_tokens)?, u(op, total_slots)?],
+            &[&mb, &keys, &vals],
+            self.lanes(pad_n)?,
+        )?;
+        job.global_fault();
+
+        let resolved_buf = if dims.num_tokens > 1 {
+            let half_n = pad_n / 2;
+            let half_grid = self.lanes(half_n)?;
+            let half_u = u(op, half_n)?;
+            let mut k = 2usize;
+            while k <= pad_n {
+                let mut j = k / 2;
+                while j >= 1 {
+                    job.dispatch(
+                        &PAGED_KV_BITONIC_STEP_K,
+                        &[half_u, u(op, k)?, u(op, j)?],
+                        &[&keys, &vals],
+                        half_grid,
+                    )?;
+                    j /= 2;
+                }
+                k *= 2;
+            }
+            let res_bytes = (dims.num_tokens as u64)
+                .checked_mul(4)
+                .ok_or_else(|| overflow(op, "resolved slot buffer byte length overflows"))?;
+            let resolved = job.scratch(res_bytes)?;
+            job.dispatch(
+                &PAGED_KV_SLOT_MASK_K,
+                &[u(op, dims.num_tokens)?],
+                &[&keys, &vals, &resolved],
+                self.lanes(dims.num_tokens)?,
+            )?;
+            Some(resolved)
+        } else {
+            None
+        };
+        let slots_in: &dyn Binding = match resolved_buf {
+            Some(ref r) => r,
+            None => &mb,
+        };
+
         match page_dtype {
             ojas_core::KvPageDType::F32 => {
                 let tok_stride = product(op, &[dims.kv_heads, dims.head_dim])?;
@@ -5979,7 +6054,7 @@ impl BackendModule for WgpuBackend {
                 job.dispatch(
                     &PAGED_KV_WRITE_F32_K,
                     &words,
-                    &[&sb, &mb, &cb],
+                    &[&sb, slots_in, &status, &cb],
                     self.lanes(total)?,
                 )?;
             }
@@ -6003,7 +6078,7 @@ impl BackendModule for WgpuBackend {
                 job.dispatch(
                     &PAGED_KV_WRITE_BF16_K,
                     &words,
-                    &[&sb, &mb, &cb],
+                    &[&sb, slots_in, &status, &cb],
                     self.lanes(total_pairs)?,
                 )?;
             }
@@ -6020,7 +6095,7 @@ impl BackendModule for WgpuBackend {
                 job.dispatch(
                     &PAGED_KV_WRITE_Q8_K,
                     &words,
-                    &[&sb, &mb, &cb],
+                    &[&sb, slots_in, &status, &cb],
                     self.lanes(total)?,
                 )?;
             }
@@ -9274,3 +9349,46 @@ mod wgf;
 
 #[cfg(test)]
 mod wgfadv;
+
+#[cfg(test)]
+mod paged_kv_wgsl_tests {
+    use ojas_kernels::{wgsl_module, WgslModule};
+
+    #[test]
+    fn paged_kv_block_wgsl_validates_with_naga_and_uses_raise_range() {
+        let src = wgsl_module(WgslModule::PagedKvBlock).expect("PagedKvBlock source");
+        let module = wgpu::naga::front::wgsl::parse_str(&src)
+            .unwrap_or_else(|e| panic!("WGSL parse failed:\n{}", e.emit_to_string(&src)));
+        let mut validator = wgpu::naga::valid::Validator::new(
+            wgpu::naga::valid::ValidationFlags::all(),
+            wgpu::naga::valid::Capabilities::all(),
+        );
+        validator
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("WGSL validation failed: {e:?}"));
+
+        // Ensure all required entry points exist.
+        for ep in [
+            "paged_kv_slot_prep",
+            "paged_kv_bitonic_step",
+            "paged_kv_slot_mask",
+            "paged_kv_write_f32",
+            "paged_kv_write_bf16",
+            "paged_kv_write_q8",
+            "paged_attn_fwd",
+        ] {
+            assert!(
+                module.entry_points.iter().any(|e| e.name == ep),
+                "missing WGSL entry point {ep}"
+            );
+        }
+
+        // Verify range checks use raise_range() and not raise().
+        let body = &src[src.find("fn paged_kv_slot_prep").unwrap()..];
+        assert!(body.contains("raise_range()"));
+        assert!(!body.contains("if (slot >= total_slots) { raise();"));
+        assert!(!body.contains("if (sl < tq) { raise();"));
+        assert!(!body.contains("if (lb >= max_blocks) { raise();"));
+        assert!(!body.contains("if (phys >= num_blocks) { raise();"));
+    }
+}
