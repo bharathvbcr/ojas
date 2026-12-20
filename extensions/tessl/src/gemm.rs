@@ -17,7 +17,7 @@
 use objc2::runtime::ProtocolObject;
 use objc2_metal::MTLComputePipelineState;
 
-use crate::runtime::{mtl_size, BufferKind, GpuRuntime, PrecisionMode};
+use crate::runtime::{mtl_size, GpuRuntime, PrecisionMode};
 use crate::tensor::{DType, Tensor};
 
 #[derive(Clone, Copy)]
@@ -1224,6 +1224,36 @@ fn epi_exact_f32_kernel(tile: EpiTile) -> (&'static str, TileGeom) {
     }
 }
 
+/// Whether the cooperative exact-f32 kernels take 64×64 rather than 128×64.
+/// Matches [`coop_narrow`] for f32 (`N <= 512`), which [`epi_exact_f32_kernel`]
+/// also uses.
+fn exact_f32_coop_narrow(n: usize) -> bool {
+    n <= 512
+}
+
+/// Exact-f32 cooperative kernel (`RELAXED=false`, 4 simdgroups) for NN, TN or NT.
+fn exact_f32_coop_kernel(layout: Layout, narrow: bool) -> (&'static str, TileGeom) {
+    match (layout, narrow) {
+        (Layout::NN, true) => ("matmul2d_tensorops_f32_exact_64x64_sg4", TILE_COOP_NARROW),
+        (Layout::NN, false) => ("matmul2d_tensorops_f32_exact", TILE_COOP_DEFAULT),
+        (Layout::TN, true) => ("matmul2d_tensorops_tn_f32_exact_64x64_sg4", TILE_COOP_NARROW),
+        (Layout::TN, false) => ("matmul2d_tensorops_tn_f32_exact", TILE_COOP_DEFAULT),
+        (Layout::NT, true) => ("matmul2d_tensorops_nt_f32_exact_64x64_sg4", TILE_COOP_NARROW),
+        (Layout::NT, false) => ("matmul2d_tensorops_nt_f32_exact", TILE_COOP_DEFAULT),
+    }
+}
+
+/// Exact-f32 cooperative NT bias kernel (`RELAXED=false`, `STRICT=true`, 4
+/// simdgroups). Uses the same tile rule as [`exact_f32_coop_kernel`] for NT so
+/// fused bias matches `ExactF32.nt` + separate bias add bit-for-bit at every shape.
+fn exact_f32_nt_bias_kernel(narrow: bool) -> (&'static str, TileGeom) {
+    if narrow {
+        ("matmul2d_tensorops_nt_f32_exact_bias_64x64_sg4", TILE_COOP_NARROW)
+    } else {
+        ("matmul2d_tensorops_nt_f32_exact_bias", TILE_COOP_DEFAULT)
+    }
+}
+
 /// Fewer 128×64 tiles than this leave the M5 Pro's GPU underfilled, and the
 /// 64×64 tile, four times as many threadgroups, wins (bf16, below).
 const COOP_GRID_FILL_TILES: usize = 64;
@@ -1399,12 +1429,16 @@ pub fn gemm_train(a: &Tensor, b: &Tensor, c: &Tensor, backend: GemmBackend) -> R
 }
 
 /// The operand precision of a caller that chooses per call rather than
-/// through the runtime's [`PrecisionMode`]. Both accumulate in f32 into an f32
+/// through the runtime's [`PrecisionMode`]. All accumulate in f32 into an f32
 /// C on the TensorOps backend.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GemmOperands {
     /// f32 operands, exact (not `relaxed_precision`) products.
     ExactF32,
+    /// f32 operands, relaxed-precision (`RELAXED=true`) cooperative 4-simdgroup
+    /// TensorOps kernels, selected per call without toggling global
+    /// `GpuRuntime::set_relaxed_precision`.
+    RelaxedF32,
     /// Operands rounded to bf16 ([`gemm_bf16`], [`gemm_tn_bf16`], [`gemm_nt_bf16`]).
     Bf16,
 }
@@ -1423,11 +1457,22 @@ impl GemmOperands {
     pub fn nn(self, a: &Tensor, b: &Tensor, c: &Tensor) -> Result<(), String> {
         match self {
             Self::ExactF32 => {
-                Self::exact(a.runtime(), "GemmOperands::nn")?;
+                const WHAT: &str = "GemmOperands::nn";
+                let rt = a.runtime();
+                Self::exact(rt, WHAT)?;
                 // `gemm` takes bf16 and f16 too; the exact lane must not.
-                validate_gemm(a, b, c, Layout::NN, false, "GemmOperands::nn")?;
-                gemm(a, b, c, GemmBackend::TensorOps)
+                let (m, n, k) = validate_gemm(a, b, c, Layout::NN, false, WHAT)?;
+                if !rt.has_tensorops() {
+                    return Err(format!("{WHAT}: TensorOps is unavailable on this device"));
+                }
+                if let Some(k_tile) = nn_splitk_k_tile(m, n, k) {
+                    return gemm_nn_splitk_f32(a, b, c, (m, n, k), k_tile);
+                }
+                let (kernel, tile) = exact_f32_coop_kernel(Layout::NN, exact_f32_coop_narrow(n));
+                let pipeline = rt.pipeline(kernel)?;
+                dispatch_tensorops_nn_coop(rt, &pipeline, a, b, c, m, n, k, tile)
             }
+            Self::RelaxedF32 => gemm_f32_relaxed(a, b, c),
             Self::Bf16 => gemm_bf16(a, b, c),
         }
     }
@@ -1436,9 +1481,21 @@ impl GemmOperands {
     pub fn tn(self, a_km: &Tensor, b_kn: &Tensor, c: &Tensor) -> Result<(), String> {
         match self {
             Self::ExactF32 => {
-                Self::exact(a_km.runtime(), "GemmOperands::tn")?;
-                gemm_tn_f32(a_km, b_kn, c, GemmBackend::TensorOps)
+                const WHAT: &str = "GemmOperands::tn";
+                let rt = a_km.runtime();
+                Self::exact(rt, WHAT)?;
+                let (m, n, k) = validate_gemm(a_km, b_kn, c, Layout::TN, false, WHAT)?;
+                if !rt.has_tensorops() {
+                    return Err(format!("{WHAT}: TensorOps is unavailable on this device"));
+                }
+                if let Some(k_tile) = tn_par_k_tile(m, n, k) {
+                    return gemm_tn_splitk_par_f32(a_km, b_kn, c, k_tile);
+                }
+                let (kernel, tile) = exact_f32_coop_kernel(Layout::TN, exact_f32_coop_narrow(n));
+                let pipeline = rt.pipeline(kernel)?;
+                dispatch_tensorops_nn_coop(rt, &pipeline, a_km, b_kn, c, m, n, k, tile)
             }
+            Self::RelaxedF32 => gemm_tn_f32_relaxed(a_km, b_kn, c),
             Self::Bf16 => gemm_tn_bf16(a_km, b_kn, c),
         }
     }
@@ -1447,10 +1504,32 @@ impl GemmOperands {
     pub fn nt(self, a_mk: &Tensor, b_nk: &Tensor, c: &Tensor) -> Result<(), String> {
         match self {
             Self::ExactF32 => {
-                Self::exact(a_mk.runtime(), "GemmOperands::nt")?;
-                gemm_nt_f32(a_mk, b_nk, c, GemmBackend::TensorOps)
+                const WHAT: &str = "GemmOperands::nt";
+                let rt = a_mk.runtime();
+                Self::exact(rt, WHAT)?;
+                let (m, n, k) = validate_gemm(a_mk, b_nk, c, Layout::NT, false, WHAT)?;
+                if !rt.has_tensorops() {
+                    return Err(format!("{WHAT}: TensorOps is unavailable on this device"));
+                }
+                let (kernel, tile) = exact_f32_coop_kernel(Layout::NT, exact_f32_coop_narrow(n));
+                let pipeline = rt.pipeline(kernel)?;
+                dispatch_tensorops_nn_coop(rt, &pipeline, a_mk, b_nk, c, m, n, k, tile)
             }
+            Self::RelaxedF32 => gemm_nt_f32_relaxed(a_mk, b_nk, c),
             Self::Bf16 => gemm_nt_bf16(a_mk, b_nk, c),
+        }
+    }
+
+    /// `C = A @ B^T + bias[N]`, B stored `[N, K]`, fused in the cooperative
+    /// register epilogue.
+    pub fn nt_bias(self, a_mk: &Tensor, b_nk: &Tensor, c: &Tensor, bias: &Tensor) -> Result<(), String> {
+        match self {
+            Self::ExactF32 => {
+                Self::exact(a_mk.runtime(), "GemmOperands::nt_bias")?;
+                gemm_nt_f32_bias(a_mk, b_nk, c, bias)
+            }
+            Self::RelaxedF32 => gemm_nt_f32_relaxed_bias(a_mk, b_nk, c, bias),
+            Self::Bf16 => gemm_nt_bf16_bias(a_mk, b_nk, c, bias, false),
         }
     }
 
@@ -1458,11 +1537,15 @@ impl GemmOperands {
     /// overwriting it, in the GEMM itself (no temporary, no second pass).
     /// Exact f32 accumulates the products into `C` as it goes, so the sum is
     /// rounded in a different order from `C + (A @ B)` and the bits differ;
-    /// bf16 operands add the f32 product to `C` once, as `C + (A @ B)` does.
+    /// bf16 and relaxed f32 add the f32 product to `C` once, as `C + (A @ B)`
+    /// does.
     pub fn nn_acc(self, a: &Tensor, b: &Tensor, c: &Tensor) -> Result<(), String> {
         const WHAT: &str = "GemmOperands::nn_acc";
         let dims = validate_gemm(a, b, c, Layout::NN, self == Self::Bf16, WHAT)?;
         self.accum_lane(a, c, WHAT)?;
+        if self == Self::RelaxedF32 {
+            return nn_accum_relaxed_f32(a, b, c, dims);
+        }
         nn_accum(a, b, c, dims, self == Self::Bf16)
     }
 
@@ -1472,6 +1555,11 @@ impl GemmOperands {
         const WHAT: &str = "GemmOperands::tn_acc";
         let dims = validate_gemm(a_km, b_kn, c, Layout::TN, self == Self::Bf16, WHAT)?;
         self.accum_lane(a_km, c, WHAT)?;
+        if self == Self::RelaxedF32 {
+            let rt = a_km.runtime();
+            let pipeline = rt.pipeline("matmul2d_tensorops_tn_accum_f32_relaxed")?;
+            return dispatch_tensorops_accum(rt, &pipeline, a_km, b_kn, c, dims.0, dims.1, dims.2, TILE_COOP_ACCUM);
+        }
         tn_accum(a_km, b_kn, c, dims, self == Self::Bf16)
     }
 
@@ -1481,10 +1569,15 @@ impl GemmOperands {
         const WHAT: &str = "GemmOperands::nt_acc";
         let dims = validate_gemm(a_mk, b_nk, c, Layout::NT, self == Self::Bf16, WHAT)?;
         self.accum_lane(a_mk, c, WHAT)?;
+        if self == Self::RelaxedF32 {
+            let rt = a_mk.runtime();
+            let pipeline = rt.pipeline("matmul2d_tensorops_nt_accum_f32_relaxed")?;
+            return dispatch_tensorops_accum(rt, &pipeline, a_mk, b_nk, c, dims.0, dims.1, dims.2, TILE_COOP_ACCUM);
+        }
         nt_accum(a_mk, b_nk, c, dims, self == Self::Bf16)
     }
 
-    /// The accumulate kernels are TensorOps kernels on either lane.
+    /// The accumulate kernels are TensorOps kernels on every lane.
     fn accum_lane(self, a: &Tensor, c: &Tensor, what: &str) -> Result<(), String> {
         let rt = a.runtime();
         match self {
@@ -1495,88 +1588,70 @@ impl GemmOperands {
                 }
                 Ok(())
             }
+            Self::RelaxedF32 => check_relaxed_f32_lane(rt, what),
             Self::Bf16 => check_bf16_lane(rt, c, what),
         }
     }
-
-    /// Device bytes [`Self::nn`] allocates for itself on an f32 `A [m, k]`
-    /// and a `B [k, n]` of dtype `b`, at allocated sizes
-    /// ([`GpuRuntime::allocated_bytes_for`]): a bf16 copy of each f32 operand
-    /// under [`Self::Bf16`] (a bf16 `B`, such as a bf16-stored weight, is
-    /// used as it is), nothing under [`Self::ExactF32`]. Like every
-    /// temporary, they stay allocated until the next waited commit.
-    #[allow(dead_code)]
-    pub(crate) fn nn_scratch_bytes(self, m: usize, n: usize, k: usize, b: DType) -> u64 {
-        match self {
-            Self::ExactF32 => 0,
-            Self::Bf16 => bf16_copies(m.saturating_mul(k), narrowed(k.saturating_mul(n), b)),
-        }
-    }
-
-    /// As [`Self::nn_scratch_bytes`], for [`Self::tn`] (`C [m, n]`, shared
-    /// dimension `k`): the parallel split-K's partition scratch
-    /// ([`tn_par_k_tile`] under [`Self::ExactF32`], [`tn_par_bf16_k_tile`]
-    /// under [`Self::Bf16`]), or the transposed `A` a device without
-    /// TensorOps takes.
-    #[allow(dead_code)]
-    pub(crate) fn tn_scratch_bytes(self, has_tensorops: bool, m: usize, n: usize, k: usize) -> u64 {
-        match self {
-            Self::Bf16 => {
-                let split = if prefer_tn_splitk(m, n, k) {
-                    let slice = m.saturating_mul(n).div_ceil(4).saturating_mul(4);
-                    f32_temp(slice.saturating_mul(k.div_ceil(tn_par_bf16_k_tile(m, n, k))))
-                } else {
-                    0
-                };
-                bf16_copies(k.saturating_mul(m), k.saturating_mul(n)).saturating_add(split)
-            }
-            Self::ExactF32 if !(USE_TN_NT_DESCRIPTORS && has_tensorops) => f32_temp(m.saturating_mul(k)),
-            Self::ExactF32 => tn_par_k_tile(m, n, k).map_or(0, |k_tile| {
-                // Each partition's slice is padded to 16 bytes.
-                let slice = m.saturating_mul(n).div_ceil(4).saturating_mul(4);
-                f32_temp(slice.saturating_mul(k.div_ceil(k_tile)))
-            }),
-        }
-    }
-
-    /// As [`Self::nn_scratch_bytes`], for [`Self::nt`] (`C [m, n]`, shared
-    /// dimension `k`, `B` of dtype `b`): under [`Self::ExactF32`], the
-    /// transposed `B` a device without TensorOps takes.
-    #[allow(dead_code)]
-    pub(crate) fn nt_scratch_bytes(self, has_tensorops: bool, m: usize, n: usize, k: usize, b: DType) -> u64 {
-        match self {
-            Self::Bf16 => bf16_copies(m.saturating_mul(k), narrowed(n.saturating_mul(k), b)),
-            Self::ExactF32 if !(USE_TN_NT_DESCRIPTORS && has_tensorops) => f32_temp(k.saturating_mul(n)),
-            Self::ExactF32 => 0,
-        }
-    }
 }
 
-/// Allocated bytes of the bf16 operand copies [`ensure_bf16`] makes, of
-/// `a` and `b` elements (0: the operand is already bf16, no copy).
-#[allow(dead_code)]
-fn bf16_copies(a: usize, b: usize) -> u64 {
-    [a, b]
-        .iter()
-        .filter(|&&n| n > 0)
-        .map(|&n| GpuRuntime::allocated_bytes_for(n.saturating_mul(2), BufferKind::Cold))
-        .fold(0, u64::saturating_add)
-}
-
-/// Elements [`ensure_bf16`] copies for an operand of `n` elements of `dtype`.
-#[allow(dead_code)]
-fn narrowed(n: usize, dtype: DType) -> usize {
-    if dtype == DType::BF16 {
-        0
-    } else {
-        n
+/// The relaxed-f32 lane's precondition: TensorOps.
+fn check_relaxed_f32_lane(rt: &GpuRuntime, what: &str) -> Result<(), String> {
+    if !rt.has_tensorops() {
+        return Err(format!(
+            "{what}: relaxed f32 GEMM needs TensorOps, which this device lacks"
+        ));
     }
+    Ok(())
 }
 
-/// Allocated bytes of one f32 temporary (`alloc_temp_f32`, from the pool).
-#[allow(dead_code)]
-fn f32_temp(n: usize) -> u64 {
-    GpuRuntime::allocated_bytes_for(n.saturating_mul(4), BufferKind::Cold)
+/// `C[M,N] = A[M,K] @ B[K,N]` with relaxed-precision f32 products (`RELAXED=true`)
+/// on the 4-simdgroup cooperative TensorOps kernels, selected per call without
+/// toggling [`GpuRuntime::set_relaxed_precision`].
+pub fn gemm_f32_relaxed(a: &Tensor, b: &Tensor, c: &Tensor) -> Result<(), String> {
+    const ENTRY: &str = "gemm_f32_relaxed";
+    let (m, n, k) = validate_gemm(a, b, c, Layout::NN, false, ENTRY)?;
+    let rt = a.runtime();
+    check_relaxed_f32_lane(rt, ENTRY)?;
+    let (kernel, geom) = nn_coop_kernel(m, n, k, CoopElem::RelaxedF32);
+    let pipeline = rt.pipeline(kernel)?;
+    dispatch_tensorops_nn_coop(rt, &pipeline, a, b, c, m, n, k, geom)
+}
+
+/// `C[M,N] = A[K,M]^T @ B[K,N]` (TN) with relaxed-precision f32 products
+/// (`RELAXED=true`) on the 4-simdgroup cooperative TensorOps kernel.
+pub fn gemm_tn_f32_relaxed(a_km: &Tensor, b_kn: &Tensor, c: &Tensor) -> Result<(), String> {
+    const ENTRY: &str = "gemm_tn_f32_relaxed";
+    let (m, n, k) = validate_gemm(a_km, b_kn, c, Layout::TN, false, ENTRY)?;
+    let rt = a_km.runtime();
+    check_relaxed_f32_lane(rt, ENTRY)?;
+    let pipeline = rt.pipeline("matmul2d_tensorops_tn_f32_relaxed")?;
+    dispatch_tensorops_nn_coop(rt, &pipeline, a_km, b_kn, c, m, n, k, TILE_COOP_TN_NT)
+}
+
+/// `C[M,N] = A[M,K] @ B[N,K]^T` (NT) with relaxed-precision f32 products
+/// (`RELAXED=true`) on the 4-simdgroup cooperative TensorOps kernel.
+pub fn gemm_nt_f32_relaxed(a_mk: &Tensor, b_nk: &Tensor, c: &Tensor) -> Result<(), String> {
+    const ENTRY: &str = "gemm_nt_f32_relaxed";
+    let (m, n, k) = validate_gemm(a_mk, b_nk, c, Layout::NT, false, ENTRY)?;
+    let rt = a_mk.runtime();
+    check_relaxed_f32_lane(rt, ENTRY)?;
+    let pipeline = rt.pipeline("matmul2d_tensorops_nt_f32_relaxed")?;
+    dispatch_tensorops_nn_coop(rt, &pipeline, a_mk, b_nk, c, m, n, k, TILE_COOP_TN_NT)
+}
+
+/// `C += A[M,K] @ B[K,N]` for [`GemmOperands::RelaxedF32`] via the cooperative
+/// relaxed-f32 epilogue kernel (`beta = 1`), without toggling global
+/// `relaxed_precision`.
+fn nn_accum_relaxed_f32(a: &Tensor, b: &Tensor, c: &Tensor, (m, n, k): (usize, usize, usize)) -> Result<(), String> {
+    let rt = a.runtime();
+    let chosen = epi_tile_auto(m, n, CoopElem::RelaxedF32);
+    let (kernel, tile) = epi_kernel(CoopElem::RelaxedF32, chosen)?;
+    let pipeline = rt.pipeline(kernel)?;
+    let epi = Epilogue {
+        beta: 1.0,
+        ..Epilogue::default()
+    };
+    dispatch_tensorops_epi(rt, &pipeline, a, b, c, m, n, k, tile, epi)
 }
 
 /// The bf16 lane's preconditions: TensorOps, and an f32 destination.
@@ -2483,15 +2558,63 @@ pub fn gemm_nt_f16_bias(a_mk: &Tensor, b_nk: &Tensor, c: &Tensor, bias: &Tensor)
     let b_h = ensure_f16(b_nk)?;
     let pipeline = rt.pipeline("matmul2d_tensorops_nt_f16_f32_bias")?;
     let tile = TILE_COOP_TN_NT;
+    dispatch_nt_bias(rt, &pipeline, &a_h, &b_h, c, bias, m, n, k, false, tile)
+}
+
+/// Validate a per-column f32 `bias` for an NT-bias GEMM (`bias[N]`, 16-byte
+/// aligned, same runtime as `rt`, disjoint from `c`).
+fn validate_nt_bias(
+    rt: &std::sync::Arc<GpuRuntime>,
+    c: &Tensor,
+    bias: &Tensor,
+    n: usize,
+    entry: &str,
+) -> Result<(), String> {
+    bias.validate()?;
+    if bias.dtype != DType::F32 {
+        return Err(format!("{entry}: bias must be f32, got {:?}", bias.dtype));
+    }
+    if !std::sync::Arc::ptr_eq(rt, bias.runtime()) {
+        return Err(format!("{entry}: bias belongs to a different runtime"));
+    }
+    if bias.numel() != n {
+        return Err(format!(
+            "{entry}: bias is per-column and must hold exactly N = {n} elements, got {}",
+            bias.numel()
+        ));
+    }
+    require_view_alignment(bias, entry, "bias")?;
+    if bias.overlaps(c) {
+        return Err(format!("{entry}: bias must not overlap the output"));
+    }
+    Ok(())
+}
+
+/// Encode one cooperative NT-bias GEMM dispatch (`NT_COOP_EPI_KERNEL` /
+/// `NT_COOP_RELAXED_EPI_KERNEL`).
+#[allow(clippy::too_many_arguments)]
+fn dispatch_nt_bias(
+    rt: &GpuRuntime,
+    pipeline: &ProtocolObject<dyn MTLComputePipelineState>,
+    a: &Tensor,
+    b: &Tensor,
+    c: &Tensor,
+    bias: &Tensor,
+    m: usize,
+    n: usize,
+    k: usize,
+    round_bf16: bool,
+    tile: TileGeom,
+) -> Result<(), String> {
     let tiles_n = n.div_ceil(tile.sn);
     let tiles_m = m.div_ceil(tile.sm);
     let tg = morton_tg_count(tiles_n, tiles_m);
-    let tpt = threads_per_tg(&pipeline, tile);
-    crate::dispatch::check_threadgroup_limit(rt, &pipeline, tpt)?;
+    let tpt = threads_per_tg(pipeline, tile);
+    crate::dispatch::check_threadgroup_limit(rt, pipeline, tpt)?;
     rt.with_binder(|bnd| {
-        bnd.set_pipeline(&pipeline);
-        bnd.bind_tensor(&a_h, 0);
-        bnd.bind_tensor(&b_h, 1);
+        bnd.set_pipeline(pipeline);
+        bnd.bind_tensor(a, 0);
+        bnd.bind_tensor(b, 1);
         bnd.bind_tensor(c, 2);
         bnd.bind_u32(m as u32, 3);
         bnd.bind_u32(n as u32, 4);
@@ -2499,10 +2622,53 @@ pub fn gemm_nt_f16_bias(a_mk: &Tensor, b_nk: &Tensor, c: &Tensor, bias: &Tensor)
         bnd.bind_u32(tiles_n as u32, 6);
         bnd.bind_u32(tiles_m as u32, 7);
         bnd.bind_tensor(bias, 8);
-        bnd.bind_u32(0u32, 9);
+        bnd.bind_u32(u32::from(round_bf16), 9);
         bnd.dispatch(mtl_size(tg, 1, 1), mtl_size(tpt, 1, 1));
         Ok(())
     })
+}
+
+/// `C[M,N] = f32(A[M,K] @ B[N,K]^T) + bias[N]` in one dispatch with exact f32
+/// operands (`RELAXED=false`), f32 register accumulation, and strict f32 bias
+/// addition (`STRICT=true`) in the cooperative epilogue.
+///
+/// Uses the same tile geometry (`128×64` or `64×64` sg4) as
+/// [`GemmOperands::ExactF32`]'s `nt`, so the fused output is bit-identical to
+/// `GemmOperands::ExactF32.nt` followed by a separate f32 bias-add pass.
+///
+/// `bias` is f32 with exactly `N` elements, 16-byte aligned, on the same
+/// runtime, and disjoint from `c`. Requires TensorOps; non-TensorOps devices
+/// are refused.
+pub fn gemm_nt_f32_bias(a_mk: &Tensor, b_nk: &Tensor, c: &Tensor, bias: &Tensor) -> Result<(), String> {
+    const ENTRY: &str = "gemm_nt_f32_bias";
+    let (m, n, k) = validate_gemm(a_mk, b_nk, c, Layout::NT, false, ENTRY)?;
+    let rt = a_mk.runtime();
+    if !rt.has_tensorops() {
+        return Err(format!(
+            "{ENTRY}: exact-f32 NT bias needs TensorOps, which this device lacks"
+        ));
+    }
+    validate_nt_bias(rt, c, bias, n, ENTRY)?;
+    let (kernel, tile) = exact_f32_nt_bias_kernel(exact_f32_coop_narrow(n));
+    let pipeline = rt.pipeline(kernel)?;
+    dispatch_nt_bias(rt, &pipeline, a_mk, b_nk, c, bias, m, n, k, false, tile)
+}
+
+/// `C[M,N] = A[M,K] @ B[N,K]^T + bias[N]` in one dispatch with relaxed-precision
+/// f32 products (`RELAXED=true`) and strict f32 bias addition (`STRICT=true`)
+/// in the cooperative register epilogue (`matmul2d_tensorops_nt_f32_relaxed_bias`).
+///
+/// Selected per call without toggling [`GpuRuntime::set_relaxed_precision`].
+/// `bias` is f32 with exactly N elements, 16-byte aligned, on the same runtime,
+/// and disjoint from `c`. Requires TensorOps.
+pub fn gemm_nt_f32_relaxed_bias(a_mk: &Tensor, b_nk: &Tensor, c: &Tensor, bias: &Tensor) -> Result<(), String> {
+    const ENTRY: &str = "gemm_nt_f32_relaxed_bias";
+    let (m, n, k) = validate_gemm(a_mk, b_nk, c, Layout::NT, false, ENTRY)?;
+    let rt = a_mk.runtime();
+    check_relaxed_f32_lane(rt, ENTRY)?;
+    validate_nt_bias(rt, c, bias, n, ENTRY)?;
+    let pipeline = rt.pipeline("matmul2d_tensorops_nt_f32_relaxed_bias")?;
+    dispatch_nt_bias(rt, &pipeline, a_mk, b_nk, c, bias, m, n, k, false, TILE_COOP_TN_NT)
 }
 
 /// `C += A[K,M]^T @ B[K,N]` on the accumulate kernels, C not zeroed: bf16
@@ -3547,7 +3713,7 @@ mod stress_tests {
     }
 
     #[derive(Clone, Copy, Debug)]
-    enum Family {
+    pub(super) enum Family {
         Nn,
         NnRawBf16,
         Tn,
@@ -3589,21 +3755,236 @@ mod stress_tests {
         }
     }
 
-    /// One randomized case: run the family on GPU, compare against the CPU
-    /// reference inside a NaN-poisoned guard bank. Returns observed max error.
-    fn run_case(rt: &std::sync::Arc<GpuRuntime>, rng: &mut Rng, family: Family, seed_note: u64) -> f32 {
-        let m = sample_dim(rng);
-        let n = sample_dim(rng);
-        let mut k = sample_k(rng);
-        // Bound the CPU reference cost; split-K shapes are small-MN anyway.
-        if m * n * k > 24_000_000 {
-            k = (24_000_000 / (m * n)).max(1);
+    const DEFAULT_STRESS_SEED: u64 = 0x5EED_2026_0830u64;
+
+    /// Strict `STRESS_SEED` parser: accepts non-zero decimal or `0x`/`0X`-prefixed
+    /// `u64` hex and rejects empty, zero, signed, whitespace-padded, malformed,
+    /// or overflowing input.
+    pub(super) fn parse_stress_seed(raw: &str) -> Result<u64, String> {
+        if raw.is_empty() {
+            return Err("empty seed".to_string());
         }
+        let val = if let Some(hex) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
+            if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(format!("malformed hex seed {raw:?}"));
+            }
+            u64::from_str_radix(hex, 16).map_err(|e| format!("hex seed {raw:?} overflowed u64: {e}"))?
+        } else {
+            if !raw.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(format!("malformed decimal seed {raw:?} (prefix hex with 0x)"));
+            }
+            raw.parse::<u64>()
+                .map_err(|e| format!("decimal seed {raw:?} overflowed u64: {e}"))?
+        };
+        if val == 0 {
+            return Err("seed must be non-zero".to_string());
+        }
+        Ok(val)
+    }
+
+    fn stress_seed_from_env() -> u64 {
+        match std::env::var("STRESS_SEED") {
+            Ok(raw) => parse_stress_seed(&raw).unwrap_or_else(|e| panic!("invalid STRESS_SEED={raw:?}: {e}")),
+            Err(std::env::VarError::NotPresent) => DEFAULT_STRESS_SEED,
+            Err(e) => panic!("invalid STRESS_SEED: {e}"),
+        }
+    }
+
+    /// Selectable NN kernels across `nn_coop_kernel`, `nn_f32_route`, and
+    /// `dispatch_simdgroup`.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum NnKernel {
+        CoopWide = 0,
+        CoopNarrow = 1,
+        F32Single = 2,
+        F32SplitK = 3,
+        SimdgroupAligned = 4,
+        SimdgroupEdges = 5,
+    }
+
+    impl NnKernel {
+        pub(super) const ALL: [NnKernel; 6] = [
+            NnKernel::CoopWide,
+            NnKernel::CoopNarrow,
+            NnKernel::F32Single,
+            NnKernel::F32SplitK,
+            NnKernel::SimdgroupAligned,
+            NnKernel::SimdgroupEdges,
+        ];
+
+        pub(super) fn name(self) -> &'static str {
+            match self {
+                NnKernel::CoopWide => "matmul2d_tensorops_bf16_f32",
+                NnKernel::CoopNarrow => "matmul2d_tensorops_bf16_f32_64x64_sg4",
+                NnKernel::F32Single => "matmul2d_tensorops_f32",
+                NnKernel::F32SplitK => "gemm_nn_splitk_f32",
+                NnKernel::SimdgroupAligned => "matmul_simdgroup_f32",
+                NnKernel::SimdgroupEdges => "matmul_simdgroup_edges_f32",
+            }
+        }
+    }
+
+    #[derive(Clone, Debug, Default)]
+    pub(super) struct NnCoverage {
+        counts: [usize; 6],
+        nn_total: usize,
+    }
+
+    impl NnCoverage {
+        pub(super) fn record(&mut self, kernel: NnKernel) {
+            self.counts[kernel as usize] += 1;
+            self.nn_total += 1;
+        }
+
+        pub(super) fn check_min_fraction(&self, min_fraction: f64) -> Result<(), String> {
+            if self.nn_total == 0 {
+                return Err("no NN fuzz cases were executed".to_string());
+            }
+            for k in NnKernel::ALL {
+                let count = self.counts[k as usize];
+                let frac = count as f64 / self.nn_total as f64;
+                if frac < min_fraction {
+                    return Err(format!(
+                        "selectable NN kernel {} selected in {count}/{} NN cases ({:.2}% < {:.2}%)",
+                        k.name(),
+                        self.nn_total,
+                        frac * 100.0,
+                        min_fraction * 100.0
+                    ));
+                }
+            }
+            Ok(())
+        }
+
+        pub(super) fn summary(&self) -> String {
+            NnKernel::ALL
+                .iter()
+                .map(|&k| {
+                    let count = self.counts[k as usize];
+                    let pct = if self.nn_total == 0 {
+                        0.0
+                    } else {
+                        count as f64 * 100.0 / self.nn_total as f64
+                    };
+                    format!("{}={count}({pct:.1}%)", k.name())
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        }
+    }
+
+    pub(super) fn classify_nn_kernel(family: Family, m: usize, n: usize, k: usize, bf16: bool) -> Option<NnKernel> {
+        match family {
+            Family::NnRawBf16 => Some(if coop_narrow(m, n, CoopElem::Bf16) {
+                NnKernel::CoopNarrow
+            } else {
+                NnKernel::CoopWide
+            }),
+            Family::Nn if bf16 => Some(if coop_narrow(m, n, CoopElem::Bf16) {
+                NnKernel::CoopNarrow
+            } else {
+                NnKernel::CoopWide
+            }),
+            Family::Nn => Some(match nn_f32_route(m, n, k, Route::Default) {
+                NnF32Route::Single => NnKernel::F32Single,
+                NnF32Route::SequentialSplit(_) | NnF32Route::SmallPar(_) => NnKernel::F32SplitK,
+            }),
+            Family::NnSimdgroup => Some(
+                if !m.is_multiple_of(16) || !n.is_multiple_of(16) || !k.is_multiple_of(8) {
+                    NnKernel::SimdgroupEdges
+                } else {
+                    NnKernel::SimdgroupAligned
+                },
+            ),
+            Family::Tn | Family::Nt | Family::TnAccum | Family::NtAccum => None,
+        }
+    }
+
+    /// Sample `(m, n, k, bf16)` for one fuzz case, combining boundary-biased
+    /// `sample_dim`/`sample_k` with targeted regimes so every selectable NN
+    /// kernel reliably exceeds the 1% coverage gate.
+    fn sample_case_spec(rng: &mut Rng, family: Family) -> (usize, usize, usize, bool) {
         let bf16 = match family {
             Family::NnRawBf16 => true,
             Family::NnSimdgroup => false,
             _ => rng.below(2) == 0,
         };
+        let (m, n, mut k, cap_cost) = match family {
+            Family::NnRawBf16 | Family::Nn if bf16 && rng.below(5) == 0 => {
+                // Wide cooperative bf16 tile (`matmul2d_tensorops_bf16_f32`):
+                // requires n > 512, m >= 128, and ceil(m/128)*ceil(n/64) >= 64.
+                const WIDE_MS: &[usize] = &[896, 897, 1024, 1025];
+                const WIDE_NS: &[usize] = &[640, 641, 704, 768];
+                let m = WIDE_MS[rng.below(WIDE_MS.len())];
+                let n = WIDE_NS[rng.below(WIDE_NS.len())];
+                let k = 1 + rng.below(24);
+                (m, n, k, true)
+            }
+            Family::Nn if !bf16 && rng.below(5) < 2 => {
+                // Exact-f32 sequential split-K (`gemm_nn_splitk_f32`):
+                // requires m > 32, k * n >= 1 << 23, k >= 4 * k_tile.
+                const SPLITK_MS: &[usize] = &[33, 34, 35, 48, 64, 65];
+                const SPLITK_NK: &[(usize, usize)] = &[(1024, 8192), (1024, 8193), (2048, 4096), (2048, 4097)];
+                let m = SPLITK_MS[rng.below(SPLITK_MS.len())];
+                let (n, k) = SPLITK_NK[rng.below(SPLITK_NK.len())];
+                (m, n, k, false)
+            }
+            Family::NnSimdgroup if rng.below(3) == 0 => {
+                // Aligned simdgroup kernel (`matmul_simdgroup_f32`):
+                // requires m % 16 == 0, n % 16 == 0, k % 8 == 0.
+                let m = 16 * (1 + rng.below(10));
+                let n = 16 * (1 + rng.below(10));
+                let k = 8 * (1 + rng.below(32));
+                (m, n, k, true)
+            }
+            _ => (sample_dim(rng), sample_dim(rng), sample_k(rng), true),
+        };
+        if cap_cost && m * n * k > 24_000_000 {
+            k = (24_000_000 / (m * n)).max(1);
+        }
+        (m, n, k, bf16)
+    }
+
+    /// Cache-friendly ikj CPU reference for large split-K fuzz shapes.
+    fn gemm_f32_cpu_ikj(a: &[f32], b: &[f32], m: usize, n: usize, k: usize) -> Vec<f32> {
+        let mut c = vec![0.0f32; m * n];
+        for i in 0..m {
+            let c_row = &mut c[i * n..(i + 1) * n];
+            let a_row = &a[i * k..(i + 1) * k];
+            for (p, &aip) in a_row.iter().enumerate() {
+                let b_row = &b[p * n..(p + 1) * n];
+                for (dst, &bpj) in c_row.iter_mut().zip(b_row.iter()) {
+                    *dst += aip * bpj;
+                }
+            }
+        }
+        c
+    }
+
+    pub(super) fn simulate_nn_coverage(seed: u64, cases: usize) -> NnCoverage {
+        let mut rng = Rng::new(seed);
+        let mut coverage = NnCoverage::default();
+        for _ in 0..cases {
+            let family = FAMILIES[rng.below(FAMILIES.len())];
+            let (m, n, k, bf16) = sample_case_spec(&mut rng, family);
+            if let Some(kernel) = classify_nn_kernel(family, m, n, k, bf16) {
+                coverage.record(kernel);
+            }
+        }
+        coverage
+    }
+
+    /// One randomized case: run the family on GPU, compare against the CPU
+    /// reference inside a NaN-poisoned guard bank. Returns observed max error
+    /// and the selected NN kernel (if `family` is an NN family).
+    fn run_case(
+        rt: &std::sync::Arc<GpuRuntime>,
+        rng: &mut Rng,
+        family: Family,
+        seed_note: u64,
+    ) -> (f32, Option<NnKernel>) {
+        let (m, n, k, bf16) = sample_case_spec(rng, family);
+        let nn_kernel = classify_nn_kernel(family, m, n, k, bf16);
         rt.set_precision(if bf16 { PrecisionMode::Bf16 } else { PrecisionMode::F32 });
 
         let a_host: Vec<f32> = (0..m * k).map(|_| Rng::unit(rng)).collect();
@@ -3679,9 +4060,13 @@ mod stress_tests {
         let got = bank.buffer.read_f32();
         assert!(
             got[..16] == [777.0; 16] && got[m * n + 16..] == [777.0; 16],
-            "guard zone clobbered: {family:?} {m}x{n}x{k} seed={seed_note}"
+            "guard zone clobbered: {family:?} {m}x{n}x{k} seed={seed_note:#x}"
         );
-        let expected = gemm_f32_cpu(&a_ref, &b_ref, m, n, k);
+        let expected = if m * n * k > 24_000_000 {
+            gemm_f32_cpu_ikj(&a_ref, &b_ref, m, n, k)
+        } else {
+            gemm_f32_cpu(&a_ref, &b_ref, m, n, k)
+        };
         // f32 exact tracks the suite's 1e-4 gate; bf16 rounds inputs identically
         // on both sides, so only f32 reassociation remains (grows with K).
         let atol = if bf16 { 2e-3f32 } else { 1e-4 + 1e-7 * k as f32 };
@@ -3691,32 +4076,39 @@ mod stress_tests {
             let err = (x - want).abs();
             assert!(
                 x.is_finite() && err < atol,
-                "{family:?} {m}x{n}x{k} bf16={bf16} seed={seed_note} idx={i}: got {x} want {want} (atol {atol})"
+                "{family:?} {m}x{n}x{k} bf16={bf16} seed={seed_note:#x} idx={i}: got {x} want {want} (atol {atol})"
             );
             max_err = max_err.max(err);
         }
-        max_err
+        (max_err, nn_kernel)
     }
 
     fn fuzz(cases: usize) {
-        let seed = std::env::var("STRESS_SEED")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0x5EED_2026_0830u64);
+        let seed = stress_seed_from_env();
         let rt = GpuRuntime::new().expect("GpuRuntime::new");
         assert!(rt.has_tensorops(), "stress fuzz requires the TensorOps metallib");
         let mut rng = Rng::new(seed);
         let mut worst = 0.0f32;
+        let mut coverage = NnCoverage::default();
         for i in 0..cases {
             let family = FAMILIES[rng.below(FAMILIES.len())];
-            let err = run_case(&rt, &mut rng, family, seed);
+            let (err, nn_kernel) = run_case(&rt, &mut rng, family, seed);
+            if let Some(kernel) = nn_kernel {
+                coverage.record(kernel);
+            }
             worst = worst.max(err);
             if i % 50 == 0 {
                 eprintln!("fuzz case {i}/{cases} worst_err={worst:.3e}");
             }
         }
         rt.set_precision(PrecisionMode::F32);
-        eprintln!("gemm fuzz: {cases} cases seed={seed:#x} worst_err={worst:.3e}");
+        eprintln!(
+            "gemm fuzz: {cases} cases seed={seed:#x} worst_err={worst:.3e} nn_coverage=[{}]",
+            coverage.summary()
+        );
+        coverage
+            .check_min_fraction(0.01)
+            .unwrap_or_else(|e| panic!("gemm fuzz coverage gate failed (seed={seed:#x}): {e}"));
     }
 
     #[test]
@@ -3726,7 +4118,7 @@ mod stress_tests {
 
     /// Deep soak — `cargo test --release -- --ignored gemm_fuzz_deep`.
     #[test]
-    #[ignore = "requires local model weights, device, or opt-in benchmark run"]
+    #[ignore = "deep soak (2500 cases); run with cargo test --release -- --ignored gemm_fuzz_deep"]
     fn gemm_fuzz_deep() {
         fuzz(2500);
     }
@@ -4478,6 +4870,47 @@ mod coop_tile_select {
             }
         }
     }
+
+    /// Exact-f32 cooperative NN, TN, NT and NT-bias share the N <= 512 narrow rule.
+    #[test]
+    fn exact_f32_coop_selects_64x64_for_narrow_n_and_128x64_otherwise() {
+        assert!(exact_f32_coop_narrow(1));
+        assert!(exact_f32_coop_narrow(512));
+        assert!(!exact_f32_coop_narrow(513));
+        assert!(!exact_f32_coop_narrow(4096));
+
+        for (layout, narrow_name, wide_name) in [
+            (
+                Layout::NN,
+                "matmul2d_tensorops_f32_exact_64x64_sg4",
+                "matmul2d_tensorops_f32_exact",
+            ),
+            (
+                Layout::TN,
+                "matmul2d_tensorops_tn_f32_exact_64x64_sg4",
+                "matmul2d_tensorops_tn_f32_exact",
+            ),
+            (
+                Layout::NT,
+                "matmul2d_tensorops_nt_f32_exact_64x64_sg4",
+                "matmul2d_tensorops_nt_f32_exact",
+            ),
+        ] {
+            let (kn, gn) = exact_f32_coop_kernel(layout, true);
+            assert_eq!(kn, narrow_name);
+            assert_eq!((gn.sm, gn.sn, gn.simdgroups), (64, 64, 4));
+            let (kw, gw) = exact_f32_coop_kernel(layout, false);
+            assert_eq!(kw, wide_name);
+            assert_eq!((gw.sm, gw.sn, gw.simdgroups), (128, 64, 4));
+        }
+
+        let (bn, bgn) = exact_f32_nt_bias_kernel(true);
+        assert_eq!(bn, "matmul2d_tensorops_nt_f32_exact_bias_64x64_sg4");
+        assert_eq!((bgn.sm, bgn.sn, bgn.simdgroups), (64, 64, 4));
+        let (bw, bgw) = exact_f32_nt_bias_kernel(false);
+        assert_eq!(bw, "matmul2d_tensorops_nt_f32_exact_bias");
+        assert_eq!((bgw.sm, bgw.sn, bgw.simdgroups), (128, 64, 4));
+    }
 }
 
 /// What the hardware does with an operand view that starts off a 64-byte
@@ -5088,5 +5521,91 @@ mod small_m_select {
             .expect("refused");
         assert!(e.contains("scratch floats") || e.contains("does not fit"), "{e}");
         assert!(par_shape("call", (16, 512, 2048), 256, TILE_F32).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod fuzz_gate_tests {
+    use super::stress_tests::{classify_nn_kernel, parse_stress_seed, simulate_nn_coverage, NnCoverage, NnKernel};
+
+    #[test]
+    fn parse_stress_seed_accepts_decimal_and_hex() {
+        assert_eq!(parse_stress_seed("1").unwrap(), 1);
+        assert_eq!(parse_stress_seed("42").unwrap(), 42);
+        assert_eq!(parse_stress_seed("0xdeadbeef").unwrap(), 0xdeadbeef);
+        assert_eq!(parse_stress_seed("0XDEADBEEF").unwrap(), 0xdeadbeef);
+        assert_eq!(parse_stress_seed("0xffffffffffffffff").unwrap(), u64::MAX);
+        assert_eq!(parse_stress_seed("18446744073709551615").unwrap(), u64::MAX);
+    }
+
+    #[test]
+    fn parse_stress_seed_rejects_zero_empty_malformed_and_overflow() {
+        for bad in [
+            "",
+            "0",
+            "0x0",
+            "0X0000",
+            "0x",
+            "0X",
+            "deadbeef",
+            "-1",
+            "+1",
+            " 42",
+            "42 ",
+            "0x1_0000",
+            "0x10000000000000000",
+            "18446744073709551616",
+            "not_a_seed",
+        ] {
+            assert!(parse_stress_seed(bad).is_err(), "expected {bad:?} to be rejected");
+        }
+    }
+
+    #[test]
+    fn nn_coverage_passes_above_one_percent_and_trips_below() {
+        let mut cov = NnCoverage::default();
+        assert!(cov.check_min_fraction(0.01).is_err());
+
+        for &k in &NnKernel::ALL {
+            for _ in 0..2 {
+                cov.record(k);
+            }
+        }
+        assert!(cov.check_min_fraction(0.01).is_ok());
+
+        // Add enough non-SplitK cases so F32SplitK drops below 1% (2 / 202 < 0.01).
+        for _ in 0..190 {
+            cov.record(NnKernel::CoopNarrow);
+        }
+        let err = cov.check_min_fraction(0.01).unwrap_err();
+        assert!(
+            err.contains(NnKernel::F32SplitK.name()) || err.contains(NnKernel::CoopWide.name()),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn fuzz_sampler_hits_every_selectable_nn_kernel_at_least_one_percent() {
+        // Default seed, documented replay seed 0xdeadbeef, and a spread of other seeds.
+        let seeds = [0x5EED_2026_0830u64, 0xdeadbeef, 1, 7, 42, 999, 0xCAFEBABE];
+        for &seed in &seeds {
+            let quick = simulate_nn_coverage(seed, 160);
+            quick
+                .check_min_fraction(0.01)
+                .unwrap_or_else(|e| panic!("quick (160) failed for seed={seed:#x}: {e} ({})", quick.summary()));
+        }
+        let deep = simulate_nn_coverage(0xdeadbeef, 2500);
+        deep.check_min_fraction(0.01)
+            .unwrap_or_else(|e| panic!("deep (2500) failed: {e} ({})", deep.summary()));
+
+        // Verify classify_nn_kernel matches the wide-coop and split-K gates directly.
+        assert_eq!(
+            classify_nn_kernel(super::stress_tests::Family::NnRawBf16, 1024, 640, 16, true),
+            Some(NnKernel::CoopWide)
+        );
+        assert_eq!(
+            classify_nn_kernel(super::stress_tests::Family::Nn, 33, 1024, 8192, false),
+            Some(NnKernel::F32SplitK)
+        );
     }
 }

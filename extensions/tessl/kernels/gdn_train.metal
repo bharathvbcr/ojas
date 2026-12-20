@@ -102,7 +102,7 @@ kernel void gdn_train_fwd(
     const uint b = bh / H, h = bh % H, j0 = tg.x * BV;
     const uint hk = h / (H / Hk);
     const uint nc = (T + GDN_TRAIN_CKPT - 1) / GDN_TRAIN_CKPT;
-    const float scale = rsqrt((float)GDN_TRAIN_DK);
+    const float scale = precise::rsqrt((float)GDN_TRAIN_DK);
     const ulong srow = ((ulong)bh * GDN_TRAIN_DK + i) * Dv + j0;
 
     float S[BV];
@@ -210,7 +210,7 @@ kernel void gdn_train_bwd(
     const uint b = bh / H, h = bh % H, j0 = tg.x * BV;
     const uint hk = h / (H / Hk);
     const uint nc = (T + C - 1) / C;
-    const float scale = rsqrt((float)GDN_TRAIN_DK);
+    const float scale = precise::rsqrt((float)GDN_TRAIN_DK);
     const ulong srow = ((ulong)bh * GDN_TRAIN_DK + i) * Dv + j0;
     const ulong rows = (ulong)B * T * H;
     device float *mine = scratch + ((ulong)bh * ns + tg.x) * C * GDN_TRAIN_DK * BV;
@@ -383,7 +383,7 @@ kernel void gdn_train_bwd_finish(
             dqh += dq_part[(ulong)s * rows * GDN_TRAIN_DK + at];
             dkh += dk_part[(ulong)s * rows * GDN_TRAIN_DK + at];
         }
-        const float dyq = dqh * rsqrt((float)GDN_TRAIN_DK);
+        const float dyq = dqh * precise::rsqrt((float)GDN_TRAIN_DK);
         float p2[2] = {yq * dyq, yk * dkh}, dots[2];
         // red[0] holds the norms' sums (read above, ordered by this call's
         // barrier for j = 0); successive calls alternate buffers.
@@ -525,7 +525,7 @@ kernel void gdn_train_c_norm(
     const uint b = kbh / Hk, hk = kbh % Hk;
     const uint nc = (T + GDNC_C - 1) / GDNC_C;
     const ulong tp = (ulong)nc * GDNC_C;
-    const float scale = rsqrt((float)GDN_TRAIN_DK);
+    const float scale = precise::rsqrt((float)GDN_TRAIN_DK);
     for (uint rr = 0; rr < GDNC_C / 4; ++rr) {
         const uint ri = sg * (GDNC_C / 4) + rr;
         const uint t = chunk * GDNC_C + ri;
@@ -1371,7 +1371,7 @@ kernel void gdn_train_c_finish(
     float sq = 0.0f, sk = 0.0f;
     for (uint j = 0; j < ratio; ++j) {
         const ulong at = ((ulong)tok * H + (ulong)hk * ratio + j) * GDN_TRAIN_DK + i;
-        const float dyq = dqh[at] * rsqrt((float)GDN_TRAIN_DK), dyk = dkh[at];
+        const float dyq = dqh[at] * precise::rsqrt((float)GDN_TRAIN_DK), dyk = dkh[at];
         float p2[2] = {yq * dyq, yk * dyk}, dots[2];
         // red[0] holds the norms' sums (read above, ordered by this call's
         // barrier for j = 0); successive calls alternate buffers.

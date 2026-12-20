@@ -29,4 +29,4 @@ ojas-wgpu = { version = "0.1.0", path = "../ojas-wgpu" }
 ojas-test-support = { path = "../ojas-test-support" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-ojas-metal = { version = "0.1.0", path = "../ojas-metal" }
+ojas-metal = { version = "0.4.0", path = "../ojas-metal" }

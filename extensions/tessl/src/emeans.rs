@@ -423,37 +423,66 @@ fn stage_u16_unwaited(rt: &GpuRuntime, data: &[u16]) -> Result<GpuBuffer, String
     rt.alloc_buffer_from_u32(&words)
 }
 
-fn stage_f32_bounded(
-    rt: &GpuRuntime,
-    in_flight: &AtomicU32,
-    mut on_sync: impl FnMut() -> Result<(), String>,
-    data: &[f32],
-) -> Result<GpuBuffer, String> {
-    rt.reclaim(u64::MAX)?;
-    let mut synced = false;
-    if in_flight.load(Ordering::Acquire) >= MAX_ASYNC_STAGING_CHUNKS {
-        rt.synchronize()?;
-        in_flight.store(0, Ordering::Release);
-        on_sync()?;
-        synced = true;
-    }
-    match stage_f32_unwaited(rt, data) {
-        Ok(buf) => Ok(buf),
-        Err(err) if !synced && in_flight.load(Ordering::Acquire) > 0 && LedgerRefused::parse(&err).is_some() => {
-            rt.synchronize()?;
-            in_flight.store(0, Ordering::Release);
-            on_sync()?;
-            stage_f32_unwaited(rt, data)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RowDtype {
+    F32,
+    Bf16,
+}
+
+impl RowDtype {
+    #[inline]
+    fn elem_bytes(self) -> usize {
+        match self {
+            Self::F32 => 4,
+            Self::Bf16 => 2,
         }
-        Err(err) => Err(err),
     }
 }
 
-fn stage_u16_bounded(
+#[derive(Clone, Copy)]
+enum RowInput<'a> {
+    F32(&'a [f32]),
+    Bf16(&'a [u16]),
+}
+
+impl<'a> RowInput<'a> {
+    #[inline]
+    fn dtype(self) -> RowDtype {
+        match self {
+            Self::F32(_) => RowDtype::F32,
+            Self::Bf16(_) => RowDtype::Bf16,
+        }
+    }
+
+    #[inline]
+    fn len(self) -> usize {
+        match self {
+            Self::F32(s) => s.len(),
+            Self::Bf16(s) => s.len(),
+        }
+    }
+
+    #[inline]
+    fn slice(self, start: usize, end: usize) -> Self {
+        match self {
+            Self::F32(s) => Self::F32(&s[start..end]),
+            Self::Bf16(s) => Self::Bf16(&s[start..end]),
+        }
+    }
+
+    fn stage_unwaited(self, rt: &GpuRuntime) -> Result<GpuBuffer, String> {
+        match self {
+            Self::F32(data) => stage_f32_unwaited(rt, data),
+            Self::Bf16(data) => stage_u16_unwaited(rt, data),
+        }
+    }
+}
+
+fn stage_bounded(
     rt: &GpuRuntime,
     in_flight: &AtomicU32,
     mut on_sync: impl FnMut() -> Result<(), String>,
-    data: &[u16],
+    rows: RowInput<'_>,
 ) -> Result<GpuBuffer, String> {
     rt.reclaim(u64::MAX)?;
     let mut synced = false;
@@ -463,13 +492,13 @@ fn stage_u16_bounded(
         on_sync()?;
         synced = true;
     }
-    match stage_u16_unwaited(rt, data) {
+    match rows.stage_unwaited(rt) {
         Ok(buf) => Ok(buf),
         Err(err) if !synced && in_flight.load(Ordering::Acquire) > 0 && LedgerRefused::parse(&err).is_some() => {
             rt.synchronize()?;
             in_flight.store(0, Ordering::Release);
             on_sync()?;
-            stage_u16_unwaited(rt, data)
+            rows.stage_unwaited(rt)
         }
         Err(err) => Err(err),
     }
@@ -558,72 +587,44 @@ fn encode_prepare_centroids(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn encode_stage_rows_f32(
+fn encode_stage_rows(
     rt: &GpuRuntime,
     pipes: &EmeansPipelines,
-    src_f32: &GpuBuffer,
+    dtype: RowDtype,
+    src: &GpuBuffer,
     dst_bf16: &GpuBuffer,
     dst_f32: &GpuBuffer,
     dst_norm2: &GpuBuffer,
     fault_flags: &GpuBuffer,
     n: u32,
     d: u32,
-    precision: EmeansGpuPrecision,
+    write_bf16: bool,
+    write_f32: bool,
 ) -> Result<(), String> {
     if n == 0 {
         return Ok(());
     }
-    let write_bf16 = u32::from(precision.assign_is_bf16());
-    let write_f32 = u32::from(precision.needs_f32_rows());
-    let norm_from_bf16 = u32::from(precision.assign_is_bf16());
+    let write_bf16_u32 = u32::from(write_bf16);
+    let write_f32_u32 = u32::from(write_f32);
     // Stage in windows of at most 65_536 threadgroups if n is huge, or 1D grid of n threadgroups
     // (Metal 4 supports up to u32::MAX threadgroups in X, validated by Binder::dispatch).
     rt.with_binder(|bnd| {
-        bnd.set_pipeline(&pipes.stage_rows_f32);
-        bnd.bind_gpu_buf(src_f32, 0);
+        match dtype {
+            RowDtype::F32 => bnd.set_pipeline(&pipes.stage_rows_f32),
+            RowDtype::Bf16 => bnd.set_pipeline(&pipes.stage_rows_bf16),
+        }
+        bnd.bind_gpu_buf(src, 0);
         bnd.bind_gpu_buf(dst_bf16, 1);
         bnd.bind_gpu_buf(dst_f32, 2);
         bnd.bind_gpu_buf(dst_norm2, 3);
         bnd.bind_gpu_buf(fault_flags, 4);
         bnd.bind_u32(n, 5);
         bnd.bind_u32(d, 6);
-        bnd.bind_u32(write_bf16, 7);
-        bnd.bind_u32(write_f32, 8);
-        bnd.bind_u32(norm_from_bf16, 9);
-        bnd.dispatch(mtl_size(n as usize, 1, 1), mtl_size(256, 1, 1));
-        Ok(())
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn encode_stage_rows_bf16(
-    rt: &GpuRuntime,
-    pipes: &EmeansPipelines,
-    src_bf16: &GpuBuffer,
-    dst_bf16: &GpuBuffer,
-    dst_f32: &GpuBuffer,
-    dst_norm2: &GpuBuffer,
-    fault_flags: &GpuBuffer,
-    n: u32,
-    d: u32,
-    precision: EmeansGpuPrecision,
-) -> Result<(), String> {
-    if n == 0 {
-        return Ok(());
-    }
-    let write_bf16 = u32::from(precision.assign_is_bf16());
-    let write_f32 = u32::from(precision.needs_f32_rows());
-    rt.with_binder(|bnd| {
-        bnd.set_pipeline(&pipes.stage_rows_bf16);
-        bnd.bind_gpu_buf(src_bf16, 0);
-        bnd.bind_gpu_buf(dst_bf16, 1);
-        bnd.bind_gpu_buf(dst_f32, 2);
-        bnd.bind_gpu_buf(dst_norm2, 3);
-        bnd.bind_gpu_buf(fault_flags, 4);
-        bnd.bind_u32(n, 5);
-        bnd.bind_u32(d, 6);
-        bnd.bind_u32(write_bf16, 7);
-        bnd.bind_u32(write_f32, 8);
+        bnd.bind_u32(write_bf16_u32, 7);
+        bnd.bind_u32(write_f32_u32, 8);
+        if dtype == RowDtype::F32 {
+            bnd.bind_u32(write_bf16_u32, 9);
+        }
         bnd.dispatch(mtl_size(n as usize, 1, 1), mtl_size(256, 1, 1));
         Ok(())
     })
@@ -979,43 +980,30 @@ impl EmeansGpuRunner {
 
     /// Stage an `f32` host dataset `[n, d]` into GPU-resident storage (`X` + `row_norm2`).
     pub fn upload_dataset_f32(&self, rows_f32: &[f32], n: u32) -> Result<ResidentDataset, String> {
-        let d_usize = self.cfg.d as usize;
-        let elems = (n as usize)
-            .checked_mul(d_usize)
-            .ok_or_else(|| "emeans::upload_dataset_f32: n * d overflows usize".to_string())?;
-        if rows_f32.len() != elems {
-            return Err(format!(
-                "emeans::upload_dataset_f32: slice len {} != n * d ({elems})",
-                rows_f32.len()
-            ));
-        }
-        if n == 0 {
-            return self.empty_resident_dataset();
-        }
-        let staged = stage_f32_unwaited(&self.rt, rows_f32)?;
-        let res = self.upload_dataset_f32_buffer(&staged, n);
-        drop(staged);
-        let _ = self.rt.reclaim(u64::MAX);
-        res
+        self.upload_dataset_impl(RowInput::F32(rows_f32), n, "emeans::upload_dataset_f32")
     }
 
     /// Stage a `bf16`-bits host dataset `[n, d]` into GPU-resident storage (`X` + `row_norm2`).
     pub fn upload_dataset_bf16(&self, rows_bf16: &[u16], n: u32) -> Result<ResidentDataset, String> {
+        self.upload_dataset_impl(RowInput::Bf16(rows_bf16), n, "emeans::upload_dataset_bf16")
+    }
+
+    fn upload_dataset_impl(&self, rows: RowInput<'_>, n: u32, label: &str) -> Result<ResidentDataset, String> {
         let d_usize = self.cfg.d as usize;
         let elems = (n as usize)
             .checked_mul(d_usize)
-            .ok_or_else(|| "emeans::upload_dataset_bf16: n * d overflows usize".to_string())?;
-        if rows_bf16.len() != elems {
-            return Err(format!(
-                "emeans::upload_dataset_bf16: slice len {} != n * d ({elems})",
-                rows_bf16.len()
-            ));
+            .ok_or_else(|| format!("{label}: n * d overflows usize"))?;
+        if rows.len() != elems {
+            return Err(format!("{label}: slice len {} != n * d ({elems})", rows.len()));
         }
         if n == 0 {
             return self.empty_resident_dataset();
         }
-        let staged = stage_u16_unwaited(&self.rt, rows_bf16)?;
-        let res = self.upload_dataset_bf16_buffer(&staged, n);
+        let staged = rows.stage_unwaited(&self.rt)?;
+        let res = match rows.dtype() {
+            RowDtype::F32 => self.upload_dataset_f32_buffer(&staged, n),
+            RowDtype::Bf16 => self.upload_dataset_bf16_buffer(&staged, n),
+        };
         drop(staged);
         let _ = self.rt.reclaim(u64::MAX);
         res
@@ -1024,74 +1012,29 @@ impl EmeansGpuRunner {
     /// Stage an already-resident `f32` [`GpuBuffer`] `[n, d]` on `self.rt` into a
     /// [`ResidentDataset`], validating runtime ownership before opening any `Binder`.
     pub fn upload_dataset_f32_buffer(&self, rows_buf: &GpuBuffer, n: u32) -> Result<ResidentDataset, String> {
-        let elems = (n as usize)
-            .checked_mul(self.cfg.d as usize)
-            .ok_or_else(|| "emeans::upload_dataset_f32_buffer: n * d overflows usize".to_string())?;
-        let byte_len = elems
-            .checked_mul(4)
-            .ok_or_else(|| "emeans::upload_dataset_f32_buffer: byte length overflows usize".to_string())?;
-        validate_buffer_byte_range(&self.rt, rows_buf, 0, byte_len, "emeans::upload_dataset_f32_buffer")?;
-        if n == 0 {
-            return self.empty_resident_dataset();
-        }
-
-        let local_fault = self.rt.alloc_buffer_from_u32(&[0])?;
-        let x_bf16 = if self.cfg.precision.assign_is_bf16() {
-            Some(self.rt.alloc_buffer_hot((elems * 2).max(4))?)
-        } else {
-            None
-        };
-        let x_f32 = if self.cfg.precision.needs_f32_rows() {
-            Some(self.rt.alloc_buffer_hot(elems * 4)?)
-        } else {
-            None
-        };
-        let row_norm2 = self.rt.alloc_buffer_hot((n as usize) * 4)?;
-
-        {
-            let _scope = self.rt.async_scope();
-            encode_stage_rows_f32(
-                &self.rt,
-                &self.pipes,
-                rows_buf,
-                x_bf16.as_ref().unwrap_or(&self.dummy_buf),
-                x_f32.as_ref().unwrap_or(&self.dummy_buf),
-                &row_norm2,
-                &local_fault,
-                n,
-                self.cfg.d,
-                self.cfg.precision,
-            )?;
-            self.synchronize_runner()?;
-        }
-        let flags = local_fault.try_read_u32()?[0];
-        drop(local_fault);
-        let _ = self.rt.reclaim(u64::MAX);
-        if flags != 0 {
-            return Err(format_fault_error(flags));
-        }
-
-        Ok(ResidentDataset {
-            runtime_addr: Arc::as_ptr(&self.rt) as usize,
-            n,
-            d: self.cfg.d,
-            precision: self.cfg.precision,
-            x_bf16,
-            x_f32,
-            row_norm2,
-        })
+        self.upload_dataset_buffer_impl(rows_buf, n, RowDtype::F32, "emeans::upload_dataset_f32_buffer")
     }
 
     /// Stage an already-resident `bf16` [`GpuBuffer`] `[n, d]` on `self.rt` into a
     /// [`ResidentDataset`], validating runtime ownership before opening any `Binder`.
     pub fn upload_dataset_bf16_buffer(&self, rows_buf: &GpuBuffer, n: u32) -> Result<ResidentDataset, String> {
+        self.upload_dataset_buffer_impl(rows_buf, n, RowDtype::Bf16, "emeans::upload_dataset_bf16_buffer")
+    }
+
+    fn upload_dataset_buffer_impl(
+        &self,
+        rows_buf: &GpuBuffer,
+        n: u32,
+        dtype: RowDtype,
+        label: &str,
+    ) -> Result<ResidentDataset, String> {
         let elems = (n as usize)
             .checked_mul(self.cfg.d as usize)
-            .ok_or_else(|| "emeans::upload_dataset_bf16_buffer: n * d overflows usize".to_string())?;
+            .ok_or_else(|| format!("{label}: n * d overflows usize"))?;
         let byte_len = elems
-            .checked_mul(2)
-            .ok_or_else(|| "emeans::upload_dataset_bf16_buffer: byte length overflows usize".to_string())?;
-        validate_buffer_byte_range(&self.rt, rows_buf, 0, byte_len, "emeans::upload_dataset_bf16_buffer")?;
+            .checked_mul(dtype.elem_bytes())
+            .ok_or_else(|| format!("{label}: byte length overflows usize"))?;
+        validate_buffer_byte_range(&self.rt, rows_buf, 0, byte_len, label)?;
         if n == 0 {
             return self.empty_resident_dataset();
         }
@@ -1111,9 +1054,10 @@ impl EmeansGpuRunner {
 
         {
             let _scope = self.rt.async_scope();
-            encode_stage_rows_bf16(
+            encode_stage_rows(
                 &self.rt,
                 &self.pipes,
+                dtype,
                 rows_buf,
                 x_bf16.as_ref().unwrap_or(&self.dummy_buf),
                 x_f32.as_ref().unwrap_or(&self.dummy_buf),
@@ -1121,7 +1065,8 @@ impl EmeansGpuRunner {
                 &local_fault,
                 n,
                 self.cfg.d,
-                self.cfg.precision,
+                self.cfg.precision.assign_is_bf16(),
+                self.cfg.precision.needs_f32_rows(),
             )?;
             self.synchronize_runner()?;
         }
@@ -1623,19 +1568,46 @@ impl EmeansGpuRunner {
         chunk_rows: u32,
         labels_out: Option<&mut [u32]>,
     ) -> Result<(), String> {
+        self.accumulate_chunk_impl(
+            RowInput::F32(rows_f32),
+            chunk_rows,
+            labels_out,
+            "emeans::accumulate_f32_chunk",
+        )
+    }
+
+    /// Stage and accumulate a streaming `bf16`-bits chunk (`chunk_rows <= MAX_GPU_CHUNK_ROWS`).
+    pub fn accumulate_bf16_chunk(
+        &mut self,
+        rows_bf16_bits: &[u16],
+        chunk_rows: u32,
+        labels_out: Option<&mut [u32]>,
+    ) -> Result<(), String> {
+        self.accumulate_chunk_impl(
+            RowInput::Bf16(rows_bf16_bits),
+            chunk_rows,
+            labels_out,
+            "emeans::accumulate_bf16_chunk",
+        )
+    }
+
+    fn accumulate_chunk_impl(
+        &mut self,
+        rows: RowInput<'_>,
+        chunk_rows: u32,
+        labels_out: Option<&mut [u32]>,
+        label: &str,
+    ) -> Result<(), String> {
         let elems = (chunk_rows as usize)
             .checked_mul(self.cfg.d as usize)
-            .ok_or_else(|| "emeans::accumulate_f32_chunk: chunk_rows * d overflows usize".to_string())?;
-        if rows_f32.len() != elems {
-            return Err(format!(
-                "emeans::accumulate_f32_chunk: slice len {} != chunk_rows * d ({elems})",
-                rows_f32.len()
-            ));
+            .ok_or_else(|| format!("{label}: chunk_rows * d overflows usize"))?;
+        if rows.len() != elems {
+            return Err(format!("{label}: slice len {} != chunk_rows * d ({elems})", rows.len()));
         }
         if let Some(ref dst) = labels_out {
             if dst.len() != chunk_rows as usize {
                 return Err(format!(
-                    "emeans::accumulate_f32_chunk: labels_out len {} != chunk_rows {chunk_rows}",
+                    "{label}: labels_out len {} != chunk_rows {chunk_rows}",
                     dst.len()
                 ));
             }
@@ -1653,7 +1625,7 @@ impl EmeansGpuRunner {
             let mut opt_dst = labels_out;
             while offset_rows < chunk_rows as usize {
                 let take = ((chunk_rows as usize) - offset_rows).min(self.chunk_cap as usize);
-                let sub_rows = &rows_f32[offset_rows * d..(offset_rows + take) * d];
+                let sub_rows = rows.slice(offset_rows * d, (offset_rows + take) * d);
                 let sub_labels = match opt_dst.take() {
                     Some(slice) => {
                         let (head, tail) = slice.split_at_mut(take);
@@ -1662,33 +1634,29 @@ impl EmeansGpuRunner {
                     }
                     None => None,
                 };
-                self.accumulate_f32_window(sub_rows, take as u32, sub_labels)?;
+                self.accumulate_window_impl(sub_rows, take as u32, sub_labels)?;
                 offset_rows += take;
             }
             return Ok(());
         }
 
-        self.accumulate_f32_window(rows_f32, chunk_rows, labels_out)
+        self.accumulate_window_impl(rows, chunk_rows, labels_out)
     }
 
-    fn accumulate_f32_window(
+    fn accumulate_window_impl(
         &mut self,
-        rows_f32: &[f32],
+        rows: RowInput<'_>,
         m: u32,
         labels_out: Option<&mut [u32]>,
     ) -> Result<(), String> {
         self.ensure_not_faulted()?;
-        let staged = stage_f32_bounded(
-            &self.rt,
-            &self.in_flight_async_chunks,
-            || self.observe_faults(),
-            rows_f32,
-        )?;
+        let staged = stage_bounded(&self.rt, &self.in_flight_async_chunks, || self.observe_faults(), rows)?;
         {
             let _scope = self.rt.async_scope();
-            encode_stage_rows_f32(
+            encode_stage_rows(
                 &self.rt,
                 &self.pipes,
+                rows.dtype(),
                 &staged,
                 self.chunk_x_bf16.as_ref().unwrap_or(&self.dummy_buf),
                 self.chunk_x_f32.as_ref().unwrap_or(&self.dummy_buf),
@@ -1696,104 +1664,8 @@ impl EmeansGpuRunner {
                 &self.fault_flags,
                 m,
                 self.cfg.d,
-                self.cfg.precision,
-            )?;
-            drop(staged);
-            self.encode_assign_csr_and_obj(m, self.streaming_final_epoch, None, 0)?;
-            if labels_out.is_some() {
-                self.synchronize_runner()?;
-            } else {
-                self.rt.commit(false)?;
-                self.in_flight_async_chunks.fetch_add(1, Ordering::AcqRel);
-            }
-        }
-        if let Some(dst) = labels_out {
-            self.observe_faults()?;
-            let raw = self.chunk_labels.try_contents_u32()?;
-            dst.copy_from_slice(&raw[..m as usize]);
-        }
-        Ok(())
-    }
-
-    /// Stage and accumulate a streaming `bf16`-bits chunk (`chunk_rows <= MAX_GPU_CHUNK_ROWS`).
-    pub fn accumulate_bf16_chunk(
-        &mut self,
-        rows_bf16_bits: &[u16],
-        chunk_rows: u32,
-        labels_out: Option<&mut [u32]>,
-    ) -> Result<(), String> {
-        let elems = (chunk_rows as usize)
-            .checked_mul(self.cfg.d as usize)
-            .ok_or_else(|| "emeans::accumulate_bf16_chunk: chunk_rows * d overflows usize".to_string())?;
-        if rows_bf16_bits.len() != elems {
-            return Err(format!(
-                "emeans::accumulate_bf16_chunk: slice len {} != chunk_rows * d ({elems})",
-                rows_bf16_bits.len()
-            ));
-        }
-        if let Some(ref dst) = labels_out {
-            if dst.len() != chunk_rows as usize {
-                return Err(format!(
-                    "emeans::accumulate_bf16_chunk: labels_out len {} != chunk_rows {chunk_rows}",
-                    dst.len()
-                ));
-            }
-        }
-        self.ensure_not_faulted()?;
-        if chunk_rows == 0 {
-            return Ok(());
-        }
-
-        if chunk_rows > self.chunk_cap {
-            let d = self.cfg.d as usize;
-            let mut offset_rows = 0usize;
-            let mut opt_dst = labels_out;
-            while offset_rows < chunk_rows as usize {
-                let take = ((chunk_rows as usize) - offset_rows).min(self.chunk_cap as usize);
-                let sub_rows = &rows_bf16_bits[offset_rows * d..(offset_rows + take) * d];
-                let sub_labels = match opt_dst.take() {
-                    Some(slice) => {
-                        let (head, tail) = slice.split_at_mut(take);
-                        opt_dst = Some(tail);
-                        Some(head)
-                    }
-                    None => None,
-                };
-                self.accumulate_bf16_window(sub_rows, take as u32, sub_labels)?;
-                offset_rows += take;
-            }
-            return Ok(());
-        }
-
-        self.accumulate_bf16_window(rows_bf16_bits, chunk_rows, labels_out)
-    }
-
-    fn accumulate_bf16_window(
-        &mut self,
-        rows_bf16_bits: &[u16],
-        m: u32,
-        labels_out: Option<&mut [u32]>,
-    ) -> Result<(), String> {
-        self.ensure_not_faulted()?;
-        let staged = stage_u16_bounded(
-            &self.rt,
-            &self.in_flight_async_chunks,
-            || self.observe_faults(),
-            rows_bf16_bits,
-        )?;
-        {
-            let _scope = self.rt.async_scope();
-            encode_stage_rows_bf16(
-                &self.rt,
-                &self.pipes,
-                &staged,
-                self.chunk_x_bf16.as_ref().unwrap_or(&self.dummy_buf),
-                self.chunk_x_f32.as_ref().unwrap_or(&self.dummy_buf),
-                &self.chunk_norm2,
-                &self.fault_flags,
-                m,
-                self.cfg.d,
-                self.cfg.precision,
+                self.cfg.precision.assign_is_bf16(),
+                self.cfg.precision.needs_f32_rows(),
             )?;
             drop(staged);
             self.encode_assign_csr_and_obj(m, self.streaming_final_epoch, None, 0)?;
@@ -1954,7 +1826,7 @@ pub fn assign_gpu_f32(
 ) -> Result<(Vec<u32>, f64), String> {
     assign_gpu_impl(
         rt,
-        AssignInput::F32(rows_f32),
+        RowInput::F32(rows_f32),
         n,
         d,
         centroids_f32,
@@ -1982,7 +1854,7 @@ pub fn assign_gpu_bf16(
 ) -> Result<(Vec<u32>, f64), String> {
     assign_gpu_impl(
         rt,
-        AssignInput::Bf16(rows_bf16_bits),
+        RowInput::Bf16(rows_bf16_bits),
         n,
         d,
         centroids_f32,
@@ -1994,15 +1866,10 @@ pub fn assign_gpu_bf16(
     )
 }
 
-enum AssignInput<'a> {
-    F32(&'a [f32]),
-    Bf16(&'a [u16]),
-}
-
 #[allow(clippy::too_many_arguments)]
 fn assign_gpu_impl(
     rt: &Arc<GpuRuntime>,
-    input: AssignInput<'_>,
+    input: RowInput<'_>,
     n: u32,
     d: u32,
     centroids_f32: &[f32],
@@ -2030,20 +1897,12 @@ fn assign_gpu_impl(
     let n_elems = (n as usize)
         .checked_mul(d as usize)
         .ok_or_else(|| "emeans::assign_gpu: n * d overflows usize".to_string())?;
-    match input {
-        AssignInput::F32(s) if s.len() != n_elems => {
-            return Err(format!(
-                "emeans::assign_gpu_f32: rows len {} != n * d ({n_elems})",
-                s.len()
-            ));
-        }
-        AssignInput::Bf16(s) if s.len() != n_elems => {
-            return Err(format!(
-                "emeans::assign_gpu_bf16: rows len {} != n * d ({n_elems})",
-                s.len()
-            ));
-        }
-        _ => {}
+    if input.len() != n_elems {
+        let label = match input.dtype() {
+            RowDtype::F32 => "emeans::assign_gpu_f32",
+            RowDtype::Bf16 => "emeans::assign_gpu_bf16",
+        };
+        return Err(format!("{label}: rows len {} != n * d ({n_elems})", input.len()));
     }
     if centroids_f32.iter().any(|v| !v.is_finite()) {
         return Err(format!("{NONFINITE_ERR_PREFIX}: centroids contain NaN or Inf"));
@@ -2157,54 +2016,24 @@ fn assign_gpu_impl(
         let is_last = cursor + m >= n;
         let start_elem = (cursor as usize) * d_usize;
         let end_elem = start_elem + (m as usize) * d_usize;
-        let staged = match input {
-            AssignInput::F32(rows) => {
-                stage_f32_bounded(rt, &in_flight, check_local_fault, &rows[start_elem..end_elem])?
-            }
-            AssignInput::Bf16(rows) => {
-                stage_u16_bounded(rt, &in_flight, check_local_fault, &rows[start_elem..end_elem])?
-            }
-        };
+        let staged = stage_bounded(rt, &in_flight, check_local_fault, input.slice(start_elem, end_elem))?;
 
         {
             let _scope = rt.async_scope();
-            let write_bf16 = u32::from(precision.assign_is_bf16());
-            let write_f32 = u32::from(!precision.assign_is_bf16());
-            match input {
-                AssignInput::F32(_) => {
-                    rt.with_binder(|bnd| {
-                        bnd.set_pipeline(&pipes.stage_rows_f32);
-                        bnd.bind_gpu_buf(&staged, 0);
-                        bnd.bind_gpu_buf(chunk_x_bf16.as_ref().unwrap_or(&dummy_buf), 1);
-                        bnd.bind_gpu_buf(chunk_x_f32.as_ref().unwrap_or(&dummy_buf), 2);
-                        bnd.bind_gpu_buf(&chunk_norm2, 3);
-                        bnd.bind_gpu_buf(&fault_flags, 4);
-                        bnd.bind_u32(m, 5);
-                        bnd.bind_u32(d, 6);
-                        bnd.bind_u32(write_bf16, 7);
-                        bnd.bind_u32(write_f32, 8);
-                        bnd.bind_u32(write_bf16, 9);
-                        bnd.dispatch(mtl_size(m as usize, 1, 1), mtl_size(256, 1, 1));
-                        Ok(())
-                    })?;
-                }
-                AssignInput::Bf16(_) => {
-                    rt.with_binder(|bnd| {
-                        bnd.set_pipeline(&pipes.stage_rows_bf16);
-                        bnd.bind_gpu_buf(&staged, 0);
-                        bnd.bind_gpu_buf(chunk_x_bf16.as_ref().unwrap_or(&dummy_buf), 1);
-                        bnd.bind_gpu_buf(chunk_x_f32.as_ref().unwrap_or(&dummy_buf), 2);
-                        bnd.bind_gpu_buf(&chunk_norm2, 3);
-                        bnd.bind_gpu_buf(&fault_flags, 4);
-                        bnd.bind_u32(m, 5);
-                        bnd.bind_u32(d, 6);
-                        bnd.bind_u32(write_bf16, 7);
-                        bnd.bind_u32(write_f32, 8);
-                        bnd.dispatch(mtl_size(m as usize, 1, 1), mtl_size(256, 1, 1));
-                        Ok(())
-                    })?;
-                }
-            }
+            encode_stage_rows(
+                rt,
+                &pipes,
+                input.dtype(),
+                &staged,
+                chunk_x_bf16.as_ref().unwrap_or(&dummy_buf),
+                chunk_x_f32.as_ref().unwrap_or(&dummy_buf),
+                &chunk_norm2,
+                &fault_flags,
+                m,
+                d,
+                precision.assign_is_bf16(),
+                !precision.assign_is_bf16(),
+            )?;
             drop(staged);
 
             let x_assign = if precision.assign_is_bf16() {
@@ -2367,5 +2196,29 @@ mod tests {
         let msg = format_fault_error(FAULT_DIST_NONFINITE);
         assert!(msg.starts_with(NONFINITE_ERR_PREFIX), "got: {msg}");
         assert!(msg.contains("squared Euclidean distance overflows f32"), "got: {msg}");
+    }
+
+    #[test]
+    fn row_dtype_and_input_slice_metadata() {
+        assert_eq!(RowDtype::F32.elem_bytes(), 4);
+        assert_eq!(RowDtype::Bf16.elem_bytes(), 2);
+
+        let f32_rows = [1.0f32, 2.0, 3.0, 4.0];
+        let f32_in = RowInput::F32(&f32_rows);
+        assert_eq!(f32_in.dtype(), RowDtype::F32);
+        assert_eq!(f32_in.len(), 4);
+        let f32_sub = f32_in.slice(1, 3);
+        assert_eq!(f32_sub.dtype(), RowDtype::F32);
+        assert_eq!(f32_sub.len(), 2);
+        assert!(matches!(f32_sub, RowInput::F32(s) if s == [2.0, 3.0]));
+
+        let bf16_rows = [0x3f80u16, 0x4000, 0x4040, 0x4080];
+        let bf16_in = RowInput::Bf16(&bf16_rows);
+        assert_eq!(bf16_in.dtype(), RowDtype::Bf16);
+        assert_eq!(bf16_in.len(), 4);
+        let bf16_sub = bf16_in.slice(2, 4);
+        assert_eq!(bf16_sub.dtype(), RowDtype::Bf16);
+        assert_eq!(bf16_sub.len(), 2);
+        assert!(matches!(bf16_sub, RowInput::Bf16(s) if s == [0x4040, 0x4080]));
     }
 }

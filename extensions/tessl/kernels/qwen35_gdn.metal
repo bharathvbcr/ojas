@@ -234,7 +234,7 @@ kernel void qwen35_gdn_chunk_prep(
     const ulong tp = (ulong)nc * GDN_C;
     const uint hk = hv / max(Hv / Hk, 1u);
     const uint t0 = chunk * GDN_C;
-    const float q_scale = rsqrt((float)GDN_DK);
+    const float q_scale = precise::rsqrt((float)GDN_DK);
 
     threadgroup float *blk = tgm;                    // [C][BLK_LD]
     threadgroup float *G = tgm + GDN_C * GDN_BLK_LD; // [C]
@@ -264,8 +264,8 @@ kernel void qwen35_gdn_chunk_prep(
         if (lane == 0u) {
             if (t < Tb) {
                 device const float *gr = ab + ((ulong)b * T + t) * (ulong)ld_ab;
-                rq[i] = rsqrt(ssq + GDN_L2_EPS) * q_scale;
-                rk[i] = rsqrt(ssk + GDN_L2_EPS);
+                rq[i] = precise::rsqrt(ssq + GDN_L2_EPS) * q_scale;
+                rk[i] = precise::rsqrt(ssk + GDN_L2_EPS);
                 G[i] = qwen35_log_decay(gr[a_off + hv], a_log[hv], dt_bias[hv]);
                 beta[i] = tessl_sigmoid(gr[b_off + hv]);
             } else {
@@ -810,7 +810,7 @@ inline void gdn_recurrent_body(
     const uint kb = tid / BV;
     const uint v = vs * BV + col;
     const uint k0 = kb * 32u;
-    const float q_scale = rsqrt((float)GDN_DK);
+    const float q_scale = precise::rsqrt((float)GDN_DK);
     threadgroup float *red_kv = tgm;                         // [4][BV]
     threadgroup float *red_y = tgm + GDN_REC_TG_FLOATS / 2u; // [4][BV]
 
@@ -838,8 +838,8 @@ inline void gdn_recurrent_body(
             ssq += qp[d] * qp[d];
             ssk += kp[d] * kp[d];
         }
-        const float rq = rsqrt(simd_sum(ssq) + GDN_L2_EPS) * q_scale;
-        const float rk = rsqrt(simd_sum(ssk) + GDN_L2_EPS);
+        const float rq = precise::rsqrt(simd_sum(ssq) + GDN_L2_EPS) * q_scale;
+        const float rk = precise::rsqrt(simd_sum(ssk) + GDN_L2_EPS);
         const float decay = exp(qwen35_log_decay(gr[a_off + hv], a_log[hv], dt_bias[hv]));
         const float beta = tessl_sigmoid(gr[b_off + hv]);
 
@@ -992,8 +992,8 @@ inline float4 gdn_simd_scalars(
         ssq += q[i] * q[i];
         ssk += k[i] * k[i];
     }
-    const float rq = rsqrt(gdn_simd_group_sum<LANES>(ssq) + GDN_L2_EPS) * rsqrt((float)GDN_DK);
-    const float rk = rsqrt(gdn_simd_group_sum<LANES>(ssk) + GDN_L2_EPS);
+    const float rq = precise::rsqrt(gdn_simd_group_sum<LANES>(ssq) + GDN_L2_EPS) * precise::rsqrt((float)GDN_DK);
+    const float rk = precise::rsqrt(gdn_simd_group_sum<LANES>(ssk) + GDN_L2_EPS);
     const float decay = exp(qwen35_log_decay(a, a_log, dt_bias));
     const float beta = tessl_sigmoid(b);
     return float4(decay, beta, rq, rk);
@@ -1241,6 +1241,16 @@ GDN_SIMD_KERNEL(qwen35_gdn_recurrent_simd_pre_l8_vec, 8u, true, true)
 ///
 /// Launch whole simdgroups; the host dispatches `ceil(rows*H / per_tg)` groups.
 
+static inline void gated_rms_store_qnan(device float *p, uint d)
+{
+    ((device uint *)p)[d] = 0x7fc00000u;
+}
+
+static inline void gated_rms_store_qnan(device bfloat *p, uint d)
+{
+    ((device ushort *)p)[d] = 0x7fc0u;
+}
+
 /// Shared body of the two gated-norm kernels; `OutT` is the store type only.
 template <typename OutT>
 inline void gated_rms_norm_row(
@@ -1256,11 +1266,43 @@ inline void gated_rms_norm_row(
     for (uint d = lane; d < D; d += 32u) {
         ss += xr[d] * xr[d];
     }
-    // `precise::`: `qwen35_gated_rms_norm_bwd_f32` rebuilds this `rstd` with
-    // `precise::rsqrt`, and training needs both to be the same bits.
-    const float inv = precise::rsqrt(simd_sum(ss) / (float)D + eps);
+    const float tot = simd_sum(ss);
+    if (isfinite(tot)) {
+        // `precise::`: `qwen35_gated_rms_norm_bwd_f32` rebuilds this `rstd` with
+        // `precise::rsqrt`, and training needs both to be the same bits.
+        const float inv = precise::rsqrt(tot / (float)D + eps);
+        for (uint d = lane; d < D; d += 32u) {
+            orow[d] = (OutT)(w[d] * (xr[d] * inv) * tessl_silu(zr[d]));
+        }
+        return;
+    }
+    float local_max = 0.0f;
     for (uint d = lane; d < D; d += 32u) {
-        orow[d] = (OutT)(w[d] * (xr[d] * inv) * tessl_silu(zr[d]));
+        local_max = max(local_max, fabs(xr[d]));
+    }
+    const float m = simd_max(local_max);
+    if (!isfinite(m) || !(m > 0.0f)) {
+        for (uint d = lane; d < D; d += 32u) {
+            gated_rms_store_qnan(orow, d);
+        }
+        return;
+    }
+    float ss_u = 0.0f;
+    for (uint d = lane; d < D; d += 32u) {
+        const float u = precise::divide(xr[d], m);
+        ss_u += u * u;
+    }
+    const float tot_u = simd_sum(ss_u);
+    if (!isfinite(tot_u)) {
+        for (uint d = lane; d < D; d += 32u) {
+            gated_rms_store_qnan(orow, d);
+        }
+        return;
+    }
+    const float eps_u = precise::divide(precise::divide(eps, m), m);
+    const float inv_u = precise::rsqrt(precise::divide(tot_u, (float)D) + eps_u);
+    for (uint d = lane; d < D; d += 32u) {
+        orow[d] = (OutT)(w[d] * (precise::divide(xr[d], m) * inv_u) * tessl_silu(zr[d]));
     }
 }
 

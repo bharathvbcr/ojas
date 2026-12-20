@@ -117,7 +117,7 @@ kernel void NAME(                                                             \
                                                                               \
     if (!row_live) { return; }                                                \
     /* A padding query (or, defensively, a row that saw no key) is zeros. */  \
-    const float inv_l = (q_valid && l_i > 0.0f) ? (1.0f / l_i) : 0.0f;        \
+    const float inv_l = (q_valid && l_i > 0.0f) ? precise::divide(1.0f, l_i) : 0.0f; \
     attn_rows_store<DPV, (R)>(O, o_off, dl, acc, inv_l, 0u);                 \
 }
 
