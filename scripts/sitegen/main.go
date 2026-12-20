@@ -1668,17 +1668,40 @@ type capabilitiesData struct {
 	Siblings      []siblingCaps   `json:"siblings"`
 }
 
+// requiredBackends are the implementations xtask emits from this workspace.
+// Other entries (such as "metal", whose crate lives in tessl) are optional,
+// but an entry that is present is validated like a required one, because
+// value() renders backend.<name>.* spans from it.
+var requiredBackends = []string{"cpu", "wgpu"}
+
+// implCapPrefix is the path of one entry under backends.implementations.
+const implCapPrefix = "backends.implementations."
+
+// requiredImplKeys are the keys every present implementation entry carries.
+var requiredImplKeys = []string{"crate", "implemented", "refusing_defaults", "trait_defaults"}
+
 var requiredCapKeys = map[string][]string{
-	"":                               {"attention", "autocast_mode", "backends", "dtype", "extensions", "schema_version", "siblings"},
-	"attention":                      {"gqa_training_supported", "metal_causal_max_head_dim", "metal_general_max_head_dim", "wgpu_max_head_dim"},
-	"autocast_mode":                  {"non_exhaustive", "variants"},
-	"backends":                       {"implementations", "refusing_trait_defaults", "total_methods"},
-	"backends.implementations":       {"cpu", "wgpu"},
-	"backends.implementations.cpu":   {"crate", "implemented", "refusing_defaults", "trait_defaults"},
-	"backends.implementations.wgpu":  {"crate", "implemented", "refusing_defaults", "trait_defaults"},
-	"dtype":                          {"non_exhaustive", "variants"},
-	"extensions[]":                   {"checkout_path", "declared_by", "name", "repo", "wired_in_workspace"},
-	"siblings[]":                     {"checkout_path", "declared_by", "name", "repo", "required"},
+	"":                         {"attention", "autocast_mode", "backends", "dtype", "extensions", "schema_version", "siblings"},
+	"attention":                {"gqa_training_supported", "metal_causal_max_head_dim", "metal_general_max_head_dim", "wgpu_max_head_dim"},
+	"autocast_mode":            {"non_exhaustive", "variants"},
+	"backends":                 {"implementations", "refusing_trait_defaults", "total_methods"},
+	"backends.implementations": requiredBackends,
+	"dtype":                    {"non_exhaustive", "variants"},
+	"extensions[]":             {"checkout_path", "declared_by", "name", "repo", "wired_in_workspace"},
+	"siblings[]":               {"checkout_path", "declared_by", "name", "repo", "required"},
+}
+
+// requiredKeysFor returns the keys an object at path must carry. Every
+// backends.implementations.<name> entry shares requiredImplKeys, whatever
+// the name.
+func requiredKeysFor(path string) []string {
+	if keys, ok := requiredCapKeys[path]; ok {
+		return keys
+	}
+	if name, ok := strings.CutPrefix(path, implCapPrefix); ok && name != "" && !strings.ContainsAny(name, ".[") {
+		return requiredImplKeys
+	}
+	return nil
 }
 
 func loadCapabilities(p string) (*capabilitiesData, error) {
@@ -1749,7 +1772,7 @@ func walkCapMembers(dec *json.Decoder, path string) error {
 	if _, err := dec.Token(); err != nil {
 		return err
 	}
-	for _, k := range requiredCapKeys[path] {
+	for _, k := range requiredKeysFor(path) {
 		if !seen[k] {
 			return fmt.Errorf("missing required key %q in %q", k, path)
 		}
@@ -1776,11 +1799,18 @@ func parseCapabilities(b []byte, name string) (*capabilitiesData, error) {
 	if c.Backends.TotalMethods <= 0 {
 		return nil, fmt.Errorf("%s: backends.total_methods must be positive", name)
 	}
-	for _, bname := range []string{"cpu", "wgpu"} {
-		impl, ok := c.Backends.Implementations[bname]
-		if !ok {
+	for _, bname := range requiredBackends {
+		if _, ok := c.Backends.Implementations[bname]; !ok {
 			return nil, fmt.Errorf("%s: missing backend implementation %q", name, bname)
 		}
+	}
+	bnames := make([]string, 0, len(c.Backends.Implementations))
+	for bname := range c.Backends.Implementations {
+		bnames = append(bnames, bname)
+	}
+	sort.Strings(bnames)
+	for _, bname := range bnames {
+		impl := c.Backends.Implementations[bname]
 		if impl.Crate == "" || impl.Implemented < 0 {
 			return nil, fmt.Errorf("%s: backend %q has invalid crate or implemented count", name, bname)
 		}
