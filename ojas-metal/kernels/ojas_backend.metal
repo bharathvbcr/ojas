@@ -3864,12 +3864,124 @@ kernel void ojas_attn_bwd_dkv_d##DM(                                          \
 
 #define OJAS_ATTN_TILED(DM) OJAS_ATTN_FWD(DM, ATT_NSG) OJAS_ATTN_BWD(DM)
 
+#define OJAS_ATTN_BWD_WIDE(DM, NSG)                                           \
+kernel void ojas_attn_bwd_dq_d##DM(                                           \
+    device const void *q [[buffer(0)]], device const void *k [[buffer(1)]],   \
+    device const void *v [[buffer(2)]], device const void *dout [[buffer(3)]], \
+    device const float *lse [[buffer(4)]], device const float *dvec [[buffer(5)]], \
+    device float *dq [[buffer(6)]], constant uint &T [[buffer(7)]],           \
+    constant uint &D_raw [[buffer(8)]], constant uint &rep [[buffer(9)]],     \
+    constant uint &W [[buffer(10)]], constant float &scale [[buffer(11)]],    \
+    uint2 tgpig [[threadgroup_position_in_grid]],                             \
+    uint tid [[thread_index_in_threadgroup]])                                 \
+{                                                                             \
+    threadgroup float S[ATT_BQ * ATT_BK];                                     \
+    threadgroup float dP[ATT_BQ * ATT_BK];                                    \
+    threadgroup bfloat dS_bf[ATT_BQ * ATT_BK];                                \
+    threadgroup float r0[ATT_BQ];                                             \
+    threadgroup float r1[ATT_BQ];                                             \
+    const uint flags = AGB_CAUSAL | ((D_raw & 0x80000000u) != 0u ? AGB_BF16_ACCUM : 0u); \
+    const uint D = D_raw & 0x7fffffffu;                                       \
+    if (ATTN_BWD_FC_INPUT_DTYPE == 1u) {                                      \
+        agb_dq_body<DM, bfloat, NSG>(ATT_INPUTS(bfloat), lse, dvec,           \
+                                     ATT_UNREAD_F, ATT_UNREAD_U,              \
+                                     reinterpret_cast<device const uchar *>(q), \
+                                     dq, AgbMask{T, T, W, 0u, flags}, D, 1u,  \
+                                     rep, AgbBias{1u, 1u, 1u},                \
+                                     AgbMask4d{1u, 1u, 1u}, scale, tgpig,     \
+                                     tid, S, dP, dS_bf, r0, r1);              \
+    } else {                                                                  \
+        agb_dq_body<DM, float, NSG>(ATT_INPUTS(float), lse, dvec,             \
+                                    ATT_UNREAD_F, ATT_UNREAD_U,               \
+                                    reinterpret_cast<device const uchar *>(q),\
+                                    dq, AgbMask{T, T, W, 0u, flags}, D, 1u,   \
+                                    rep, AgbBias{1u, 1u, 1u},                 \
+                                    AgbMask4d{1u, 1u, 1u}, scale, tgpig, tid, \
+                                    S, dP, S, r0, r1);                        \
+    }                                                                         \
+}                                                                             \
+kernel void ojas_attn_bwd_dk_d##DM(                                           \
+    device const void *q [[buffer(0)]], device const void *k [[buffer(1)]],   \
+    device const void *v [[buffer(2)]], device const void *dout [[buffer(3)]], \
+    device const float *lse [[buffer(4)]], device const float *dvec [[buffer(5)]], \
+    device float *dk [[buffer(6)]], constant uint &T [[buffer(7)]],           \
+    constant uint &D_raw [[buffer(8)]], constant uint &rep [[buffer(9)]],     \
+    constant uint &W [[buffer(10)]], constant float &scale [[buffer(11)]],    \
+    uint2 tgpig [[threadgroup_position_in_grid]],                             \
+    uint tid [[thread_index_in_threadgroup]])                                 \
+{                                                                             \
+    threadgroup float Pt[ATT_BQ * ATT_BK];                                    \
+    threadgroup float dSt[ATT_BQ * ATT_BK];                                   \
+    threadgroup bfloat dSt_bf[ATT_BQ * ATT_BK];                               \
+    threadgroup float c0[ATT_BQ];                                             \
+    threadgroup float c1[ATT_BQ];                                             \
+    const uint flags = AGB_CAUSAL | ((D_raw & 0x80000000u) != 0u ? AGB_BF16_ACCUM : 0u); \
+    const uint D = D_raw & 0x7fffffffu;                                       \
+    if (ATTN_BWD_FC_INPUT_DTYPE == 1u) {                                      \
+        agb_dk_body<DM, bfloat, NSG>(ATT_INPUTS(bfloat), lse, dvec,           \
+                                     ATT_UNREAD_F, ATT_UNREAD_U,              \
+                                     reinterpret_cast<device const uchar *>(q), \
+                                     dk, AgbMask{T, T, W, 0u, flags}, D, 1u,  \
+                                     rep, AgbBias{1u, 1u, 1u},                \
+                                     AgbMask4d{1u, 1u, 1u}, scale, tgpig,     \
+                                     tid, Pt, dSt, dSt_bf, c0, c1);           \
+    } else {                                                                  \
+        agb_dk_body<DM, float, NSG>(ATT_INPUTS(float), lse, dvec,             \
+                                    ATT_UNREAD_F, ATT_UNREAD_U,               \
+                                    reinterpret_cast<device const uchar *>(q),\
+                                    dk, AgbMask{T, T, W, 0u, flags}, D, 1u,   \
+                                    rep, AgbBias{1u, 1u, 1u},                 \
+                                    AgbMask4d{1u, 1u, 1u}, scale, tgpig, tid, \
+                                    Pt, dSt, dSt, c0, c1);                    \
+    }                                                                         \
+}                                                                             \
+kernel void ojas_attn_bwd_dv_d##DM(                                           \
+    device const void *q [[buffer(0)]], device const void *k [[buffer(1)]],   \
+    device const void *v [[buffer(2)]], device const void *dout [[buffer(3)]], \
+    device const float *lse [[buffer(4)]], device const float *dvec [[buffer(5)]], \
+    device float *dv [[buffer(6)]], constant uint &T [[buffer(7)]],           \
+    constant uint &D_raw [[buffer(8)]], constant uint &rep [[buffer(9)]],     \
+    constant uint &W [[buffer(10)]], constant float &scale [[buffer(11)]],    \
+    uint2 tgpig [[threadgroup_position_in_grid]],                             \
+    uint tid [[thread_index_in_threadgroup]])                                 \
+{                                                                             \
+    (void)v;                                                                  \
+    (void)dvec;                                                               \
+    threadgroup float Pt[ATT_BQ * ATT_BK];                                    \
+    threadgroup bfloat Pt_bf[ATT_BQ * ATT_BK];                                \
+    threadgroup float c0[ATT_BQ];                                             \
+    const uint flags = AGB_CAUSAL | ((D_raw & 0x80000000u) != 0u ? AGB_BF16_ACCUM : 0u); \
+    const uint D = D_raw & 0x7fffffffu;                                       \
+    if (ATTN_BWD_FC_INPUT_DTYPE == 1u) {                                      \
+        agb_dv_body<DM, bfloat, NSG>(                                         \
+            const_cast<device bfloat *>((device const bfloat *)q),            \
+            const_cast<device bfloat *>((device const bfloat *)k),            \
+            const_cast<device bfloat *>((device const bfloat *)dout),         \
+            lse, ATT_UNREAD_F, ATT_UNREAD_U,                                  \
+            reinterpret_cast<device const uchar *>(q),                        \
+            dv, AgbMask{T, T, W, 0u, flags}, D, 1u, rep,                      \
+            AgbBias{1u, 1u, 1u}, AgbMask4d{1u, 1u, 1u}, scale, tgpig, tid,    \
+            Pt, Pt_bf, c0);                                                   \
+    } else {                                                                  \
+        agb_dv_body<DM, float, NSG>(                                          \
+            const_cast<device float *>((device const float *)q),              \
+            const_cast<device float *>((device const float *)k),              \
+            const_cast<device float *>((device const float *)dout),           \
+            lse, ATT_UNREAD_F, ATT_UNREAD_U,                                  \
+            reinterpret_cast<device const uchar *>(q),                        \
+            dv, AgbMask{T, T, W, 0u, flags}, D, 1u, rep,                      \
+            AgbBias{1u, 1u, 1u}, AgbMask4d{1u, 1u, 1u}, scale, tgpig, tid,    \
+            Pt, Pt, c0);                                                      \
+    }                                                                         \
+}
+
 OJAS_ATTN_TILED(16)
 OJAS_ATTN_TILED(32)
 OJAS_ATTN_TILED(64)
 OJAS_ATTN_TILED(128)
 OJAS_ATTN_TILED(256)
 OJAS_ATTN_FWD(512, 8)
+OJAS_ATTN_BWD_WIDE(512, 8)
 
 /* The forward under bf16 accumulation (`attn_fwd_bf16_body`), at every head
    dim the f32 entries cover: its loops run to the runtime D. Same buffers and
@@ -4798,5 +4910,631 @@ kernel void ojas_gn_bwd_param(
         if (!isfinite(total_dw) || !isfinite(total_db)) ojas_flag(st, ST_OUT);
     }
 }
+
+// ----------------------------------------- Native BF16 Transformer ops ---
+
+inline float ojas_load_bf16(device const ushort *p, uint first, ulong idx)
+{
+    return as_type<float>(uint(p[(ulong)first + idx]) << 16u);
+}
+
+inline ushort ojas_store_bf16(float v)
+{
+    return ushort(as_type<uint>(ojas_bf16(v)) >> 16u);
+}
+
+kernel void ojas_silu_fwd_bf16(
+    device const ushort *x [[buffer(0)]],
+    constant uint &x_first [[buffer(1)]],
+    device ushort *y [[buffer(2)]],
+    constant uint &n [[buffer(3)]],
+    device atomic_uint *st [[buffer(4)]],
+    uint i [[thread_position_in_grid]])
+{
+    if (i >= n) return;
+    const float v = ojas_load_bf16(x, x_first, i);
+    const float r = v * ojas_sigmoid_ref(v);
+    const float rb = ojas_bf16(r);
+    y[i] = ushort(as_type<uint>(rb) >> 16u);
+    if (!isfinite(v)) ojas_flag(st, ST_IN);
+    if (!isfinite(rb)) ojas_flag(st, ST_OUT);
+}
+
+kernel void ojas_silu_bwd_bf16(
+    device const ushort *x [[buffer(0)]],
+    constant uint &x_first [[buffer(1)]],
+    device const ushort *g [[buffer(2)]],
+    constant uint &g_first [[buffer(3)]],
+    device ushort *out [[buffer(4)]],
+    constant uint &n [[buffer(5)]],
+    device atomic_uint *st [[buffer(6)]],
+    uint i [[thread_position_in_grid]])
+{
+    if (i >= n) return;
+    const float v = ojas_load_bf16(x, x_first, i);
+    const float gy = ojas_load_bf16(g, g_first, i);
+    const float s = ojas_sigmoid_ref(v);
+    const float r = gy * s * (1.0f + v * (1.0f - s));
+    const float rb = ojas_bf16(r);
+    out[i] = ushort(as_type<uint>(rb) >> 16u);
+    if (!isfinite(v) || !isfinite(gy)) ojas_flag(st, ST_IN);
+    if (!isfinite(rb)) ojas_flag(st, ST_OUT);
+}
+
+kernel void ojas_swiglu_fwd_bf16(
+    device const ushort *gate [[buffer(0)]],
+    constant uint &g_first [[buffer(1)]],
+    device const ushort *up [[buffer(2)]],
+    constant uint &u_first [[buffer(3)]],
+    device ushort *y [[buffer(4)]],
+    constant uint &n [[buffer(5)]],
+    device atomic_uint *st [[buffer(6)]],
+    uint i [[thread_position_in_grid]])
+{
+    if (i >= n) return;
+    const float g = ojas_load_bf16(gate, g_first, i);
+    const float u = ojas_load_bf16(up, u_first, i);
+    const float r = (g * ojas_sigmoid_ref(g)) * u;
+    const float rb = ojas_bf16(r);
+    y[i] = ushort(as_type<uint>(rb) >> 16u);
+    if (!isfinite(g) || !isfinite(u)) ojas_flag(st, ST_IN);
+    if (!isfinite(rb)) ojas_flag(st, ST_OUT);
+}
+
+kernel void ojas_swiglu_bwd_bf16(
+    device const ushort *gate [[buffer(0)]],
+    constant uint &g_first [[buffer(1)]],
+    device const ushort *up [[buffer(2)]],
+    constant uint &u_first [[buffer(3)]],
+    device const ushort *grad_out [[buffer(4)]],
+    constant uint &go_first [[buffer(5)]],
+    device ushort *grad_gate [[buffer(6)]],
+    device ushort *grad_up [[buffer(7)]],
+    constant uint &n [[buffer(8)]],
+    device atomic_uint *st [[buffer(9)]],
+    uint i [[thread_position_in_grid]])
+{
+    if (i >= n) return;
+    const float g = ojas_load_bf16(gate, g_first, i);
+    const float u = ojas_load_bf16(up, u_first, i);
+    const float go = ojas_load_bf16(grad_out, go_first, i);
+    const float s = ojas_sigmoid_ref(g);
+    const float silu = g * s;
+    const float dsilu = s * (1.0f + g * (1.0f - s));
+    const float gg = ojas_bf16(go * u * dsilu);
+    const float gu = ojas_bf16(go * silu);
+    grad_gate[i] = ushort(as_type<uint>(gg) >> 16u);
+    grad_up[i] = ushort(as_type<uint>(gu) >> 16u);
+    if (!isfinite(g) || !isfinite(u) || !isfinite(go)) ojas_flag(st, ST_IN);
+    if (!isfinite(gg) || !isfinite(gu)) ojas_flag(st, ST_OUT);
+}
+
+kernel void ojas_rope_bf16(
+    device const ushort *x [[buffer(0)]],
+    constant uint &x_first [[buffer(1)]],
+    device const ushort *cs [[buffer(2)]],
+    constant uint &c_first [[buffer(3)]],
+    device const ushort *sn [[buffer(4)]],
+    constant uint &s_first [[buffer(5)]],
+    device ushort *y [[buffer(6)]],
+    constant uint &rows [[buffer(7)]],
+    constant uint &dim [[buffer(8)]],
+    constant uint &mode [[buffer(9)]],
+    constant uint &time [[buffer(10)]],
+    constant uint &heads [[buffer(11)]],
+    constant uint &backward [[buffer(12)]],
+    constant uint &rot [[buffer(13)]],
+    device atomic_uint *st [[buffer(14)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    const uint half_rot = rot / 2u;
+    const uint col = gid.x;
+    const uint row = gid.y;
+    if (rot > dim || col >= half_rot + (dim - rot) || row >= rows) return;
+    if (mode >= 1u && (heads == 0u || time == 0u)) return;
+    const ulong base = (ulong)row * dim;
+    if (col >= half_rot) {
+        const ulong c = base + rot + (col - half_rot);
+        const ushort raw = x[(ulong)x_first + c];
+        y[c] = raw;
+        if ((raw & 0x7f80u) == 0x7f80u) ojas_flag(st, ST_IN);
+        return;
+    }
+    if (mode == 2u) {
+        const ulong tbase = (ulong)((row / heads) % time) * half_rot;
+        const float xa = ojas_load_bf16(x, x_first, base + 2u * col);
+        const float xb = ojas_load_bf16(x, x_first, base + 2u * col + 1u);
+        const float tc = ojas_load_bf16(cs, c_first, tbase + col);
+        const float s_in = ojas_load_bf16(sn, s_first, tbase + col);
+        const float ts = backward == 0u ? s_in : -s_in;
+        const float ya = ojas_bf16(xa * tc - xb * ts);
+        const float yb = ojas_bf16(xa * ts + xb * tc);
+        y[base + 2u * col] = ushort(as_type<uint>(ya) >> 16u);
+        y[base + 2u * col + 1u] = ushort(as_type<uint>(yb) >> 16u);
+        if (!isfinite(xa) || !isfinite(xb) || !isfinite(tc) || !isfinite(s_in)) ojas_flag(st, ST_IN);
+        if (!isfinite(ya) || !isfinite(yb)) ojas_flag(st, ST_OUT);
+        return;
+    }
+    const ulong cbase = mode == 0u
+        ? base
+        : (mode == 3u ? (ulong)(row / heads) * rot : (ulong)((row / heads) % time) * rot);
+    const float a = ojas_load_bf16(x, x_first, base + col);
+    const float b = ojas_load_bf16(x, x_first, base + col + half_rot);
+    const float c1 = ojas_load_bf16(cs, c_first, cbase + col);
+    const float s1 = ojas_load_bf16(sn, s_first, cbase + col);
+    const float c2 = ojas_load_bf16(cs, c_first, cbase + col + half_rot);
+    const float s2 = ojas_load_bf16(sn, s_first, cbase + col + half_rot);
+    float y1, y2;
+    if (backward == 0u) {
+        y1 = ojas_bf16(a * c1 + (-b) * s1);
+        y2 = ojas_bf16(b * c2 + a * s2);
+    } else {
+        y1 = ojas_bf16(a * c1 + b * s2);
+        y2 = ojas_bf16(-a * s1 + b * c2);
+    }
+    y[base + col] = ushort(as_type<uint>(y1) >> 16u);
+    y[base + col + half_rot] = ushort(as_type<uint>(y2) >> 16u);
+    if (!isfinite(a) || !isfinite(b) || !isfinite(c1) || !isfinite(s1) || !isfinite(c2) || !isfinite(s2)) {
+        ojas_flag(st, ST_IN);
+    }
+    if (!isfinite(y1) || !isfinite(y2)) {
+        ojas_flag(st, ST_OUT);
+    }
+}
+
+kernel void ojas_permute_bf16(
+    device const ushort *x [[buffer(0)]],
+    constant uint &x_first [[buffer(1)]],
+    device ushort *y [[buffer(2)]],
+    constant uint &n [[buffer(3)]],
+    constant uint &rank [[buffer(4)]],
+    constant uint *oshape [[buffer(5)]],
+    constant uint *istride [[buffer(6)]],
+    device atomic_uint *st [[buffer(7)]],
+    uint i [[thread_position_in_grid]])
+{
+    if (i >= n || rank > PERMUTE_MAX_RANK) return;
+    uint rem = i;
+    uint src = 0u;
+    for (uint a = rank; a > 0u; --a) {
+        const uint extent = oshape[a - 1u];
+        src += (rem % extent) * istride[a - 1u];
+        rem /= extent;
+    }
+    const ushort raw = x[(ulong)x_first + src];
+    y[i] = raw;
+    if ((raw & 0x7f80u) == 0x7f80u) ojas_flag(st, ST_IN);
+}
+
+kernel void ojas_rms_fwd_bf16(
+    device const ushort *x [[buffer(0)]],
+    constant uint &x_first [[buffer(1)]],
+    device const ushort *w [[buffer(2)]],
+    constant uint &w_first [[buffer(3)]],
+    device ushort *y [[buffer(4)]],
+    device atomic_uint *st [[buffer(5)]],
+    constant uint &rows [[buffer(6)]],
+    constant uint &dim [[buffer(7)]],
+    constant float &eps [[buffer(8)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    const uint r = tg * RMS_ROWS_PER_TG + sg;
+    if (r >= rows) return;
+    const ulong base = (ulong)r * dim;
+    float s = 0.0f;
+    bool bad_in = false;
+    bool bad_out = false;
+    for (uint c = lane; c < dim; c += 32u) {
+        const float v = ojas_load_bf16(x, x_first, base + c);
+        bad_in = bad_in || !isfinite(v);
+        s += v * v;
+    }
+    const float ss_tot = simd_sum(s);
+    const float rs = rms_rstd_of(ss_tot, dim, eps, st);
+    for (uint c = lane; c < dim; c += 32u) {
+        const float v = ojas_load_bf16(x, x_first, base + c);
+        const float wv = ojas_load_bf16(w, w_first, c);
+        const float out = ojas_bf16(v * rs * wv);
+        y[base + c] = ushort(as_type<uint>(out) >> 16u);
+        bad_in = bad_in || !isfinite(wv);
+        bad_out = bad_out || !isfinite(out);
+    }
+    if (bad_in) ojas_flag(st, ST_IN);
+    if (bad_out) ojas_flag(st, ST_OUT);
+}
+
+kernel void ojas_rms_bwd_rows_bf16(
+    device const ushort *x [[buffer(0)]],
+    constant uint &x_first [[buffer(1)]],
+    device const ushort *w [[buffer(2)]],
+    constant uint &w_first [[buffer(3)]],
+    device const ushort *gy [[buffer(4)]],
+    constant uint &gy_first [[buffer(5)]],
+    device float *rstd [[buffer(6)]],
+    device ushort *gx [[buffer(7)]],
+    device atomic_uint *st [[buffer(8)]],
+    constant uint &rows [[buffer(9)]],
+    constant uint &dim [[buffer(10)]],
+    constant float &eps [[buffer(11)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    const uint r = tg * RMS_ROWS_PER_TG + sg;
+    if (r >= rows) return;
+    const ulong base = (ulong)r * dim;
+    float ss = 0.0f;
+    bool bad_in = false;
+    bool bad_out = false;
+    for (uint c = lane; c < dim; c += 32u) {
+        const float v = ojas_load_bf16(x, x_first, base + c);
+        bad_in = bad_in || !isfinite(v);
+        ss += v * v;
+    }
+    const float ss_tot = simd_sum(ss);
+    const float rs = rms_rstd_of(ss_tot, dim, eps, st);
+    if (lane == 0u) rstd[r] = rs;
+    float s = 0.0f;
+    for (uint c = lane; c < dim; c += 32u) {
+        const float v = ojas_load_bf16(x, x_first, base + c);
+        const float gv = ojas_load_bf16(gy, gy_first, base + c);
+        const float wv = ojas_load_bf16(w, w_first, c);
+        bad_in = bad_in || !isfinite(gv) || !isfinite(wv);
+        s += (gv * wv) * (v * rs);
+    }
+    const float dot_tot = simd_sum(s);
+    const float mean = dot_tot * precise::divide(1.0f, (float)dim);
+    for (uint c = lane; c < dim; c += 32u) {
+        const float v = ojas_load_bf16(x, x_first, base + c);
+        const float gv = ojas_load_bf16(gy, gy_first, base + c);
+        const float wv = ojas_load_bf16(w, w_first, c);
+        const float out = ojas_bf16((gv * wv - (v * rs) * mean) * rs);
+        gx[base + c] = ushort(as_type<uint>(out) >> 16u);
+        bad_out = bad_out || !isfinite(out);
+    }
+    if (bad_in) ojas_flag(st, ST_IN);
+    if (bad_out) ojas_flag(st, ST_OUT);
+}
+
+kernel void ojas_rms_bwd_w_part_bf16(
+    device const ushort *x [[buffer(0)]],
+    constant uint &x_first [[buffer(1)]],
+    device const ushort *gy [[buffer(2)]],
+    constant uint &gy_first [[buffer(3)]],
+    device const float *rstd [[buffer(4)]],
+    device float *part [[buffer(5)]],
+    constant uint &rows [[buffer(6)]],
+    constant uint &dim [[buffer(7)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    const uint c = gid.x;
+    const uint k = gid.y;
+    if (c >= dim) return;
+    const uint r0 = k * RMS_W_CHUNK;
+    if (r0 >= rows) return;
+    const uint r1 = min(r0 + RMS_W_CHUNK, rows);
+    float s = 0.0f;
+    for (uint r = r0; r < r1; ++r) {
+        const ulong i = (ulong)r * dim + c;
+        const float xv = ojas_load_bf16(x, x_first, i);
+        const float gv = ojas_load_bf16(gy, gy_first, i);
+        s += gv * (xv * rstd[r]);
+    }
+    part[(ulong)k * dim + c] = s;
+}
+
+kernel void ojas_rms_bwd_w_sum_bf16(
+    device const float *part [[buffer(0)]],
+    device ushort *gw [[buffer(1)]],
+    constant uint &chunks [[buffer(2)]],
+    constant uint &dim [[buffer(3)]],
+    device atomic_uint *st [[buffer(4)]],
+    uint c [[thread_position_in_grid]])
+{
+    if (c >= dim) return;
+    float s = 0.0f;
+    for (uint k = 0u; k < chunks; ++k) {
+        s += part[(ulong)k * dim + c];
+    }
+    const float out = ojas_bf16(s);
+    gw[c] = ushort(as_type<uint>(out) >> 16u);
+    if (!isfinite(out)) ojas_flag(st, ST_OUT);
+}
+
+kernel void ojas_gated_rms_fwd_bf16(
+    device const ushort *x [[buffer(0)]],
+    constant uint &x_first [[buffer(1)]],
+    device const ushort *z [[buffer(2)]],
+    constant uint &z_first [[buffer(3)]],
+    device const ushort *w [[buffer(4)]],
+    constant uint &w_first [[buffer(5)]],
+    device ushort *y [[buffer(6)]],
+    device atomic_uint *st [[buffer(7)]],
+    constant uint &rows [[buffer(8)]],
+    constant uint &dim [[buffer(9)]],
+    constant float &eps [[buffer(10)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    const uint r = tg * RMS_ROWS_PER_TG + sg;
+    if (r >= rows) return;
+    const ulong base = (ulong)r * dim;
+    float s = 0.0f;
+    bool bad_in = false;
+    bool bad_out = false;
+    for (uint c = lane; c < dim; c += 32u) {
+        const float v = ojas_load_bf16(x, x_first, base + c);
+        bad_in = bad_in || !isfinite(v);
+        s += v * v;
+    }
+    const float ss_tot = simd_sum(s);
+    const float rs = rms_rstd_of(ss_tot, dim, eps, st);
+    for (uint c = lane; c < dim; c += 32u) {
+        const float v = ojas_load_bf16(x, x_first, base + c);
+        const float zv = ojas_load_bf16(z, z_first, base + c);
+        const float wv = ojas_load_bf16(w, w_first, c);
+        bad_in = bad_in || !isfinite(zv) || !isfinite(wv);
+        const float silu_z = zv * ojas_sigmoid_ref(zv);
+        const float out = ojas_bf16((v * rs * wv) * silu_z);
+        y[base + c] = ushort(as_type<uint>(out) >> 16u);
+        bad_out = bad_out || !isfinite(out);
+    }
+    if (bad_in) ojas_flag(st, ST_IN);
+    if (bad_out) ojas_flag(st, ST_OUT);
+}
+
+kernel void ojas_gated_rms_bwd_rows_bf16(
+    device const ushort *x [[buffer(0)]],
+    constant uint &x_first [[buffer(1)]],
+    device const ushort *z [[buffer(2)]],
+    constant uint &z_first [[buffer(3)]],
+    device const ushort *w [[buffer(4)]],
+    constant uint &w_first [[buffer(5)]],
+    device const ushort *gy [[buffer(6)]],
+    constant uint &gy_first [[buffer(7)]],
+    device float *rstd [[buffer(8)]],
+    device ushort *dx [[buffer(9)]],
+    device ushort *dz [[buffer(10)]],
+    device atomic_uint *st [[buffer(11)]],
+    constant uint &rows [[buffer(12)]],
+    constant uint &dim [[buffer(13)]],
+    constant float &eps [[buffer(14)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    const uint r = tg * RMS_ROWS_PER_TG + sg;
+    if (r >= rows) return;
+    const ulong base = (ulong)r * dim;
+    float ss = 0.0f;
+    bool bad_in = false;
+    bool bad_out = false;
+    for (uint c = lane; c < dim; c += 32u) {
+        const float v = ojas_load_bf16(x, x_first, base + c);
+        bad_in = bad_in || !isfinite(v);
+        ss += v * v;
+    }
+    const float ss_tot = simd_sum(ss);
+    const float rs = rms_rstd_of(ss_tot, dim, eps, st);
+    if (lane == 0u) rstd[r] = rs;
+    float dot = 0.0f;
+    for (uint c = lane; c < dim; c += 32u) {
+        const float v = ojas_load_bf16(x, x_first, base + c);
+        const float zv = ojas_load_bf16(z, z_first, base + c);
+        const float wv = ojas_load_bf16(w, w_first, c);
+        const float gv = ojas_load_bf16(gy, gy_first, base + c);
+        bad_in = bad_in || !isfinite(zv) || !isfinite(wv) || !isfinite(gv);
+        const float silu_z = zv * ojas_sigmoid_ref(zv);
+        const float a = gv * wv * silu_z;
+        dot += a * (v * rs);
+    }
+    const float dot_tot = simd_sum(dot);
+    const float mean = dot_tot * precise::divide(1.0f, (float)dim);
+    for (uint c = lane; c < dim; c += 32u) {
+        const float v = ojas_load_bf16(x, x_first, base + c);
+        const float zv = ojas_load_bf16(z, z_first, base + c);
+        const float wv = ojas_load_bf16(w, w_first, c);
+        const float gv = ojas_load_bf16(gy, gy_first, base + c);
+        const float sig = ojas_sigmoid_ref(zv);
+        const float silu_z = zv * sig;
+        const float dsilu = sig * (1.0f + zv * (1.0f - sig));
+        const float xhat = v * rs;
+        const float dx_val = ojas_bf16((gv * wv * silu_z - xhat * mean) * rs);
+        const float dz_val = ojas_bf16(gv * (xhat * wv) * dsilu);
+        dx[base + c] = ushort(as_type<uint>(dx_val) >> 16u);
+        dz[base + c] = ushort(as_type<uint>(dz_val) >> 16u);
+        bad_out = bad_out || !isfinite(dx_val) || !isfinite(dz_val);
+    }
+    if (bad_in) ojas_flag(st, ST_IN);
+    if (bad_out) ojas_flag(st, ST_OUT);
+}
+
+kernel void ojas_gated_rms_bwd_w_part_bf16(
+    device const ushort *x [[buffer(0)]],
+    constant uint &x_first [[buffer(1)]],
+    device const ushort *z [[buffer(2)]],
+    constant uint &z_first [[buffer(3)]],
+    device const ushort *gy [[buffer(4)]],
+    constant uint &gy_first [[buffer(5)]],
+    device const float *rstd [[buffer(6)]],
+    device float *part [[buffer(7)]],
+    constant uint &rows [[buffer(8)]],
+    constant uint &dim [[buffer(9)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    const uint c = gid.x;
+    const uint k = gid.y;
+    if (c >= dim) return;
+    const uint r0 = k * RMS_W_CHUNK;
+    if (r0 >= rows) return;
+    const uint r1 = min(r0 + RMS_W_CHUNK, rows);
+    float s = 0.0f;
+    for (uint r = r0; r < r1; ++r) {
+        const ulong i = (ulong)r * dim + c;
+        const float xv = ojas_load_bf16(x, x_first, i);
+        const float zv = ojas_load_bf16(z, z_first, i);
+        const float gv = ojas_load_bf16(gy, gy_first, i);
+        const float silu_z = zv * ojas_sigmoid_ref(zv);
+        s += gv * (xv * rstd[r]) * silu_z;
+    }
+    part[(ulong)k * dim + c] = s;
+}
+
+kernel void ojas_ln_fwd_bf16(
+    device const ushort *x [[buffer(0)]],
+    constant uint &x_first [[buffer(1)]],
+    device const ushort *w [[buffer(2)]],
+    constant uint &w_first [[buffer(3)]],
+    device const ushort *b [[buffer(4)]],
+    constant uint &b_first [[buffer(5)]],
+    device ushort *y [[buffer(6)]],
+    device atomic_uint *st [[buffer(7)]],
+    constant uint &rows [[buffer(8)]],
+    constant uint &dim [[buffer(9)]],
+    constant float &eps [[buffer(10)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    const uint r = tg * RMS_ROWS_PER_TG + sg;
+    if (r >= rows || dim == 0u) return;
+    const ulong base = (ulong)r * dim;
+    const float inv_n = precise::divide(1.0f, (float)dim);
+    float sum = 0.0f;
+    bool bad_in = false;
+    bool bad_out = false;
+    for (uint c = lane; c < dim; c += 32u) {
+        const float v = ojas_load_bf16(x, x_first, base + c);
+        bad_in = bad_in || !isfinite(v);
+        sum += v;
+    }
+    const float mean = simd_sum(sum) * inv_n;
+    float sq = 0.0f;
+    for (uint c = lane; c < dim; c += 32u) {
+        const float d = ojas_load_bf16(x, x_first, base + c) - mean;
+        sq += d * d;
+    }
+    const float var = simd_sum(sq) * inv_n;
+    const float rs = precise::divide(1.0f, precise::sqrt(var + eps));
+    if (!isfinite(rs)) bad_out = true;
+    for (uint c = lane; c < dim; c += 32u) {
+        const float v = ojas_load_bf16(x, x_first, base + c);
+        const float wv = ojas_load_bf16(w, w_first, c);
+        const float bv = ojas_load_bf16(b, b_first, c);
+        bad_in = bad_in || !isfinite(wv) || !isfinite(bv);
+        const float out = ojas_bf16(((v - mean) * rs) * wv + bv);
+        y[base + c] = ushort(as_type<uint>(out) >> 16u);
+        bad_out = bad_out || !isfinite(out);
+    }
+    if (bad_in) ojas_flag(st, ST_IN);
+    if (bad_out) ojas_flag(st, ST_OUT);
+}
+
+kernel void ojas_ln_bwd_rows_bf16(
+    device const ushort *x [[buffer(0)]],
+    constant uint &x_first [[buffer(1)]],
+    device const ushort *w [[buffer(2)]],
+    constant uint &w_first [[buffer(3)]],
+    device const ushort *gy [[buffer(4)]],
+    constant uint &gy_first [[buffer(5)]],
+    device float *stats [[buffer(6)]],
+    device ushort *dx [[buffer(7)]],
+    device atomic_uint *st [[buffer(8)]],
+    constant uint &rows [[buffer(9)]],
+    constant uint &dim [[buffer(10)]],
+    constant float &eps [[buffer(11)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    const uint r = tg * RMS_ROWS_PER_TG + sg;
+    if (r >= rows || dim == 0u) return;
+    const ulong base = (ulong)r * dim;
+    const float inv_n = precise::divide(1.0f, (float)dim);
+    float sum = 0.0f;
+    bool bad_in = false;
+    bool bad_out = false;
+    for (uint c = lane; c < dim; c += 32u) {
+        const float v = ojas_load_bf16(x, x_first, base + c);
+        bad_in = bad_in || !isfinite(v);
+        sum += v;
+    }
+    const float mean = simd_sum(sum) * inv_n;
+    float sq = 0.0f;
+    for (uint c = lane; c < dim; c += 32u) {
+        const float d = ojas_load_bf16(x, x_first, base + c) - mean;
+        sq += d * d;
+    }
+    const float var = simd_sum(sq) * inv_n;
+    const float rs = precise::divide(1.0f, precise::sqrt(var + eps));
+    if (!isfinite(rs)) bad_out = true;
+    if (lane == 0u) {
+        stats[(ulong)r * 2u] = mean;
+        stats[(ulong)r * 2u + 1u] = rs;
+    }
+    float s_g = 0.0f;
+    float s_gx = 0.0f;
+    for (uint c = lane; c < dim; c += 32u) {
+        const float v = ojas_load_bf16(x, x_first, base + c);
+        const float wv = ojas_load_bf16(w, w_first, c);
+        const float gv = ojas_load_bf16(gy, gy_first, base + c);
+        bad_in = bad_in || !isfinite(wv) || !isfinite(gv);
+        const float dxhat = gv * wv;
+        const float xhat = (v - mean) * rs;
+        s_g += dxhat;
+        s_gx += dxhat * xhat;
+    }
+    const float mean_g = simd_sum(s_g) * inv_n;
+    const float mean_gx = simd_sum(s_gx) * inv_n;
+    for (uint c = lane; c < dim; c += 32u) {
+        const float v = ojas_load_bf16(x, x_first, base + c);
+        const float wv = ojas_load_bf16(w, w_first, c);
+        const float gv = ojas_load_bf16(gy, gy_first, base + c);
+        const float dxhat = gv * wv;
+        const float xhat = (v - mean) * rs;
+        const float out = ojas_bf16(rs * (dxhat - mean_g - xhat * mean_gx));
+        dx[base + c] = ushort(as_type<uint>(out) >> 16u);
+        bad_out = bad_out || !isfinite(out);
+    }
+    if (bad_in) ojas_flag(st, ST_IN);
+    if (bad_out) ojas_flag(st, ST_OUT);
+}
+
+kernel void ojas_ln_bwd_w_part_bf16(
+    device const ushort *x [[buffer(0)]],
+    constant uint &x_first [[buffer(1)]],
+    device const ushort *gy [[buffer(2)]],
+    constant uint &gy_first [[buffer(3)]],
+    device const float *stats [[buffer(4)]],
+    device float *part_w [[buffer(5)]],
+    device float *part_b [[buffer(6)]],
+    constant uint &rows [[buffer(7)]],
+    constant uint &dim [[buffer(8)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    const uint c = gid.x;
+    const uint k = gid.y;
+    if (c >= dim) return;
+    const uint r0 = k * RMS_W_CHUNK;
+    if (r0 >= rows) return;
+    const uint r1 = min(r0 + RMS_W_CHUNK, rows);
+    float sw = 0.0f;
+    float sb = 0.0f;
+    for (uint r = r0; r < r1; ++r) {
+        const ulong i = (ulong)r * dim + c;
+        const float xv = ojas_load_bf16(x, x_first, i);
+        const float gv = ojas_load_bf16(gy, gy_first, i);
+        const float mean = stats[(ulong)r * 2u];
+        const float rs = stats[(ulong)r * 2u + 1u];
+        sw += gv * ((xv - mean) * rs);
+        sb += gv;
+    }
+    part_w[(ulong)k * dim + c] = sw;
+    part_b[(ulong)k * dim + c] = sb;
+}
+
 
 

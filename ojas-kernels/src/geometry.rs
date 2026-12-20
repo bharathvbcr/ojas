@@ -801,6 +801,79 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
         "ln_col_partial",
         GridKind::Exact("grid (cols / 256, row chunks) are exact; lane c >= cols returns"),
     ),
+    // bf16_transformer.wgsl: native packed-BF16 Transformer kernels.
+    (
+        "silu_fwd_bf16",
+        GridKind::Folded("2 * lane j >= word 0 (elements)"),
+    ),
+    (
+        "permute_bf16",
+        GridKind::Folded("2 * lane j >= word 0 (elements)"),
+    ),
+    (
+        "silu_bwd_bf16",
+        GridKind::Folded("2 * lane j >= word 0 (elements)"),
+    ),
+    (
+        "swiglu_fwd_bf16",
+        GridKind::Folded("2 * lane j >= word 0 (elements)"),
+    ),
+    (
+        "swiglu_bwd_bf16",
+        GridKind::Folded("2 * lane j >= word 0 (elements)"),
+    ),
+    (
+        "rope_half_split_bf16",
+        GridKind::Folded("2 * lane j >= word 0 (elements)"),
+    ),
+    (
+        "rope_partial_bf16",
+        GridKind::Folded("2 * lane j >= word 0 (elements)"),
+    ),
+    (
+        "rope_interleaved_bf16",
+        GridKind::Folded("lane idx >= rows * half (rotated pairs)"),
+    ),
+    (
+        "embed_fwd_bf16",
+        GridKind::Folded("lane i >= word 0 (tokens * dim)"),
+    ),
+    (
+        "rms_fwd_bf16",
+        GridKind::Folded("flat_group * (256 / width) >= word 0 (rows)"),
+    ),
+    (
+        "rms_bwd_bf16",
+        GridKind::Folded("flat_group * (256 / width) >= word 0 (rows)"),
+    ),
+    (
+        "rms_col_partial_bf16",
+        GridKind::Folded("chunk >= chunks_of(rows, per)"),
+    ),
+    (
+        "gated_rms_fwd_bf16",
+        GridKind::Folded("row >= word 0 (rows)"),
+    ),
+    (
+        "gated_rms_bwd_bf16",
+        GridKind::Folded("row >= word 0 (rows)"),
+    ),
+    (
+        "gated_dw_term_bf16",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "layer_norm_fwd_bf16",
+        GridKind::Folded("flat_group * (256 / width) >= word 0 (rows)"),
+    ),
+    (
+        "layer_norm_bwd_rows_bf16",
+        GridKind::Folded("flat_group * (256 / width) >= word 0 (rows)"),
+    ),
+    (
+        "ln_col_partial_bf16",
+        GridKind::Exact("grid (cols / 256, row chunks) are exact; lane c >= cols returns"),
+    ),
     // general_attention.wgsl.
     (
         "gen_attn_fwd",
@@ -1657,6 +1730,7 @@ mod tests {
             WgslModule::PagedKvBlock,
             WgslModule::Exact,
             WgslModule::GeneratedMath,
+            WgslModule::Bf16Transformer,
         ]
         .into_iter()
         .map(|m| (format!("{m:?}"), wgsl_module(m).unwrap()))

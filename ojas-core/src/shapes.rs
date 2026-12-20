@@ -933,6 +933,19 @@ fn same_shape_pointwise(op: &'static str, tensors: &[&Tensor]) -> Result<usize, 
     Ok(n)
 }
 
+/// All `F32` or all `Bf16` (matching the first operand's dtype), in order.
+pub(crate) fn pointwise_operands(op: &'static str, tensors: &[&Tensor]) -> Result<(), OjasError> {
+    let Some((first, rest)) = tensors.split_first() else {
+        return Ok(());
+    };
+    pointwise_operand(op, first)?;
+    let dtype = first.dtype();
+    for t in rest {
+        operand(op, t, dtype)?;
+    }
+    Ok(())
+}
+
 /// [`f32_operand`] over every tensor, in order.
 pub(crate) fn f32_operands(op: &'static str, tensors: &[&Tensor]) -> Result<(), OjasError> {
     for t in tensors {
@@ -1215,7 +1228,7 @@ pub fn rms_norm_forward_dims(
     eps: f32,
 ) -> Result<RmsDims, OjasError> {
     const OP: &str = RMS_NORM_FORWARD;
-    f32_operands(OP, &[input, weight])?;
+    pointwise_operands(OP, &[input, weight])?;
     rms_layout(OP, input, weight, eps)
 }
 
@@ -1228,7 +1241,7 @@ pub fn rms_norm_backward_dims(
     eps: f32,
 ) -> Result<RmsDims, OjasError> {
     const OP: &str = RMS_NORM_BACKWARD;
-    f32_operands(OP, &[input, weight, grad_output])?;
+    pointwise_operands(OP, &[input, weight, grad_output])?;
     same(OP, input.shape(), grad_output.shape())?;
     rms_layout(OP, input, weight, eps)
 }
@@ -1275,7 +1288,7 @@ fn rms_weightless_dims(op: &'static str, x: &Tensor, eps: f32) -> Result<RmsDims
     if !eps.is_finite() {
         return Err(OjasError::NonFinite { op });
     }
-    f32_operands(op, &[x])?;
+    pointwise_operand(op, x)?;
     let (lead, dim) = split_last(op, x.shape(), "rms_norm input rank 0")?;
     Ok(RmsDims {
         rows: f32_product(op, lead)?,
@@ -1886,7 +1899,7 @@ pub fn causal_conv1d_silu_packed_backward_dims(
 
 /// [`crate::BackendModule::gated_rms_norm_forward`]: `input` and `gate` of one
 /// shape, rank 1 or more, `weight` `[dim]` for the last axis `dim`, all
-/// `F32`; `eps` finite. Rows are every leading axis (a head is a row).
+/// matching `F32` or `Bf16`; `eps` finite. Rows are every leading axis (a head is a row).
 pub fn gated_rms_norm_forward_dims(
     input: &Tensor,
     gate: &Tensor,
@@ -1894,7 +1907,7 @@ pub fn gated_rms_norm_forward_dims(
     eps: f32,
 ) -> Result<RmsDims, OjasError> {
     const OP: &str = GATED_RMS_FORWARD;
-    f32_operands(OP, &[input, gate, weight])?;
+    pointwise_operands(OP, &[input, gate, weight])?;
     same(OP, input.shape(), gate.shape())?;
     rms_layout(OP, input, weight, eps)
 }
@@ -1909,7 +1922,7 @@ pub fn gated_rms_norm_backward_dims(
     eps: f32,
 ) -> Result<RmsDims, OjasError> {
     const OP: &str = GATED_RMS_BACKWARD;
-    f32_operands(OP, &[input, gate, weight, grad_output])?;
+    pointwise_operands(OP, &[input, gate, weight, grad_output])?;
     same(OP, input.shape(), gate.shape())?;
     same(OP, input.shape(), grad_output.shape())?;
     rms_layout(OP, input, weight, eps)
@@ -2151,7 +2164,7 @@ pub fn scale_grad_dims(grad: &Tensor) -> Result<usize, OjasError> {
 }
 
 /// [`crate::BackendModule::layer_norm_forward`]: `input` `[..., dim]` of rank 1 or
-/// more, `weight` and `bias` `[dim]`, all `F32`. Returns the row count and
+/// more, `weight` and `bias` `[dim]`, all matching `F32` or `Bf16`. Returns the row count and
 /// `dim`; a non-finite `eps` is [`OjasError::NonFinite`], as for RMSNorm.
 pub fn layer_norm_forward_dims(
     input: &Tensor,
@@ -2160,7 +2173,7 @@ pub fn layer_norm_forward_dims(
     eps: f32,
 ) -> Result<RmsDims, OjasError> {
     const OP: &str = LAYER_NORM_FORWARD;
-    f32_operands(OP, &[input, weight, bias])?;
+    pointwise_operands(OP, &[input, weight, bias])?;
     layer_norm_layout(OP, input, weight, bias, eps)
 }
 
@@ -2202,7 +2215,7 @@ pub fn layer_norm_backward_dims(
     eps: f32,
 ) -> Result<RmsDims, OjasError> {
     const OP: &str = LAYER_NORM_BACKWARD;
-    f32_operands(OP, &[input, weight, bias, grad_output])?;
+    pointwise_operands(OP, &[input, weight, bias, grad_output])?;
     same(OP, input.shape(), grad_output.shape())?;
     layer_norm_layout(OP, input, weight, bias, eps)
 }
@@ -9317,24 +9330,52 @@ mod tests {
             }
         );
 
-        // Norms, losses, and optimizers stay strictly F32.
+        // Norms accept homogeneous Bf16 and reject mixed Bf16/F32 or unsupported dtypes.
+        let w_bf = bf(&[4]);
+        assert!(rms_norm_forward_dims(&a, &w_bf, 1e-5).is_ok());
+        assert!(rms_norm_backward_dims(&a, &w_bf, &b, 1e-5).is_ok());
+        assert!(rms_qkv_norm_forward_dims(&a, &b, &a, Some(&w_bf), None, 1e-5).is_ok());
+        assert!(gated_rms_norm_forward_dims(&a, &b, &w_bf, 1e-5).is_ok());
+        assert!(gated_rms_norm_backward_dims(&a, &b, &w_bf, &a, 1e-5).is_ok());
+        assert!(layer_norm_forward_dims(&a, &w_bf, &w_bf, 1e-5).is_ok());
+        assert!(layer_norm_backward_dims(&a, &w_bf, &w_bf, &b, 1e-5).is_ok());
+
         let w = f32t(&[4]);
         assert!(matches!(
             rms_norm_forward_dims(&a, &w, 1e-5),
             Err(OjasError::Dtype {
-                expected: DType::F32,
-                got: DType::Bf16,
+                expected: DType::Bf16,
+                got: DType::F32,
                 ..
             })
         ));
         assert!(matches!(
             layer_norm_forward_dims(&a, &w, &w, 1e-5),
             Err(OjasError::Dtype {
-                expected: DType::F32,
-                got: DType::Bf16,
+                expected: DType::Bf16,
+                got: DType::F32,
                 ..
             })
         ));
+        assert!(matches!(
+            gated_rms_norm_forward_dims(&a, &b, &w, 1e-5),
+            Err(OjasError::Dtype {
+                expected: DType::Bf16,
+                got: DType::F32,
+                ..
+            })
+        ));
+        let u32_t = Tensor::zeros(&[2, 4], DType::U32, &budget).unwrap();
+        assert!(matches!(
+            rms_norm_forward_dims(&u32_t, &w, 1e-5),
+            Err(OjasError::Dtype {
+                expected: DType::F32,
+                got: DType::U32,
+                ..
+            })
+        ));
+
+        // Losses and optimizers stay strictly F32.
         let targets = Tensor::zeros(&[6], DType::U32, &budget).unwrap();
         assert!(matches!(
             cross_entropy_mean_forward_dims(&bf(&[6, 4]), &targets),

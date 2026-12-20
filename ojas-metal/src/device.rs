@@ -425,6 +425,22 @@ const KERNELS: &[&str] = &[
     "ojas_linear_q_fwd_tiled",
     "ojas_linear_q_bwd_exact",
     "ojas_linear_q_bwd_tiled",
+    "ojas_silu_fwd_bf16",
+    "ojas_silu_bwd_bf16",
+    "ojas_swiglu_fwd_bf16",
+    "ojas_swiglu_bwd_bf16",
+    "ojas_rope_bf16",
+    "ojas_permute_bf16",
+    "ojas_rms_fwd_bf16",
+    "ojas_rms_bwd_rows_bf16",
+    "ojas_rms_bwd_w_part_bf16",
+    "ojas_rms_bwd_w_sum_bf16",
+    "ojas_gated_rms_fwd_bf16",
+    "ojas_gated_rms_bwd_rows_bf16",
+    "ojas_gated_rms_bwd_w_part_bf16",
+    "ojas_ln_fwd_bf16",
+    "ojas_ln_bwd_rows_bf16",
+    "ojas_ln_bwd_w_part_bf16",
 ];
 
 /// Unified TensorOps attention forward kernels specialized via function constants
@@ -449,26 +465,33 @@ const ATTN_BWD_FC_KERNELS: &[&str] = &[
     "ojas_attn_bwd_dq_d64",
     "ojas_attn_bwd_dq_d128",
     "ojas_attn_bwd_dq_d256",
+    "ojas_attn_bwd_dq_d512",
     "ojas_attn_bwd_dkv_d16",
     "ojas_attn_bwd_dkv_d32",
     "ojas_attn_bwd_dkv_d64",
     "ojas_attn_bwd_dkv_d128",
     "ojas_attn_bwd_dkv_d256",
+    "ojas_attn_bwd_dk_d512",
+    "ojas_attn_bwd_dv_d512",
     "ojas_attn_gen_bwd_dq_d16",
     "ojas_attn_gen_bwd_dq_d32",
     "ojas_attn_gen_bwd_dq_d64",
     "ojas_attn_gen_bwd_dq_d128",
     "ojas_attn_gen_bwd_dq_d256",
+    "ojas_attn_gen_bwd_dq_d512",
     "ojas_attn_gen_bwd_dkv_d16",
     "ojas_attn_gen_bwd_dkv_d32",
     "ojas_attn_gen_bwd_dkv_d64",
     "ojas_attn_gen_bwd_dkv_d128",
     "ojas_attn_gen_bwd_dkv_d256",
+    "ojas_attn_gen_bwd_dk_d512",
+    "ojas_attn_gen_bwd_dv_d512",
     "ojas_attn_gen_bwd_dbias_d16",
     "ojas_attn_gen_bwd_dbias_d32",
     "ojas_attn_gen_bwd_dbias_d64",
     "ojas_attn_gen_bwd_dbias_d128",
     "ojas_attn_gen_bwd_dbias_d256",
+    "ojas_attn_gen_bwd_dbias_d512",
 ];
 
 /// tessl's dims for a dense GDN call (one key head per value head).
@@ -617,6 +640,10 @@ struct TypedView {
 
 fn bind(b: &mut Binder<'_>, v: &V, index: usize) {
     set_gpu_buf_offset(b, &v.buf, v.off, index);
+}
+
+fn bind_half(b: &mut Binder<'_>, h: &Half, index: usize) {
+    set_gpu_buf_offset(b, &h.buf, h.base, index);
 }
 
 /// The attention kernels' matrix-unit tensors index one `[T, D]` plane with
@@ -1788,6 +1815,19 @@ impl Worker {
         })
     }
 
+    /// `n` two-byte (BF16) elements, offset 0, backed by a 4-byte-aligned buffer.
+    fn fresh_bf16(&self, n: usize) -> Res<V> {
+        let bytes = n
+            .checked_mul(2)
+            .ok_or_else(|| metal_err("allocation size overflows"))?;
+        let alloc_bytes = bytes.max(4).next_multiple_of(4);
+        Ok(V {
+            buf: self.alloc(alloc_bytes)?,
+            off: 0,
+            n,
+        })
+    }
+
     /// A new buffer holding `data`, written on the host without a wait: no
     /// recorded command can be using a buffer fresh from the pool (tessl
     /// `alloc_buffer_from_u32`). For host-built index data and `U32`
@@ -1814,6 +1854,18 @@ impl Worker {
             let id = self.next_id;
             self.next_id += 1;
             ids.push(NewBuf { id, bytes: v.n * 4 });
+            self.bufs.insert(id, v.buf);
+        }
+        Reply::Bufs(ids)
+    }
+
+    /// Give BF16 `outs` ids (`2` bytes per element).
+    fn keep_bf16(&mut self, outs: Vec<V>) -> Reply {
+        let mut ids = Vec::with_capacity(outs.len());
+        for v in outs {
+            let id = self.next_id;
+            self.next_id += 1;
+            ids.push(NewBuf { id, bytes: v.n * 2 });
             self.bufs.insert(id, v.buf);
         }
         Reply::Bufs(ids)
@@ -2342,7 +2394,8 @@ impl Worker {
                 oshape,
                 istride,
                 generic,
-            } => self.permute(x, rank, &oshape, &istride, generic),
+                bf16,
+            } => self.permute(x, rank, &oshape, &istride, generic, bf16),
             Cmd::LayerNorm {
                 x,
                 w,
@@ -2350,7 +2403,8 @@ impl Worker {
                 rows,
                 dim,
                 eps,
-            } => self.layer_norm([x, w, b], [rows, dim], eps),
+                bf16,
+            } => self.layer_norm([x, w, b], [rows, dim], eps, bf16),
             Cmd::GeluErf { x } => self.gelu_erf(x),
             Cmd::Bcast {
                 x,
@@ -2426,7 +2480,8 @@ impl Worker {
                 rotary,
                 mode,
                 backward,
-            } => self.rope(op, [x, cos, sin], [rows, dim, rotary], mode, backward),
+                bf16,
+            } => self.rope(op, [x, cos, sin], [rows, dim, rotary], mode, backward, bf16),
             Cmd::Sdpa { q, k, v, geom } => self.sdpa(q, k, v, geom),
             Cmd::Attn {
                 op,
@@ -2680,7 +2735,8 @@ impl Worker {
                 rows,
                 dim,
                 eps,
-            } => self.gated_rms([x, z, w], [rows, dim], eps),
+                bf16,
+            } => self.gated_rms([x, z, w], [rows, dim], eps, bf16),
             Cmd::GatedRmsBwd {
                 x,
                 z,
@@ -2690,7 +2746,8 @@ impl Worker {
                 dim,
                 eps,
                 part,
-            } => self.gated_rms_bwd([x, z, w, gy], [rows, dim], eps, part),
+                bf16,
+            } => self.gated_rms_bwd([x, z, w, gy], [rows, dim], eps, part, bf16),
             Cmd::RoundBf16 { x } => self.round_bf16(x),
             Cmd::ToF32 { x } => self.widen_bf16(x),
             Cmd::ToF32F16 { x } => self.widen_f16(x),
@@ -2760,10 +2817,10 @@ impl Worker {
                 [rows, kin, nout],
                 exact,
             ),
-            Cmd::Silu { x } => self.silu(x, None),
-            Cmd::SiluBwd { x, gy } => self.silu(x, Some(gy)),
-            Cmd::Swiglu { gate, up } => self.swiglu(gate, up, None),
-            Cmd::SwigluBwd { gate, up, gy } => self.swiglu(gate, up, Some(gy)),
+            Cmd::Silu { x, bf16 } => self.silu(x, None, bf16),
+            Cmd::SiluBwd { x, gy, bf16 } => self.silu(x, Some(gy), bf16),
+            Cmd::Swiglu { gate, up, bf16 } => self.swiglu(gate, up, None, bf16),
+            Cmd::SwigluBwd { gate, up, gy, bf16 } => self.swiglu(gate, up, Some(gy), bf16),
             Cmd::Sigmoid { x } => self.sigmoid(x, None),
             Cmd::Relu { x } => self.relu(x),
             Cmd::SigmoidBwd { x, gy } => self.sigmoid(x, Some(gy)),
@@ -2955,7 +3012,8 @@ impl Worker {
                 gy,
                 geom,
                 eps,
-            } => self.ln_bwd([x, w, b, gy], geom, eps),
+                bf16,
+            } => self.ln_bwd([x, w, b, gy], geom, eps, bf16),
             Cmd::ClnBwd {
                 x,
                 w,
@@ -3456,8 +3514,28 @@ impl Worker {
         oshape: &[u32],
         istride: &[u32],
         generic: bool,
+        bf16: bool,
     ) -> Res<Reply> {
         const OP: &str = "permute";
+        if bf16 {
+            let xv = self.half_view(x)?;
+            let y = self.fresh_bf16(xv.n)?;
+            let st = self.status(OP)?;
+            let (n, xf) = (u32_of(y.n)?, u32_of(xv.first)?);
+            let words = |v: &[u32]| -> Vec<u8> { v.iter().flat_map(|w| w.to_ne_bytes()).collect() };
+            let (shape_bytes, stride_bytes) = (words(oshape), words(istride));
+            self.k1("ojas_permute_bf16", y.n, |b| {
+                bind_half(b, &xv, 0);
+                set_u32(b, xf, 1);
+                bind(b, &y, 2);
+                set_u32(b, n, 3);
+                set_u32(b, rank, 4);
+                b.bind_bytes(&shape_bytes, 5);
+                b.bind_bytes(&stride_bytes, 6);
+                bind_st(b, &st, 7);
+            })?;
+            return Ok(self.keep_bf16(vec![y]));
+        }
         let xv = self.view(x)?;
         let y = self.fresh(xv.n)?;
         let st = self.status(OP)?;
@@ -4046,9 +4124,31 @@ impl Worker {
 
     /// RMSNorm forward of one side into `st`.
     fn rms_encode(&self, st: &St, side: &RmsSide, eps: f32) -> Res<V> {
+        let (rows, dim) = (side.rows, side.dim);
+        if side.bf16 {
+            let xv = self.half_view(side.x)?;
+            let wv = self.half_view(side.w)?;
+            let y = self.fresh_bf16(xv.n)?;
+            if rows == 0 || dim == 0 {
+                self.check_half(st, &xv, ST_IN)?;
+                self.check_half(st, &wv, ST_IN)?;
+            }
+            let (xf, wf) = (u32_of(xv.first)?, u32_of(wv.first)?);
+            self.ktg("ojas_rms_fwd_bf16", rms_groups(rows), 1, RMS_THREADS, |b| {
+                bind_half(b, &xv, 0);
+                set_u32(b, xf, 1);
+                bind_half(b, &wv, 2);
+                set_u32(b, wf, 3);
+                bind(b, &y, 4);
+                bind_st(b, st, 5);
+                set_u32(b, rows, 6);
+                set_u32(b, dim, 7);
+                set_f32(b, eps, 8);
+            })?;
+            return Ok(y);
+        }
         let xv = self.view(side.x)?;
         let wv = self.view(side.w)?;
-        let (rows, dim) = (side.rows, side.dim);
         let y = self.fresh(xv.n)?;
         if rows == 0 || dim == 0 {
             self.check(st, &xv, ST_IN)?;
@@ -4071,13 +4171,72 @@ impl Worker {
     /// RMSNorm backward of one side into `st`. Returns
     /// (gx, gw).
     fn rms_bwd_encode(&self, st: &St, side: &RmsSide, eps: f32) -> Res<(V, V)> {
+        let (rows, dim) = (side.rows, side.dim);
+        let gy_arg = side
+            .gy
+            .ok_or_else(|| metal_err("rms_norm_backward without a gradient"))?;
+        if side.bf16 {
+            let xv = self.half_view(side.x)?;
+            let wv = self.half_view(side.w)?;
+            let gv = self.half_view(gy_arg)?;
+            let gx = self.fresh_bf16(xv.n)?;
+            let gw = self.fresh_bf16(dim as usize)?;
+            let rstd = self.fresh(rows as usize)?;
+            let chunks = rms_w_chunks(rows);
+            let part = self.fresh(chunks as usize * dim as usize)?;
+            if rows == 0 || dim == 0 {
+                for v in [&xv, &wv, &gv] {
+                    self.check_half(st, v, ST_IN)?;
+                }
+            }
+            let (xf, wf, gf) = (u32_of(xv.first)?, u32_of(wv.first)?, u32_of(gv.first)?);
+            self.ktg(
+                "ojas_rms_bwd_rows_bf16",
+                rms_groups(rows),
+                1,
+                RMS_THREADS,
+                |b| {
+                    bind_half(b, &xv, 0);
+                    set_u32(b, xf, 1);
+                    bind_half(b, &wv, 2);
+                    set_u32(b, wf, 3);
+                    bind_half(b, &gv, 4);
+                    set_u32(b, gf, 5);
+                    bind(b, &rstd, 6);
+                    bind(b, &gx, 7);
+                    bind_st(b, st, 8);
+                    set_u32(b, rows, 9);
+                    set_u32(b, dim, 10);
+                    set_f32(b, eps, 11);
+                },
+            )?;
+            self.k2(
+                "ojas_rms_bwd_w_part_bf16",
+                dim as usize,
+                chunks as usize,
+                |b| {
+                    bind_half(b, &xv, 0);
+                    set_u32(b, xf, 1);
+                    bind_half(b, &gv, 2);
+                    set_u32(b, gf, 3);
+                    bind(b, &rstd, 4);
+                    bind(b, &part, 5);
+                    set_u32(b, rows, 6);
+                    set_u32(b, dim, 7);
+                },
+            )?;
+            self.k1("ojas_rms_bwd_w_sum_bf16", dim as usize, |b| {
+                bind(b, &part, 0);
+                bind(b, &gw, 1);
+                set_u32(b, chunks, 2);
+                set_u32(b, dim, 3);
+                bind_st(b, st, 4);
+            })?;
+            return Ok((gx, gw));
+        }
         let xv = self.view(side.x)?;
         let wv = self.view(side.w)?;
-        let gv = self.view(
-            side.gy
-                .ok_or_else(|| metal_err("rms_norm_backward without a gradient"))?,
-        )?;
-        let (rows, dim) = (side.rows, side.dim);
+        let gv = self.view(gy_arg)?;
         let gx = self.fresh(xv.n)?;
         let gw = self.fresh(dim as usize)?;
         let rstd = self.fresh(rows as usize)?;
@@ -4127,6 +4286,7 @@ impl Worker {
     /// the next sync point, as when q runs as an op of its own before k.
     fn rms_sides(&mut self, sides: &[RmsSide], eps: f32) -> Res<Reply> {
         let backward = sides.first().is_some_and(|s| s.gy.is_some());
+        let bf16 = sides.first().is_some_and(|s| s.bf16);
         let op = if backward {
             "rms_norm_backward"
         } else {
@@ -4144,7 +4304,11 @@ impl Worker {
             }
             self.seal();
         }
-        Ok(self.keep(outs))
+        Ok(if bf16 {
+            self.keep_bf16(outs)
+        } else {
+            self.keep(outs)
+        })
     }
 
     fn rope(
@@ -4154,34 +4318,66 @@ impl Worker {
         [rows, dim, rotary]: [u32; 3],
         mode: RopeMode,
         backward: bool,
+        bf16: bool,
     ) -> Res<Reply> {
         if rotary > dim || !rotary.is_multiple_of(2) {
             return Err(metal_err(format!("{op}: rotary {rotary} of dim {dim}")));
         }
-        let xv = self.view(x)?;
-        let cv = self.view(cos)?;
-        let sv = self.view(sin)?;
-        let y = self.fresh(xv.n)?;
         let (mode_u, time, heads) = match mode {
             RopeMode::Same => (0u32, 1u32, 1u32),
             RopeMode::TimeDim { time, heads } => (1, time, heads),
             RopeMode::Interleaved { time, heads } => (2, time, heads),
             RopeMode::BatchTimeDim { time, heads } => (3, time, heads),
         };
-        let st = self.status(op)?;
         let covers_all = rows > 0
             && dim > 0
             && heads > 0
             && time > 0
             && (mode_u == 0 || (rows / heads) >= time)
             && (mode_u == 1 || mode_u == 3 || rotary == dim);
+        let units = (rotary / 2 + (dim - rotary)) as usize;
+        if bf16 {
+            let xv = self.half_view(x)?;
+            let cv = self.half_view(cos)?;
+            let sv = self.half_view(sin)?;
+            let y = self.fresh_bf16(xv.n)?;
+            let st = self.status(op)?;
+            if !covers_all {
+                for v in [&xv, &cv, &sv] {
+                    self.check_half(&st, v, ST_IN)?;
+                }
+            }
+            let (xf, cf, sf) = (u32_of(xv.first)?, u32_of(cv.first)?, u32_of(sv.first)?);
+            self.k2("ojas_rope_bf16", units, rows as usize, |b| {
+                bind_half(b, &xv, 0);
+                set_u32(b, xf, 1);
+                bind_half(b, &cv, 2);
+                set_u32(b, cf, 3);
+                bind_half(b, &sv, 4);
+                set_u32(b, sf, 5);
+                bind(b, &y, 6);
+                set_u32(b, rows, 7);
+                set_u32(b, dim, 8);
+                set_u32(b, mode_u, 9);
+                set_u32(b, time, 10);
+                set_u32(b, heads, 11);
+                set_u32(b, u32::from(backward), 12);
+                set_u32(b, rotary, 13);
+                bind_st(b, &st, 14);
+            })?;
+            return Ok(self.keep_bf16(vec![y]));
+        }
+        let xv = self.view(x)?;
+        let cv = self.view(cos)?;
+        let sv = self.view(sin)?;
+        let y = self.fresh(xv.n)?;
+        let st = self.status(op)?;
         if !covers_all {
             for v in [&xv, &cv, &sv] {
                 self.check(&st, v, ST_IN)?;
             }
         }
         // Units: one per rotated pair, then one per copied column.
-        let units = (rotary / 2 + (dim - rotary)) as usize;
         self.k2("ojas_rope", units, rows as usize, |b| {
             bind(b, &xv, 0);
             bind(b, &cv, 1);
@@ -4246,17 +4442,9 @@ impl Worker {
     }
 
     /// Compiled width of the tiled attention backward (`ojas_attn_bwd_*_d*`,
-    /// `ojas_attn_gen_bwd_*_d*`): the forward's widths through
-    /// [`ATTN_MAX_GENERAL_HEAD_DIM`], and a refusal naming that limit above it,
-    /// so a head dim the forward runs at 512 is never run on a narrower or
-    /// absent backward kernel.
+    /// `ojas_attn_gen_bwd_*_d*`): supports the full forward width range up to
+    /// [`ATTN_MAX_HEAD_DIM`] (512), using split dK/dV 8-simdgroup passes at 512.
     fn attn_bwd_width(d: u32) -> Res<u32> {
-        if d > ATTN_MAX_GENERAL_HEAD_DIM {
-            return Err(OjasError::UnsupportedHeadDim {
-                head_dim: d,
-                limit: ATTN_MAX_GENERAL_HEAD_DIM,
-            });
-        }
         Self::attn_width(d)
     }
 
@@ -6033,12 +6221,17 @@ impl Worker {
                 bind(b, &lv, 4);
                 bind(b, &dvec, 5);
             };
+            let threads = if width == ATTN_WIDE_WIDTH {
+                ATTN_WIDE_THREADS
+            } else {
+                ATTN_THREADS
+            };
             self.ktg_fc(
                 &format!("ojas_attn_bwd_dq_d{width}"),
                 &bwd_fc,
                 groups,
                 g.bh as usize,
-                ATTN_THREADS,
+                threads,
                 |b| {
                     inputs(b);
                     bind(b, &dq, 6);
@@ -6049,23 +6242,58 @@ impl Worker {
                     set_f32(b, scale, 11);
                 },
             )?;
-            self.ktg_fc(
-                &format!("ojas_attn_bwd_dkv_d{width}"),
-                &bwd_fc,
-                groups,
-                (g.bh / g.rep) as usize,
-                ATTN_THREADS,
-                |b| {
-                    inputs(b);
-                    bind(b, &dk, 6);
-                    bind(b, &dv, 7);
-                    set_u32(b, g.t, 8);
-                    set_u32(b, d_flag, 9);
-                    set_u32(b, g.rep, 10);
-                    set_u32(b, g.window, 11);
-                    set_f32(b, scale, 12);
-                },
-            )?;
+            if width == ATTN_WIDE_WIDTH {
+                self.ktg_fc(
+                    &format!("ojas_attn_bwd_dk_d{width}"),
+                    &bwd_fc,
+                    groups,
+                    (g.bh / g.rep) as usize,
+                    threads,
+                    |b| {
+                        inputs(b);
+                        bind(b, &dk, 6);
+                        set_u32(b, g.t, 7);
+                        set_u32(b, d_flag, 8);
+                        set_u32(b, g.rep, 9);
+                        set_u32(b, g.window, 10);
+                        set_f32(b, scale, 11);
+                    },
+                )?;
+                self.ktg_fc(
+                    &format!("ojas_attn_bwd_dv_d{width}"),
+                    &bwd_fc,
+                    groups,
+                    (g.bh / g.rep) as usize,
+                    threads,
+                    |b| {
+                        inputs(b);
+                        bind(b, &dv, 6);
+                        set_u32(b, g.t, 7);
+                        set_u32(b, d_flag, 8);
+                        set_u32(b, g.rep, 9);
+                        set_u32(b, g.window, 10);
+                        set_f32(b, scale, 11);
+                    },
+                )?;
+            } else {
+                self.ktg_fc(
+                    &format!("ojas_attn_bwd_dkv_d{width}"),
+                    &bwd_fc,
+                    groups,
+                    (g.bh / g.rep) as usize,
+                    threads,
+                    |b| {
+                        inputs(b);
+                        bind(b, &dk, 6);
+                        bind(b, &dv, 7);
+                        set_u32(b, g.t, 8);
+                        set_u32(b, d_flag, 9);
+                        set_u32(b, g.rep, 10);
+                        set_u32(b, g.window, 11);
+                        set_f32(b, scale, 12);
+                    },
+                )?;
+            }
         }
         for x in [&dq, &dk, &dv] {
             self.check(&st, x, ST_OUT)?;
@@ -6561,8 +6789,46 @@ impl Worker {
 
     /// tessl's `qwen35::gated_rms_norm` with one head per row: its `heads`
     /// is 1 and its `dim` the row.
-    fn gated_rms(&mut self, args: [Arg; 3], [rows, dim]: [u32; 2], eps: f32) -> Res<Reply> {
+    fn gated_rms(
+        &mut self,
+        args: [Arg; 3],
+        [rows, dim]: [u32; 2],
+        eps: f32,
+        bf16: bool,
+    ) -> Res<Reply> {
         const OP: &str = "gated_rms_norm_forward";
+        if bf16 {
+            let [x, z, w] = args;
+            let (xv, zv, wv) = (self.half_view(x)?, self.half_view(z)?, self.half_view(w)?);
+            let y = self.fresh_bf16(xv.n)?;
+            let st = self.status(OP)?;
+            if rows == 0 || dim == 0 {
+                for v in [&xv, &zv, &wv] {
+                    self.check_half(&st, v, ST_IN)?;
+                }
+            }
+            let (xf, zf, wf) = (u32_of(xv.first)?, u32_of(zv.first)?, u32_of(wv.first)?);
+            self.ktg(
+                "ojas_gated_rms_fwd_bf16",
+                rms_groups(rows),
+                1,
+                RMS_THREADS,
+                |b| {
+                    bind_half(b, &xv, 0);
+                    set_u32(b, xf, 1);
+                    bind_half(b, &zv, 2);
+                    set_u32(b, zf, 3);
+                    bind_half(b, &wv, 4);
+                    set_u32(b, wf, 5);
+                    bind(b, &y, 6);
+                    bind_st(b, &st, 7);
+                    set_u32(b, rows, 8);
+                    set_u32(b, dim, 9);
+                    set_f32(b, eps, 10);
+                },
+            )?;
+            return Ok(self.keep_bf16(vec![y]));
+        }
         let [xv, zv, wv] = self.wholes(args)?;
         let y = self.fresh(xv.n)?;
         let st = self.status(OP)?;
@@ -6607,8 +6873,84 @@ impl Worker {
         [rows, dim]: [u32; 2],
         eps: f32,
         part: usize,
+        bf16: bool,
     ) -> Res<Reply> {
         const OP: &str = "gated_rms_norm_backward";
+        if bf16 {
+            let [x, z, w, gy] = args;
+            let (xv, zv, wv, gv) = (
+                self.half_view(x)?,
+                self.half_view(z)?,
+                self.half_view(w)?,
+                self.half_view(gy)?,
+            );
+            let dx = self.fresh_bf16(xv.n)?;
+            let dz = self.fresh_bf16(zv.n)?;
+            let dw = self.fresh_bf16(wv.n)?;
+            let rstd = self.fresh(rows as usize)?;
+            let chunks = rms_w_chunks(rows);
+            let scratch = self.fresh(chunks as usize * dim as usize)?;
+            let st = self.status(OP)?;
+            if rows == 0 || dim == 0 {
+                for v in [&xv, &zv, &wv, &gv] {
+                    self.check_half(&st, v, ST_IN)?;
+                }
+            }
+            let (xf, zf, wf, gf) = (
+                u32_of(xv.first)?,
+                u32_of(zv.first)?,
+                u32_of(wv.first)?,
+                u32_of(gv.first)?,
+            );
+            self.ktg(
+                "ojas_gated_rms_bwd_rows_bf16",
+                rms_groups(rows),
+                1,
+                RMS_THREADS,
+                |b| {
+                    bind_half(b, &xv, 0);
+                    set_u32(b, xf, 1);
+                    bind_half(b, &zv, 2);
+                    set_u32(b, zf, 3);
+                    bind_half(b, &wv, 4);
+                    set_u32(b, wf, 5);
+                    bind_half(b, &gv, 6);
+                    set_u32(b, gf, 7);
+                    bind(b, &rstd, 8);
+                    bind(b, &dx, 9);
+                    bind(b, &dz, 10);
+                    bind_st(b, &st, 11);
+                    set_u32(b, rows, 12);
+                    set_u32(b, dim, 13);
+                    set_f32(b, eps, 14);
+                },
+            )?;
+            self.k2(
+                "ojas_gated_rms_bwd_w_part_bf16",
+                dim as usize,
+                chunks as usize,
+                |b| {
+                    bind_half(b, &xv, 0);
+                    set_u32(b, xf, 1);
+                    bind_half(b, &zv, 2);
+                    set_u32(b, zf, 3);
+                    bind_half(b, &gv, 4);
+                    set_u32(b, gf, 5);
+                    bind(b, &rstd, 6);
+                    bind(b, &scratch, 7);
+                    set_u32(b, rows, 8);
+                    set_u32(b, dim, 9);
+                },
+            )?;
+            self.k1("ojas_rms_bwd_w_sum_bf16", dim as usize, |b| {
+                bind(b, &scratch, 0);
+                bind(b, &dw, 1);
+                set_u32(b, chunks, 2);
+                set_u32(b, dim, 3);
+                bind_st(b, &st, 4);
+            })?;
+            return Ok(self.keep_bf16(vec![dx, dz, dw]));
+        }
         let [xv, zv, wv, gv] = self.wholes(args)?;
         let scratch = self.part(OP, part, gated_rms_norm_bwd_part_len(rows, 1, dim))?;
         let (dx, dz, dw) = (self.fresh(xv.n)?, self.fresh(zv.n)?, self.fresh(wv.n)?);
@@ -7234,12 +7576,42 @@ impl Worker {
         Ok(self.keep(vec![dx]))
     }
 
-    fn silu(&mut self, x: Arg, gy: Option<Arg>) -> Res<Reply> {
+    fn silu(&mut self, x: Arg, gy: Option<Arg>, bf16: bool) -> Res<Reply> {
         let op = if gy.is_some() {
             "silu_backward"
         } else {
             "silu_forward"
         };
+        if bf16 {
+            let xv = self.half_view(x)?;
+            let gv = gy.map(|g| self.half_view(g)).transpose()?;
+            let n = u32_of(xv.n)?;
+            let xf = u32_of(xv.first)?;
+            let y = self.fresh_bf16(xv.n)?;
+            let st = self.status(op)?;
+            match &gv {
+                None => self.k1("ojas_silu_fwd_bf16", xv.n, |b| {
+                    bind_half(b, &xv, 0);
+                    set_u32(b, xf, 1);
+                    bind(b, &y, 2);
+                    set_u32(b, n, 3);
+                    bind_st(b, &st, 4);
+                })?,
+                Some(g) => {
+                    let gf = u32_of(g.first)?;
+                    self.k1("ojas_silu_bwd_bf16", xv.n, |b| {
+                        bind_half(b, &xv, 0);
+                        set_u32(b, xf, 1);
+                        bind_half(b, g, 2);
+                        set_u32(b, gf, 3);
+                        bind(b, &y, 4);
+                        set_u32(b, n, 5);
+                        bind_st(b, &st, 6);
+                    })?;
+                }
+            }
+            return Ok(self.keep_bf16(vec![y]));
+        }
         let xv = self.view(x)?;
         let gv = gy.map(|g| self.view(g)).transpose()?;
         let n = u32_of(xv.n)?;
@@ -7264,12 +7636,53 @@ impl Worker {
         Ok(self.keep(vec![y]))
     }
 
-    fn swiglu(&mut self, gate: Arg, up: Arg, gy: Option<Arg>) -> Res<Reply> {
+    fn swiglu(&mut self, gate: Arg, up: Arg, gy: Option<Arg>, bf16: bool) -> Res<Reply> {
         let op = if gy.is_some() {
             "swiglu_backward"
         } else {
             "swiglu_forward"
         };
+        if bf16 {
+            let gv = self.half_view(gate)?;
+            let uv = self.half_view(up)?;
+            let gov = gy.map(|g| self.half_view(g)).transpose()?;
+            let n = u32_of(gv.n)?;
+            let (gf, uf) = (u32_of(gv.first)?, u32_of(uv.first)?);
+            let st = self.status(op)?;
+            return match &gov {
+                None => {
+                    let y = self.fresh_bf16(gv.n)?;
+                    self.k1("ojas_swiglu_fwd_bf16", gv.n, |b| {
+                        bind_half(b, &gv, 0);
+                        set_u32(b, gf, 1);
+                        bind_half(b, &uv, 2);
+                        set_u32(b, uf, 3);
+                        bind(b, &y, 4);
+                        set_u32(b, n, 5);
+                        bind_st(b, &st, 6);
+                    })?;
+                    Ok(self.keep_bf16(vec![y]))
+                }
+                Some(go) => {
+                    let gof = u32_of(go.first)?;
+                    let gg = self.fresh_bf16(gv.n)?;
+                    let gu = self.fresh_bf16(gv.n)?;
+                    self.k1("ojas_swiglu_bwd_bf16", gv.n, |b| {
+                        bind_half(b, &gv, 0);
+                        set_u32(b, gf, 1);
+                        bind_half(b, &uv, 2);
+                        set_u32(b, uf, 3);
+                        bind_half(b, go, 4);
+                        set_u32(b, gof, 5);
+                        bind(b, &gg, 6);
+                        bind(b, &gu, 7);
+                        set_u32(b, n, 8);
+                        bind_st(b, &st, 9);
+                    })?;
+                    Ok(self.keep_bf16(vec![gg, gu]))
+                }
+            };
+        }
         let gv = self.view(gate)?;
         let uv = self.view(up)?;
         let gov = gy.map(|g| self.view(g)).transpose()?;
@@ -7466,8 +7879,40 @@ impl Worker {
 
     /// tessl's `bert::layer_norm`, which scans nothing: the operands and the
     /// output are checked here.
-    fn layer_norm(&mut self, args: [Arg; 3], [rows, dim]: [u32; 2], eps: f32) -> Res<Reply> {
+    fn layer_norm(
+        &mut self,
+        args: [Arg; 3],
+        [rows, dim]: [u32; 2],
+        eps: f32,
+        bf16: bool,
+    ) -> Res<Reply> {
         const OP: &str = "layer_norm_forward";
+        if bf16 {
+            let [x, w, b] = args;
+            let (xv, wv, bv) = (self.half_view(x)?, self.half_view(w)?, self.half_view(b)?);
+            let y = self.fresh_bf16(xv.n)?;
+            let st = self.status(OP)?;
+            if rows == 0 || dim == 0 {
+                for v in [&xv, &wv, &bv] {
+                    self.check_half(&st, v, ST_IN)?;
+                }
+            }
+            let (xf, wf, bf) = (u32_of(xv.first)?, u32_of(wv.first)?, u32_of(bv.first)?);
+            self.ktg("ojas_ln_fwd_bf16", rms_groups(rows), 1, RMS_THREADS, |bd| {
+                bind_half(bd, &xv, 0);
+                set_u32(bd, xf, 1);
+                bind_half(bd, &wv, 2);
+                set_u32(bd, wf, 3);
+                bind_half(bd, &bv, 4);
+                set_u32(bd, bf, 5);
+                bind(bd, &y, 6);
+                bind_st(bd, &st, 7);
+                set_u32(bd, rows, 8);
+                set_u32(bd, dim, 9);
+                set_f32(bd, eps, 10);
+            })?;
+            return Ok(self.keep_bf16(vec![y]));
+        }
         let [xv, wv, bv] = self.wholes(args)?;
         let y = self.fresh(xv.n)?;
         let st = self.status(OP)?;
@@ -9973,9 +10418,8 @@ mod tests {
                 }
             }
         }
-        // One past the backward's compiled width the backward refuses and
-        // names 256, though the forward runs that head dim on its 512 kernel.
-        let over = ATTN_MAX_GENERAL_HEAD_DIM + 1;
+        // One past the compiled width (512) the backward refuses and names 512.
+        let over = ATTN_MAX_HEAD_DIM + 1;
         let x = upload(&mut w, &pattern(4 * over as usize, 1));
         let geom = SdpaGeom {
             bh: 1,
@@ -9990,14 +10434,14 @@ mod tests {
             matches!(
                 bwd,
                 Err(OjasError::UnsupportedHeadDim { head_dim, limit })
-                    if head_dim == over && limit == ATTN_MAX_GENERAL_HEAD_DIM
+                    if head_dim == over && limit == ATTN_MAX_HEAD_DIM
             ),
             "{bwd:?}"
         );
     }
 
     /// The width table: every head dim lands on the next compiled width, 257
-    /// through 512 on the 512 forward, and the backward's table stops at 256.
+    /// through 512 on the 512 forward and split-dK/dV backward.
     /// The two limits are `ojas_core`'s, so the three layers cannot drift.
     #[test]
     fn attention_width_buckets_and_limits_agree_with_core() {
@@ -10025,9 +10469,7 @@ mod tests {
             (512, 512),
         ] {
             assert_eq!(Worker::attn_width(d).expect("width"), want, "d {d}");
-            if d <= ATTN_MAX_GENERAL_HEAD_DIM {
-                assert_eq!(Worker::attn_bwd_width(d).expect("bwd width"), want, "d {d}");
-            }
+            assert_eq!(Worker::attn_bwd_width(d).expect("bwd width"), want, "d {d}");
         }
         for d in [ATTN_MAX_HEAD_DIM + 1, u32::MAX] {
             assert!(
@@ -10038,13 +10480,11 @@ mod tests {
                 ),
                 "d {d}"
             );
-        }
-        for d in [ATTN_MAX_GENERAL_HEAD_DIM + 1, 320, ATTN_MAX_HEAD_DIM] {
             assert!(
                 matches!(
                     Worker::attn_bwd_width(d),
                     Err(OjasError::UnsupportedHeadDim { head_dim, limit })
-                        if head_dim == d && limit == ATTN_MAX_GENERAL_HEAD_DIM
+                        if head_dim == d && limit == ATTN_MAX_HEAD_DIM
                 ),
                 "d {d}"
             );

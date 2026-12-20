@@ -14,9 +14,95 @@ impl Worker {
     /// LayerNorm backward: `ojas_ln_bwd_rows` (dx, and each row's statistics
     /// for the column pass), `ojas_ln_bwd_cols_part` (per-split column sums)
     /// and `ojas_cols_fin4` (dw, db). `b` is read only to be checked.
-    pub(super) fn ln_bwd(&mut self, args: [Arg; 4], g: LnBwdGeom, eps: f32) -> Res<Reply> {
+    pub(super) fn ln_bwd(
+        &mut self,
+        args: [Arg; 4],
+        g: LnBwdGeom,
+        eps: f32,
+        bf16: bool,
+    ) -> Res<Reply> {
         const OP: &str = "layer_norm_backward";
         let [x, w, b, gy] = args;
+        if bf16 {
+            let (xv, wv, bv, gv) = (
+                self.half_view(x)?,
+                self.half_view(w)?,
+                self.half_view(b)?,
+                self.half_view(gy)?,
+            );
+            let (rows, dim) = (g.rows as usize, g.dim as usize);
+            let n = rows
+                .checked_mul(dim)
+                .ok_or_else(|| metal_err(format!("{OP}: extent overflows")))?;
+            if rows == 0
+                || dim == 0
+                || dim >= 1 << 24
+                || xv.n != n
+                || gv.n != n
+                || wv.n != dim
+                || bv.n != dim
+            {
+                return Err(metal_err(format!(
+                    "{OP}: buffers do not hold {rows} rows of {dim}"
+                )));
+            }
+            let gx = self.fresh_bf16(n)?;
+            let gw = self.fresh_bf16(dim)?;
+            let gb = self.fresh_bf16(dim)?;
+            let stats = self.fresh(rows * 2)?;
+            let chunks = crate::link::rms_w_chunks(g.rows);
+            let part_w = self.fresh(chunks as usize * dim)?;
+            let part_b = self.fresh(chunks as usize * dim)?;
+            let st = self.status(OP)?;
+            self.check_half(&st, &bv, ST_IN)?;
+            let (xf, wf, gf) = (u32_of(xv.first)?, u32_of(wv.first)?, u32_of(gv.first)?);
+            self.ktg(
+                "ojas_ln_bwd_rows_bf16",
+                super::rms_groups(g.rows),
+                1,
+                super::RMS_THREADS,
+                |bd| {
+                    super::bind_half(bd, &xv, 0);
+                    set_u32(bd, xf, 1);
+                    super::bind_half(bd, &wv, 2);
+                    set_u32(bd, wf, 3);
+                    super::bind_half(bd, &gv, 4);
+                    set_u32(bd, gf, 5);
+                    bind(bd, &stats, 6);
+                    bind(bd, &gx, 7);
+                    bind_st(bd, &st, 8);
+                    set_u32(bd, g.rows, 9);
+                    set_u32(bd, g.dim, 10);
+                    set_f32(bd, eps, 11);
+                },
+            )?;
+            self.k2("ojas_ln_bwd_w_part_bf16", dim, chunks as usize, |bd| {
+                super::bind_half(bd, &xv, 0);
+                set_u32(bd, xf, 1);
+                super::bind_half(bd, &gv, 2);
+                set_u32(bd, gf, 3);
+                bind(bd, &stats, 4);
+                bind(bd, &part_w, 5);
+                bind(bd, &part_b, 6);
+                set_u32(bd, g.rows, 7);
+                set_u32(bd, g.dim, 8);
+            })?;
+            self.k1("ojas_rms_bwd_w_sum_bf16", dim, |bd| {
+                bind(bd, &part_w, 0);
+                bind(bd, &gw, 1);
+                set_u32(bd, chunks, 2);
+                set_u32(bd, g.dim, 3);
+                bind_st(bd, &st, 4);
+            })?;
+            self.k1("ojas_rms_bwd_w_sum_bf16", dim, |bd| {
+                bind(bd, &part_b, 0);
+                bind(bd, &gb, 1);
+                set_u32(bd, chunks, 2);
+                set_u32(bd, g.dim, 3);
+                bind_st(bd, &st, 4);
+            })?;
+            return Ok(self.keep_bf16(vec![gx, gw, gb]));
+        }
         let (xv, wv, bv, gv) = (self.view(x)?, self.view(w)?, self.view(b)?, self.view(gy)?);
         let (rows, dim) = (g.rows as usize, g.dim as usize);
         let n = rows

@@ -61,7 +61,7 @@ impl MetalBackend {
         self.refuse_bf16_attention_backward(OP)?;
         // The head-dim cap is the same on every device, so it is checked
         // before the device-dependent TensorOps refusal.
-        let mut geom = attn_launch(OP, &dims, false)?;
+        let mut geom = attn_launch(OP, &dims, true)?;
         if !self.link.has_tensorops() {
             return Err(OjasError::Unsupported {
                 op: OP,

@@ -185,23 +185,143 @@ fn the_512_forward_runs_no_other_width() {
     }
 }
 
-/// The recompute backward refuses a head dim past the backward's limit before
-/// it runs the forward: no kernel is dispatched, not the 512 forward either.
+/// The recompute backward refuses a head dim past the backward's limit (512)
+/// before it runs the forward: no kernel is dispatched, not the 512 forward either.
 #[test]
 fn recompute_backward_refuses_before_any_dispatch() {
     let m = metal();
-    let x = up(&m, &rand(&[1, 2, 17, 512], 6, 1.0));
+    let x = up(&m, &rand(&[1, 2, 17, 513], 6, 1.0));
     ok("sync", m.sync());
     let (kernels, total) = (m.kernel_dispatches(WIDE), m.dispatches());
     unsupported(
-        "recompute backward 512",
+        "recompute backward 513",
         m.causal_sdpa_backward_recompute(&x, &x, &x, &x, None),
+        513,
         512,
-        256,
     );
     ok("sync", m.sync());
     assert_eq!(m.kernel_dispatches(WIDE), kernels, "the 512 forward ran");
     assert_eq!(m.dispatches(), total, "something was dispatched");
+}
+
+/// Split-dK/dV 8-simdgroup causal and general attention backward at 512 and
+/// padded widths (257, 320, 512) matches the CPU reference and dispatches the
+/// split d512 backward kernels (`dq`, `dk`, `dv`) rather than the combined 256
+/// kernel.
+#[test]
+fn backward_at_512_and_padded_widths_matches_cpu() {
+    let m = metal();
+    assert!(!m.bf16_accumulation());
+    let mut seed = 500;
+    for d in [512usize, 320, 257] {
+        for (b, h, hkv) in [(1usize, 4usize, 2usize), (2, 2, 2)] {
+            for t in [1usize, 17, 64] {
+                for window in [None, Some(5)] {
+                    seed += 11;
+                    let tag = format!("bwd b{b} h{h}/{hkv} t{t} d{d} window {window:?}");
+                    let (qs, ks) = ([b, h, t, d], [b, hkv, t, d]);
+                    let (q, k, v, gy) = (
+                        rand(&qs, seed, 0.5),
+                        rand(&ks, seed + 1, 0.5),
+                        rand(&ks, seed + 2, 0.5),
+                        rand(&qs, seed + 3, 0.5),
+                    );
+                    let (wy, wl) = ok(&tag, cpu().causal_sdpa_forward(&q, &k, &v, window));
+                    let (wdq, wdk, wdv) = ok(
+                        &tag,
+                        cpu().causal_sdpa_backward(&q, &k, &v, &wy, &wl, &gy, window),
+                    );
+                    let (dq_in, dk_in, dv_in, dgy) =
+                        (up(&m, &q), up(&m, &k), up(&m, &v), up(&m, &gy));
+                    let (y, l) = ok(&tag, m.causal_sdpa_forward(&dq_in, &dk_in, &dv_in, window));
+                    let before_dq = m.kernel_dispatches("ojas_attn_bwd_dq_d512");
+                    let before_dk = m.kernel_dispatches("ojas_attn_bwd_dk_d512");
+                    let before_dv = m.kernel_dispatches("ojas_attn_bwd_dv_d512");
+                    let (gdq, gdk, gdv) = ok(
+                        &tag,
+                        m.causal_sdpa_backward(&dq_in, &dk_in, &dv_in, &y, &l, &dgy, window),
+                    );
+                    ok(&tag, m.sync());
+                    assert_eq!(
+                        m.kernel_dispatches("ojas_attn_bwd_dq_d512") - before_dq,
+                        1,
+                        "{tag}: dq_d512 did not run once"
+                    );
+                    assert_eq!(
+                        m.kernel_dispatches("ojas_attn_bwd_dk_d512") - before_dk,
+                        1,
+                        "{tag}: dk_d512 did not run once"
+                    );
+                    assert_eq!(
+                        m.kernel_dispatches("ojas_attn_bwd_dv_d512") - before_dv,
+                        1,
+                        "{tag}: dv_d512 did not run once"
+                    );
+                    same_tensor(&format!("{tag} dq"), &gdq, &wdq, 2e-3, 1e-3);
+                    same_tensor(&format!("{tag} dk"), &gdk, &wdk, 2e-3, 1e-3);
+                    same_tensor(&format!("{tag} dv"), &gdv, &wdv, 2e-3, 1e-3);
+
+                    // Also exercise recompute backward and general attention backward at 512.
+                    if d == 512 && t == 17 && b == 1 {
+                        let (rdq, rdk, rdv) = ok(
+                            &tag,
+                            m.causal_sdpa_backward_recompute(&dq_in, &dk_in, &dv_in, &dgy, window),
+                        );
+                        ok(&tag, m.sync());
+                        same_tensor(&format!("{tag} recompute dq"), &rdq, &wdq, 2e-3, 1e-3);
+                        same_tensor(&format!("{tag} recompute dk"), &rdk, &wdk, 2e-3, 1e-3);
+                        same_tensor(&format!("{tag} recompute dv"), &rdv, &wdv, 2e-3, 1e-3);
+
+                        let opts = AttentionOpts {
+                            causal: true,
+                            window,
+                            ..Default::default()
+                        };
+                        let gen_before_dk = m.kernel_dispatches("ojas_attn_gen_bwd_dk_d512");
+                        let gen_before_dv = m.kernel_dispatches("ojas_attn_gen_bwd_dv_d512");
+                        let gen = ok(
+                            &tag,
+                            m.attention_backward(&dq_in, &dk_in, &dv_in, &y, &l, &dgy, opts, false),
+                        );
+                        ok(&tag, m.sync());
+                        assert_eq!(
+                            m.kernel_dispatches("ojas_attn_gen_bwd_dk_d512") - gen_before_dk,
+                            1
+                        );
+                        assert_eq!(
+                            m.kernel_dispatches("ojas_attn_gen_bwd_dv_d512") - gen_before_dv,
+                            1
+                        );
+                        same_tensor(&format!("{tag} gen dq"), &gen.q, &wdq, 2e-3, 1e-3);
+                        same_tensor(&format!("{tag} gen dk"), &gen.k, &wdk, 2e-3, 1e-3);
+                        same_tensor(&format!("{tag} gen dv"), &gen.v, &wdv, 2e-3, 1e-3);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// BF16 accumulation (`with_bf16_accumulation(true)`) still refuses attention
+/// backward with `OjasError::Unsupported` at both <=256 and 512.
+#[test]
+fn bf16_accumulation_backward_is_still_refused() {
+    let m_f32 = metal();
+    let m_bf16_acc = metal().with_bf16_accumulation(true);
+    for d in [64usize, 512] {
+        let x = up(&m_f32, &rand(&[1, 1, 8, d], d as u64, 0.5));
+        let (y, l) = ok("fwd", m_f32.causal_sdpa_forward(&x, &x, &x, None));
+        let x2 = up(&m_bf16_acc, &rand(&[1, 1, 8, d], d as u64, 0.5));
+        let y2 = up(&m_bf16_acc, &host(&down(&y), y.shape()));
+        let l2 = up(&m_bf16_acc, &host(&down(&l), l.shape()));
+        let err = m_bf16_acc
+            .causal_sdpa_backward(&x2, &x2, &x2, &y2, &l2, &x2, None)
+            .unwrap_err();
+        assert!(
+            matches!(err, OjasError::Unsupported { .. }),
+            "d={d}: expected Unsupported, got {err:?}"
+        );
+    }
 }
 
 /// bf16 accumulation is built at every width but checked above none of 256:
@@ -244,42 +364,46 @@ fn unsupported(what: &str, r: Result<impl std::fmt::Debug, OjasError>, head_dim:
     }
 }
 
-/// 513 is refused by the forward naming 512; the backward, cached attention
-/// and general attention name 256 at 512 and at 257, the first width past
-/// their kernels.
+/// 513 is refused by the forward and backward naming 512; cached attention
+/// and `attention_forward_saving` name 256 at 512 and at 257, the first width
+/// past their kernels.
 #[test]
 fn what_stays_at_256_refuses_and_names_it() {
     let m = metal();
     let t = 4;
     let wide = |d: usize| up(&m, &rand(&[1, 1, t, d], d as u64, 1.0));
     let x513 = wide(513);
+    let l513 = up(&m, &rand(&[1, 1, t], 514, 1.0));
     unsupported(
         "forward 513",
         m.causal_sdpa_forward(&x513, &x513, &x513, None),
         513,
         512,
     );
+    unsupported(
+        "backward 513",
+        m.causal_sdpa_backward(&x513, &x513, &x513, &x513, &l513, &x513, None),
+        513,
+        512,
+    );
+    unsupported(
+        "recompute backward 513",
+        m.causal_sdpa_backward_recompute(&x513, &x513, &x513, &x513, None),
+        513,
+        512,
+    );
+    let opts = || AttentionOpts {
+        causal: true,
+        ..Default::default()
+    };
+    unsupported(
+        "attention_backward 513",
+        m.attention_backward(&x513, &x513, &x513, &x513, &l513, &x513, opts(), false),
+        513,
+        512,
+    );
     for d in [512usize, 257] {
         let x = wide(d);
-        let (y, l) = ok("forward", m.causal_sdpa_forward(&x, &x, &x, None));
-        unsupported(
-            &format!("backward {d}"),
-            m.causal_sdpa_backward(&x, &x, &x, &y, &l, &x, None),
-            d as u32,
-            256,
-        );
-        unsupported(
-            &format!("recompute backward {d}"),
-            m.causal_sdpa_backward_recompute(&x, &x, &x, &x, None),
-            d as u32,
-            256,
-        );
-        let opts = || AttentionOpts {
-            causal: true,
-            ..Default::default()
-        };
-        let grad = m.attention_backward(&x, &x, &x, &y, &l, &x, opts(), false);
-        unsupported(&format!("attention_backward {d}"), grad, d as u32, 256);
         unsupported(
             &format!("attention_forward_saving {d}"),
             m.attention_forward_saving(&x, &x, &x, opts()),

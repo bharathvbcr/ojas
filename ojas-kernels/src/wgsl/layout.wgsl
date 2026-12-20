@@ -31,6 +31,42 @@ fn permute(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: v
     dst[i] = w;
 }
 
+// permute_bf16: bit-exact permute of packed bf16 words. One lane per output u32 word.
+// Words: 0 element count, 1 rank, 2 src_off (0 or 1 half-word offset).
+@compute @workgroup_size(256, 1, 1)
+fn permute_bf16(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let j = flat_group(wg, nwg) * 256u + lid.x;
+    let n = pw(0u);
+    let e0 = 2u * j;
+    if (e0 >= n) { return; }
+    let rank = pw(1u);
+    let src_off = pw(2u);
+    var rem = e0;
+    var at0 = 0u;
+    for (var a = rank; a > 0u; a = a - 1u) {
+        let extent = geom[a - 1u];
+        at0 = at0 + (rem % extent) * geom[rank + a - 1u];
+        rem = rem / extent;
+    }
+    let s0 = src_off + at0;
+    let lo = (src[s0 >> 1u] >> ((s0 & 1u) * 16u)) & 0xffffu;
+    if ((lo & 0x7f80u) == 0x7f80u) { raise(); }
+    var hi = 0u;
+    if (e0 + 1u < n) {
+        var rem1 = e0 + 1u;
+        var at1 = 0u;
+        for (var a = rank; a > 0u; a = a - 1u) {
+            let extent = geom[a - 1u];
+            at1 = at1 + (rem1 % extent) * geom[rank + a - 1u];
+            rem1 = rem1 / extent;
+        }
+        let s1 = src_off + at1;
+        hi = (src[s1 >> 1u] >> ((s1 & 1u) * 16u)) & 0xffffu;
+        if ((hi & 0x7f80u) == 0x7f80u) { raise(); }
+    }
+    dst[j] = lo | (hi << 16u);
+}
+
 // kv_cache_write: src [B, Tn, row] into the ring dst [B, Tcap, row], time
 // `at + t` in slot (at + t) % Tcap, one lane per source word. Words: 0
 // element count (B * Tn * row), 1 Tn * row, 2 Tcap * row, 3 at % Tcap,

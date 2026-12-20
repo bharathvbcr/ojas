@@ -70,16 +70,31 @@ impl MetalBackend {
     ) -> Res<AffineGrad> {
         const OP: &str = "layer_norm_backward";
         let dims = layer_norm_backward_dims(input, weight, bias, grad_output, eps)?;
-        let (x, w, b, gy) = (
-            self.f32(OP, input)?,
-            self.f32(OP, weight)?,
-            self.f32(OP, bias)?,
-            self.f32(OP, grad_output)?,
-        );
+        let bf16 = input.dtype() == ojas_core::DType::Bf16;
+        let (x, w, b, gy) = if bf16 {
+            (
+                self.bf16(OP, input)?,
+                self.bf16(OP, weight)?,
+                self.bf16(OP, bias)?,
+                self.bf16(OP, grad_output)?,
+            )
+        } else {
+            (
+                self.f32(OP, input)?,
+                self.f32(OP, weight)?,
+                self.f32(OP, bias)?,
+                self.f32(OP, grad_output)?,
+            )
+        };
         let (rows, dim) = gated_rms_geom(OP, &dims)?;
         exact_extent(OP, "dim", dims.dim)?;
         let geom = LnBwdGeom::new(rows, dim);
-        let scratch = geom.scratch().ok_or_else(|| overflow(OP))?;
+        let scratch = if bf16 {
+            let chunks = crate::link::rms_w_chunks(rows) as usize;
+            rows as usize * 2 + 2 * chunks * dim as usize
+        } else {
+            geom.scratch().ok_or_else(|| overflow(OP))?
+        };
         let cmd = Cmd::LnBwd {
             x,
             w,
@@ -87,9 +102,15 @@ impl MetalBackend {
             gy,
             geom,
             eps,
+            bf16,
         };
         let shapes = [input.shape(), weight.shape(), bias.shape()];
-        three(OP, self.outputs(OP, &shapes, scratch, cmd)?)
+        let out = if bf16 {
+            self.outputs_bf16(OP, &shapes, scratch, cmd)?
+        } else {
+            self.outputs(OP, &shapes, scratch, cmd)?
+        };
+        three(OP, out)
     }
 
     /// `[N, C]` is already channels-last, so it takes the row path; an image

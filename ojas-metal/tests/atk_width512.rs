@@ -895,24 +895,30 @@ fn the_autocast_wrapper_runs_the_f32_kernel_and_its_backward_refuses() {
         (atol_l + 1e-5) as f32,
         0.0,
     );
-    let wide = m.kernel_dispatches(WIDE);
-    unsupported(
+    let (gdq, gdk, gdv) = ok(
         "autocast backward (bf16 output)",
         ac.causal_sdpa_backward(&dq, &dk, &dv, &y, &l, &gy, None),
-        512,
-        256,
     );
-    unsupported(
+    let _ = ok(
         "autocast backward (f32 output)",
         ac.causal_sdpa_backward(&dq, &dk, &dv, &y32, &l32, &gy, None),
-        512,
-        256,
     );
-    unsupported(
+    let _ = ok(
         "autocast recompute backward",
         ac.causal_sdpa_backward_recompute(&dq, &dk, &dv, &gy, None),
+    );
+    ok("sync", m.sync());
+    assert_eq!(gdq.shape(), &[b, h, t, d]);
+    assert_eq!(gdk.shape(), &[b, hkv, t, d]);
+    assert_eq!(gdv.shape(), &[b, hkv, t, d]);
+
+    let x513 = up(&m, &rand(&[1, 1, 4, 513], 513, 0.5));
+    let wide = m.kernel_dispatches(WIDE);
+    unsupported(
+        "autocast recompute backward 513",
+        ac.causal_sdpa_backward_recompute(&x513, &x513, &x513, &x513, None),
+        513,
         512,
-        256,
     );
     ok("sync", m.sync());
     assert_eq!(

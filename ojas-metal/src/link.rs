@@ -553,6 +553,7 @@ pub(crate) struct RmsSide {
     pub gy: Option<Arg>,
     pub rows: u32,
     pub dim: u32,
+    pub bf16: bool,
 }
 
 /// The gated delta rule's operands (`ojas_core::GdnInputs`) and dims, for
@@ -1101,6 +1102,7 @@ pub(crate) enum Cmd {
         oshape: [u32; MAX_PERMUTE_RANK],
         istride: [u32; MAX_PERMUTE_RANK],
         generic: bool,
+        bf16: bool,
     },
     /// `LayerNorm(x) * w + b` over `rows` rows of `dim`, tessl's
     /// `bert::layer_norm`. `eps` is finite and positive.
@@ -1111,6 +1113,7 @@ pub(crate) enum Cmd {
         rows: u32,
         dim: u32,
         eps: f32,
+        bf16: bool,
     },
     /// The exact (erf) GELU of `x`: tessl's `bert::bias_gelu_erf` over a
     /// copy of `x` with a zero bias.
@@ -1244,6 +1247,7 @@ pub(crate) enum Cmd {
         rotary: u32,
         mode: RopeMode,
         backward: bool,
+        bf16: bool,
     },
     /// Replies with the output and the `[bh, t]` row log-sum-exp.
     Sdpa {
@@ -1583,6 +1587,7 @@ pub(crate) enum Cmd {
         rows: u32,
         dim: u32,
         eps: f32,
+        bf16: bool,
     },
     /// Its backward: `dx`, `dz`, then `dw`. `part` as for [`Cmd::Conv1dBwd`].
     GatedRmsBwd {
@@ -1594,6 +1599,7 @@ pub(crate) enum Cmd {
         dim: u32,
         eps: f32,
         part: usize,
+        bf16: bool,
     },
     RoundBf16 {
         x: Arg,
@@ -1641,19 +1647,23 @@ pub(crate) enum Cmd {
     },
     Silu {
         x: Arg,
+        bf16: bool,
     },
     SiluBwd {
         x: Arg,
         gy: Arg,
+        bf16: bool,
     },
     Swiglu {
         gate: Arg,
         up: Arg,
+        bf16: bool,
     },
     SwigluBwd {
         gate: Arg,
         up: Arg,
         gy: Arg,
+        bf16: bool,
     },
     Sigmoid {
         x: Arg,
@@ -1891,6 +1901,7 @@ pub(crate) enum Cmd {
         gy: Arg,
         geom: crate::encoder_bwd::LnBwdGeom,
         eps: f32,
+        bf16: bool,
     },
     /// `channel_layer_norm_backward` over `[batch, channels, spatial]`
     /// (`spatial > 1`): `dx`, `dw`, then `db`.

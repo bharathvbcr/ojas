@@ -220,7 +220,7 @@ inline ulong agb_bias_row(AgbMask m, AgbBias bd, uint b, uint h, uint i)
 /// dQ for query rows [q0, q0 + BQ) of query plane `bh`: walk the key blocks
 /// of the rows' keys, rebuild dS per block in threadgroup memory, accumulate
 /// dS K.
-template <int DM, typename TIn>
+template <int DM, typename TIn, int NSG = ATT_NSG>
 inline void agb_dq_body(
     device TIn *Q, device TIn *K, device TIn *V, device TIn *dO,
     device const float *lse, device const float *dvec,
@@ -230,6 +230,7 @@ inline void agb_dq_body(
     threadgroup float *S, threadgroup float *dP, threadgroup TIn *dS_tg,
     threadgroup float *lse_row, threadgroup float *d_row)
 {
+    constexpr uint THREADS = (uint)(NSG * 32);
     const uint q0 = tgpig.x * (uint)ATT_BQ;
     if (q0 >= m.Tq) { return; }
     const uint nq = min((uint)ATT_BQ, m.Tq - q0);
@@ -250,12 +251,12 @@ inline void agb_dq_body(
         lse_row[tid] = live ? lse[(ulong)bh * m.Tq + q0 + tid] : 0.0f;
         d_row[tid] = live ? dvec[(ulong)bh * m.Tq + q0 + tid] : 0.0f;
     }
-    constexpr uint DQ_PER = (uint)(ATT_BQ * ATT_BK) / (uint)ATT_THREADS;
+    constexpr uint DQ_PER = (uint)(ATT_BQ * ATT_BK) / THREADS;
     uint lo_reg[DQ_PER];
     uint hi_reg[DQ_PER];
 #pragma clang loop unroll(full)
     for (uint e = 0u; e < DQ_PER; ++e) {
-        const uint rr = (tid + e * (uint)ATT_THREADS) / (uint)ATT_BK;
+        const uint rr = (tid + e * THREADS) / (uint)ATT_BK;
         uint lo = 0u, hi = 0u;
         if (rr < nq) { agb_range(m, len, q0 + rr, lo, hi); }
         lo_reg[e] = lo;
@@ -263,14 +264,14 @@ inline void agb_dq_body(
     }
 
     if (bf16_acc) {
-        for (uint idx = tid; idx < nq * D; idx += (uint)ATT_THREADS) {
+        for (uint idx = tid; idx < nq * D; idx += THREADS) {
             dQ[base + (ulong)q0 * D + idx] = 0.0f;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint kb = (k_lo / (uint)ATT_BK) * (uint)ATT_BK; kb < k_hi; kb += (uint)ATT_BK) {
             const uint nk = min((uint)ATT_BK, m.Tk - kb);
             for (uint e = 0u; e < DQ_PER; ++e) {
-                const uint i = tid + e * (uint)ATT_THREADS;
+                const uint i = tid + e * THREADS;
                 const uint rr = i / (uint)ATT_BK, c = i % (uint)ATT_BK;
                 float ds = 0.0f;
                 if (rr < nq && c < nk) {
@@ -299,7 +300,7 @@ inline void agb_dq_body(
                 S[i] = ds;
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            for (uint idx = tid; idx < nq * D; idx += (uint)ATT_THREADS) {
+            for (uint idx = tid; idx < nq * D; idx += THREADS) {
                 const uint rr = idx / D, dc = idx % D;
                 float acc = dQ[base + (ulong)(q0 + rr) * D + dc];
                 for (uint c = 0u; c < nk; ++c) {
@@ -316,8 +317,8 @@ inline void agb_dq_body(
         ATT_BQ, ATT_BK, DM, false, true, false, matmul2d_descriptor::mode::multiply);
     constexpr auto acc_desc = matmul2d_descriptor(
         ATT_BQ, DM, ATT_BK, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
-    matmul2d<s_desc, execution_simdgroups<ATT_NSG>> s_op;
-    matmul2d<acc_desc, execution_simdgroups<ATT_NSG>> acc_op;
+    matmul2d<s_desc, execution_simdgroups<NSG>> s_op;
+    matmul2d<acc_desc, execution_simdgroups<NSG>> acc_op;
 
     auto mQ = tensor(Q + base, dextents<int, 2>{(int)D, (int)m.Tq}, array<int, 2>{1, (int)D});
     auto mK = tensor(K + kv_base, dextents<int, 2>{(int)D, (int)m.Tk}, array<int, 2>{1, (int)D});
@@ -348,7 +349,7 @@ inline void agb_dq_body(
         threadgroup_barrier(mem_flags::mem_threadgroup);
 #pragma clang loop unroll(full)
         for (uint e = 0u; e < DQ_PER; ++e) {
-            const uint i = tid + e * (uint)ATT_THREADS;
+            const uint i = tid + e * THREADS;
             const uint rr = i / (uint)ATT_BK, c = i % (uint)ATT_BK;
             float ds = 0.0f;
             if (rr < nq) {
@@ -555,6 +556,203 @@ inline void agb_dkv_body(
     dv.store(mdV.slice(0, (int)k0));
 }
 
+/// Split dK body for wide head dims (e.g., DM=512 on 8 simdgroups): holds only
+/// one ATT_BK x DM cooperative accumulator (`dK = dSᵀ Q`), halving register
+/// pressure relative to `agb_dkv_body`.
+template <int DM, typename TIn, int NSG = ATT_NSG>
+inline void agb_dk_body(
+    device TIn *Q, device TIn *K, device TIn *V, device TIn *dO,
+    device const float *lse, device const float *dvec,
+    device const float *bias, device const uint *lens, device const uchar *mask,
+    device float *dK,
+    AgbMask m, uint D, uint H, uint rep, AgbBias bd, AgbMask4d md, float scale,
+    uint2 tgpig, uint tid,
+    threadgroup float *Pt, threadgroup float *dSt,
+    threadgroup TIn *dSt_tg,
+    threadgroup float *lse_col, threadgroup float *d_col)
+{
+    constexpr uint THREADS = (uint)(NSG * 32);
+    const uint k0 = tgpig.x * (uint)ATT_BK;
+    if (k0 >= m.Tk) { return; }
+    const uint nk = min((uint)ATT_BK, m.Tk - k0);
+    const uint g = tgpig.y;
+    const ulong kv_base = (ulong)g * m.Tk * D;
+    const uint b = (g * rep) / H;
+    const uint len = agb_len(m, lens, b);
+    const bool biased = (m.flags & AGB_BIAS) != 0u;
+    const bool allow_neg_inf = (m.flags & AGB_ALLOW_NEG_INF_BIAS) != 0u;
+    uint q_lo, q_hi;
+    agb_block_queries(m, len, k0, nk, q_lo, q_hi);
+    const uint rr_lane = tid % (uint)ATT_BQ;
+
+    constexpr auto s_desc = matmul2d_descriptor(
+        ATT_BK, ATT_BQ, DM, false, true, false, matmul2d_descriptor::mode::multiply);
+    constexpr auto acc_desc = matmul2d_descriptor(
+        ATT_BK, DM, ATT_BQ, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<s_desc, execution_simdgroups<NSG>> s_op;
+    matmul2d<acc_desc, execution_simdgroups<NSG>> acc_op;
+
+    auto mK = tensor(K + kv_base, dextents<int, 2>{(int)D, (int)m.Tk}, array<int, 2>{1, (int)D});
+    auto mV = tensor(V + kv_base, dextents<int, 2>{(int)D, (int)m.Tk}, array<int, 2>{1, (int)D});
+    auto tK = mK.slice(0, (int)k0);
+    auto tV = mV.slice(0, (int)k0);
+    auto tPt = tensor(Pt, dextents<int, 2>{ATT_BQ, ATT_BK}, array<int, 2>{1, ATT_BQ});
+    auto tdSt = tensor(dSt, dextents<int, 2>{ATT_BQ, ATT_BK}, array<int, 2>{1, ATT_BQ});
+    auto tdSt_tg = tensor(dSt_tg, dextents<int, 2>{ATT_BQ, ATT_BK}, array<int, 2>{1, ATT_BQ});
+
+    auto dk = acc_op.template get_destination_cooperative_tensor<
+        decltype(tdSt_tg), decltype(mK.slice(0, 0)), float>();
+#pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < dk.get_capacity(); ++i) { dk[i] = 0.0f; }
+
+    for (uint r = 0u; r < rep; ++r) {
+        const uint bh = g * rep + r;
+        const uint h = bh - b * H;
+        const ulong base = (ulong)bh * m.Tq * D;
+        auto mQ = tensor(Q + base, dextents<int, 2>{(int)D, (int)m.Tq}, array<int, 2>{1, (int)D});
+        auto mdO = tensor(dO + base, dextents<int, 2>{(int)D, (int)m.Tq}, array<int, 2>{1, (int)D});
+        for (uint qb = (q_lo / (uint)ATT_BQ) * (uint)ATT_BQ; qb < q_hi; qb += (uint)ATT_BQ) {
+            const uint nq = min((uint)ATT_BQ, m.Tq - qb);
+            if (tid < (uint)ATT_BQ) {
+                const bool live = tid < nq;
+                lse_col[tid] = live ? lse[(ulong)bh * m.Tq + qb + tid] : 0.0f;
+                d_col[tid] = live ? dvec[(ulong)bh * m.Tq + qb + tid] : 0.0f;
+            }
+            uint lo = 0u, hi = 0u;
+            if (rr_lane < nq) { agb_range(m, len, qb + rr_lane, lo, hi); }
+            const ulong bias_row = (biased && rr_lane < nq) ? agb_bias_row(m, bd, b, h, qb + rr_lane) : 0ul;
+            auto tQ = mQ.slice(0, (int)qb);
+            auto tdO = mdO.slice(0, (int)qb);
+            auto sT = s_op.template get_destination_cooperative_tensor<
+                decltype(tK), decltype(tQ), float>();
+            s_op.run(tK, tQ, sT);
+            sT.store(tPt);
+            auto pT = s_op.template get_destination_cooperative_tensor<
+                decltype(tV), decltype(tdO), float>();
+            s_op.run(tV, tdO, pT);
+            pT.store(tdSt);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const float lse_r = lse_col[rr_lane];
+            const float d_r = d_col[rr_lane];
+            for (uint i = tid; i < (uint)(ATT_BK * ATT_BQ); i += THREADS) {
+                const uint c = i / (uint)ATT_BQ;
+                float ds = 0.0f;
+                if (c < nk && rr_lane < nq) {
+                    const uint kj = k0 + c;
+                    if (kj >= lo && kj < hi && agb_mask_allows(m, md, mask, b, h, qb + rr_lane, kj)) {
+                        const float bv = biased ? bias[bias_row + kj] : 0.0f;
+                        if (!(biased && allow_neg_inf && isinf(bv) && bv < 0.0f)) {
+                            float s = Pt[i] * scale;
+                            if (biased) { s += bv; }
+                            const float p = precise::exp(s - lse_r);
+                            ds = scale * (p * (dSt[i] - d_r));
+                        }
+                    }
+                }
+                dSt_tg[i] = (TIn)ds;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            acc_op.run(tdSt_tg, tQ, dk);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+    auto mdK = tensor(dK + kv_base, dextents<int, 2>{(int)D, (int)m.Tk}, array<int, 2>{1, (int)D});
+    dk.store(mdK.slice(0, (int)k0));
+}
+
+/// Split dV body for wide head dims (e.g., DM=512 on 8 simdgroups): holds only
+/// one ATT_BK x DM cooperative accumulator (`dV = Pᵀ dO`) and only computes
+/// `S = Q Kᵀ` (no `dP = dO Vᵀ` needed).
+template <int DM, typename TIn, int NSG = ATT_NSG>
+inline void agb_dv_body(
+    device TIn *Q, device TIn *K, device TIn *dO,
+    device const float *lse,
+    device const float *bias, device const uint *lens, device const uchar *mask,
+    device float *dV,
+    AgbMask m, uint D, uint H, uint rep, AgbBias bd, AgbMask4d md, float scale,
+    uint2 tgpig, uint tid,
+    threadgroup float *Pt, threadgroup TIn *Pt_tg,
+    threadgroup float *lse_col)
+{
+    constexpr uint THREADS = (uint)(NSG * 32);
+    const uint k0 = tgpig.x * (uint)ATT_BK;
+    if (k0 >= m.Tk) { return; }
+    const uint nk = min((uint)ATT_BK, m.Tk - k0);
+    const uint g = tgpig.y;
+    const ulong kv_base = (ulong)g * m.Tk * D;
+    const uint b = (g * rep) / H;
+    const uint len = agb_len(m, lens, b);
+    const bool biased = (m.flags & AGB_BIAS) != 0u;
+    const bool allow_neg_inf = (m.flags & AGB_ALLOW_NEG_INF_BIAS) != 0u;
+    uint q_lo, q_hi;
+    agb_block_queries(m, len, k0, nk, q_lo, q_hi);
+    const uint rr_lane = tid % (uint)ATT_BQ;
+
+    constexpr auto s_desc = matmul2d_descriptor(
+        ATT_BK, ATT_BQ, DM, false, true, false, matmul2d_descriptor::mode::multiply);
+    constexpr auto acc_desc = matmul2d_descriptor(
+        ATT_BK, DM, ATT_BQ, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<s_desc, execution_simdgroups<NSG>> s_op;
+    matmul2d<acc_desc, execution_simdgroups<NSG>> acc_op;
+
+    auto mK = tensor(K + kv_base, dextents<int, 2>{(int)D, (int)m.Tk}, array<int, 2>{1, (int)D});
+    auto tK = mK.slice(0, (int)k0);
+    auto tPt = tensor(Pt, dextents<int, 2>{ATT_BQ, ATT_BK}, array<int, 2>{1, ATT_BQ});
+    auto tPt_tg = tensor(Pt_tg, dextents<int, 2>{ATT_BQ, ATT_BK}, array<int, 2>{1, ATT_BQ});
+
+    auto dv = acc_op.template get_destination_cooperative_tensor<
+        decltype(tPt_tg), decltype(mK.slice(0, 0)), float>();
+#pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < dv.get_capacity(); ++i) { dv[i] = 0.0f; }
+
+    for (uint r = 0u; r < rep; ++r) {
+        const uint bh = g * rep + r;
+        const uint h = bh - b * H;
+        const ulong base = (ulong)bh * m.Tq * D;
+        auto mQ = tensor(Q + base, dextents<int, 2>{(int)D, (int)m.Tq}, array<int, 2>{1, (int)D});
+        auto mdO = tensor(dO + base, dextents<int, 2>{(int)D, (int)m.Tq}, array<int, 2>{1, (int)D});
+        for (uint qb = (q_lo / (uint)ATT_BQ) * (uint)ATT_BQ; qb < q_hi; qb += (uint)ATT_BQ) {
+            const uint nq = min((uint)ATT_BQ, m.Tq - qb);
+            if (tid < (uint)ATT_BQ) {
+                const bool live = tid < nq;
+                lse_col[tid] = live ? lse[(ulong)bh * m.Tq + qb + tid] : 0.0f;
+            }
+            uint lo = 0u, hi = 0u;
+            if (rr_lane < nq) { agb_range(m, len, qb + rr_lane, lo, hi); }
+            const ulong bias_row = (biased && rr_lane < nq) ? agb_bias_row(m, bd, b, h, qb + rr_lane) : 0ul;
+            auto tQ = mQ.slice(0, (int)qb);
+            auto tdO = mdO.slice(0, (int)qb);
+            auto sT = s_op.template get_destination_cooperative_tensor<
+                decltype(tK), decltype(tQ), float>();
+            s_op.run(tK, tQ, sT);
+            sT.store(tPt);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const float lse_r = lse_col[rr_lane];
+            for (uint i = tid; i < (uint)(ATT_BK * ATT_BQ); i += THREADS) {
+                const uint c = i / (uint)ATT_BQ;
+                float p = 0.0f;
+                if (c < nk && rr_lane < nq) {
+                    const uint kj = k0 + c;
+                    if (kj >= lo && kj < hi && agb_mask_allows(m, md, mask, b, h, qb + rr_lane, kj)) {
+                        const float bv = biased ? bias[bias_row + kj] : 0.0f;
+                        if (!(biased && allow_neg_inf && isinf(bv) && bv < 0.0f)) {
+                            float s = Pt[i] * scale;
+                            if (biased) { s += bv; }
+                            p = precise::exp(s - lse_r);
+                        }
+                    }
+                }
+                Pt_tg[i] = (TIn)p;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            acc_op.run(tPt_tg, tdO, dv);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+    auto mdV = tensor(dV + kv_base, dextents<int, 2>{(int)D, (int)m.Tk}, array<int, 2>{1, (int)D});
+    dv.store(mdV.slice(0, (int)k0));
+}
+
 /// The bias gradient `g = P (dP - Dr)` of one tile, summed over every
 /// `(batch, head)` the bias plane serves.
 ///
@@ -564,7 +762,7 @@ inline void agb_dkv_body(
 /// every query block, every row in increasing order, into 32 columns. The
 /// planes a bias plane serves are walked batch-major then head, as the CPU
 /// does, so the sum does not depend on the grid.
-template <int DM, typename TIn>
+template <int DM, typename TIn, int NSG = ATT_NSG>
 inline void agb_dbias_body(
     device TIn *Q, device TIn *K, device TIn *V, device TIn *dO,
     device const float *lse, device const float *dvec,
@@ -574,6 +772,7 @@ inline void agb_dbias_body(
     threadgroup float *S, threadgroup float *dP, threadgroup float *lse_row,
     threadgroup float *d_row)
 {
+    constexpr uint THREADS = (uint)(NSG * 32);
     const uint k0 = tgpig.x * (uint)ATT_BK;
     if (k0 >= m.Tk) { return; }
     const uint nk = min((uint)ATT_BK, m.Tk - k0);
@@ -593,11 +792,11 @@ inline void agb_dbias_body(
 
     constexpr auto s_desc = matmul2d_descriptor(
         ATT_BQ, ATT_BK, DM, false, true, false, matmul2d_descriptor::mode::multiply);
-    matmul2d<s_desc, execution_simdgroups<ATT_NSG>> s_op;
+    matmul2d<s_desc, execution_simdgroups<NSG>> s_op;
     auto tS = tensor(S, dextents<int, 2>{ATT_BK, ATT_BQ}, array<int, 2>{1, ATT_BK});
     auto tdP = tensor(dP, dextents<int, 2>{ATT_BK, ATT_BQ}, array<int, 2>{1, ATT_BK});
 
-    constexpr uint PER = (uint)(ATT_BQ * ATT_BK) / (uint)ATT_THREADS;
+    constexpr uint PER = (uint)(ATT_BQ * ATT_BK) / THREADS;
     float acc[PER];
 #pragma clang loop unroll(full)
     for (uint e = 0u; e < PER; ++e) { acc[e] = 0.0f; }
@@ -629,7 +828,7 @@ inline void agb_dbias_body(
                 }
                 if (bf16_acc) {
                     threadgroup_barrier(mem_flags::mem_threadgroup);
-                    for (uint i = tid; i < (uint)(ATT_BQ * ATT_BK); i += (uint)ATT_THREADS) {
+                    for (uint i = tid; i < (uint)(ATT_BQ * ATT_BK); i += THREADS) {
                         const uint rr = i / (uint)ATT_BK, c = i % (uint)ATT_BK;
                         float dot_s = 0.0f;
                         float dot_dp = 0.0f;
@@ -660,7 +859,7 @@ inline void agb_dbias_body(
                 }
 #pragma clang loop unroll(full)
                 for (uint e = 0u; e < PER; ++e) {
-                    const uint i = tid + e * (uint)ATT_THREADS;
+                    const uint i = tid + e * THREADS;
                     const uint rr = i / (uint)ATT_BK, c = i % (uint)ATT_BK;
                     float g = 0.0f;
                     if (rr < nq) {
@@ -706,7 +905,7 @@ inline void agb_dbias_body(
     } else {
 #pragma clang loop unroll(full)
         for (uint e = 0u; e < PER; ++e) {
-            const uint i = tid + e * (uint)ATT_THREADS;
+            const uint i = tid + e * THREADS;
             const uint rr = i / (uint)ATT_BK, c = i % (uint)ATT_BK;
             if (tile_q0 + rr < m.Tq && c < nk) {
                 dBias[((ulong)plane * m.Tq + tile_q0 + rr) * m.Tk + k0 + c] = acc[e];

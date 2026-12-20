@@ -219,12 +219,17 @@ impl Worker {
             set_u32(b, mask_h, at + 2);
             set_u32(b, mask_q, at + 3);
         };
+        let threads = if width == ATTN_WIDE_WIDTH {
+            ATTN_WIDE_THREADS
+        } else {
+            ATTN_THREADS
+        };
         self.ktg_fc(
             &format!("ojas_attn_gen_bwd_dq_d{width}"),
             &bwd_fc,
             q_len.div_ceil(TILE_Q),
             planes,
-            ATTN_THREADS,
+            threads,
             |b| {
                 common(b);
                 bind(b, &dq, 8);
@@ -232,20 +237,49 @@ impl Worker {
                 mask4d(b, 21);
             },
         )?;
-        self.ktg_fc(
-            &format!("ojas_attn_gen_bwd_dkv_d{width}"),
-            &bwd_fc,
-            kv_len.div_ceil(TILE_K),
-            planes / g.rep as usize,
-            ATTN_THREADS,
-            |b| {
-                common(b);
-                bind(b, &dk, 8);
-                bind(b, &dv, 9);
-                params(b, 10);
-                mask4d(b, 22);
-            },
-        )?;
+        if width == ATTN_WIDE_WIDTH {
+            self.ktg_fc(
+                &format!("ojas_attn_gen_bwd_dk_d{width}"),
+                &bwd_fc,
+                kv_len.div_ceil(TILE_K),
+                planes / g.rep as usize,
+                threads,
+                |b| {
+                    common(b);
+                    bind(b, &dk, 8);
+                    params(b, 9);
+                    mask4d(b, 21);
+                },
+            )?;
+            self.ktg_fc(
+                &format!("ojas_attn_gen_bwd_dv_d{width}"),
+                &bwd_fc,
+                kv_len.div_ceil(TILE_K),
+                planes / g.rep as usize,
+                threads,
+                |b| {
+                    common(b);
+                    bind(b, &dv, 8);
+                    params(b, 9);
+                    mask4d(b, 21);
+                },
+            )?;
+        } else {
+            self.ktg_fc(
+                &format!("ojas_attn_gen_bwd_dkv_d{width}"),
+                &bwd_fc,
+                kv_len.div_ceil(TILE_K),
+                planes / g.rep as usize,
+                threads,
+                |b| {
+                    common(b);
+                    bind(b, &dk, 8);
+                    bind(b, &dv, 9);
+                    params(b, 10);
+                    mask4d(b, 22);
+                },
+            )?;
+        }
         if let (Some(dbias), Some([bb, bh, bq])) = (dbias.as_ref(), g.bias) {
             // One tile of the bias per threadgroup, or, for a bias with one
             // query row, 32 of its columns: the group sums every query block.
@@ -261,7 +295,7 @@ impl Worker {
                 &bwd_fc,
                 kv_len.div_ceil(TILE_K),
                 y,
-                ATTN_THREADS,
+                threads,
                 |b| {
                     common(b);
                     bind(b, dbias, 8);
