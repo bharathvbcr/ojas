@@ -10,9 +10,17 @@
 all-features = true
 
 [advisories]
-# RustSec advisories and yanked crates fail the check.
+# RustSec advisories and yanked crates fail the check. Overlays cannot add
+# advisory ignores (ci/merge_deny.sh), so a shared ignore lives here, scoped to
+# one advisory ID with the path that reaches it.
 yanked = "deny"
-ignore = []
+ignore = [
+    # paste 1.0.15 is unmaintained (an "unmaintained" notice, not a
+    # vulnerability). ojas-cuda's qd-train-cuda reaches it as a dev dependency
+    # through Lappi-decision's qd-metal -> tokenizers 0.22; upstream is archived
+    # with no safe upgrade. Lappi-decision's deny.toml carries the same ignore.
+    "RUSTSEC-2024-0436",
+]
 
 [licenses]
 # All repositories ship as MIT OR Apache-2.0. Any new dependency license fails
