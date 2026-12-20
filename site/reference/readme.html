@@ -199,7 +199,7 @@
 </ol>
 </aside>
 <p>ojas pairs a compile-time safe Rust engine with an in-process Go API via <code>gusset</code>, zero-copy tensor views, reverse-mode automatic differentiation, and strict memory budgeting.</p>
-<aside class="alert alert-tip"><p class="alert-title">Tip</p><p><strong>Setting up a checkout?</strong> A single <code>git clone</code> of <code>ojas</code> includes <code>extensions/tessl</code> and <code>ffi/gusset</code> in one Cargo workspace, and linked <code>git worktree</code> checkouts work natively on every OS. <a href="#quick-start">Quick start</a> has the layout, the toolchains, and a copy-paste <a href="#agent-set-up-prompt">agent set-up prompt</a>.</p>
+<aside class="alert alert-tip"><p class="alert-title">Tip</p><p><strong>Setting up a checkout?</strong> A single <code>git clone</code> of <code>ojas</code> includes <code>ffi/gusset</code> in one Cargo workspace, and linked <code>git worktree</code> checkouts work natively on every OS. The Metal backend (<code>ojas-metal</code>) and <code>tessl</code> live in <a href="https://github.com/bharathvbcr/tessl" rel="noopener">bharathvbcr/tessl</a>, which depends on ojas, never the reverse. <a href="#quick-start">Quick start</a> has the layout, the toolchains, and a copy-paste <a href="#agent-set-up-prompt">agent set-up prompt</a>.</p>
 </aside>
 <h2 id="key-architectural-guarantees">Key Architectural Guarantees <a class="anchor" href="#key-architectural-guarantees" aria-label="Link to this section">#</a></h2>
 <ul>
@@ -626,7 +626,7 @@ License:         MIT OR Apache-2.0</code></pre></div>
 <div class="table-wrap"><table>
 <thead><tr><th>Crate</th><th>Purpose</th><th>Key Symbols</th><th>Tests Run</th></tr></thead>
 <tbody>
-<tr><td><a href="crate-ojas.html"><code>ojas</code></a></td><td>Curated umbrella facade &amp; unified prelude</td><td><code>ojas::prelude::*</code>, <code>ojas::nn</code>, <code>Trainer</code>, <code>TrainConfig</code>, <code>LrSchedule</code>, opt-in GPU features (<code>wgpu</code>, <code>hip</code>)</td><td>see <code>cargo test -p ojas</code></td></tr>
+<tr><td><a href="crate-ojas.html"><code>ojas</code></a></td><td>Curated umbrella facade &amp; unified prelude</td><td><code>ojas::prelude::*</code>, <code>ojas::nn</code>, <code>Trainer</code>, <code>TrainConfig</code>, <code>LrSchedule</code>, opt-in GPU features (<code>wgpu</code>, <code>hip</code>)</td><td>see <code>cargo test -p ojas-ml</code> (package <code>ojas-ml</code>, library <code>ojas</code>)</td></tr>
 <tr><td><a href="crate-ojas-core.html"><code>ojas-core</code></a></td><td>Core tensor engine &amp; invariants</td><td><code>Tensor</code> (host &amp; device, typed host storage), <code>Backend</code> (<code>optimizer_scratch_bytes</code>), <code>Numerics</code>, <code>Budget</code> (<code>peak_bytes</code>, <code>reset_peak</code>, <code>check_room</code>), <code>DType</code>, <code>OjasError</code>, <code>shapes</code> validators</td><td>356 passed, 6 ignored</td></tr>
 <tr><td><a href="crate-ojas-cpu.html"><code>ojas-cpu</code></a></td><td>High-performance CPU backend</td><td><code>CpuBackend</code>, <code>with_threads</code>, <code>with_numerics</code>, packed GEMM, Accelerate BLAS, cosine and WSD schedules, pointwise parallel, budget scratch &amp; pool stress</td><td>634 passed, 19 ignored</td></tr>
 <tr><td><a href="crate-ojas-simd.html"><code>ojas-simd</code></a></td><td>SIMD GEMM &amp; NEON vector kernels</td><td>NEON GEMM, AVX2, <code>sgemm_accelerate</code>, <code>gather_embedding_rows</code>, <code>split_nanolab_head_pairs_append</code>, token bands, vDSP, vForce</td><td>61 passed</td></tr>
@@ -655,17 +655,17 @@ License:         MIT OR Apache-2.0</code></pre></div>
 <tr><td><a href="crate-ffi-gusset-crates-gusset.html"><code>ffi/gusset/crates/gusset</code></a></td><td>In-process Rust-to-Go FFI runtime contract</td><td><code>ffi_guard_code</code>, bounded worker pool, completion ring, ABI v2 layout checks, counting allocator</td><td>see <code>cargo test -p gusset</code></td></tr>
 <tr><td><a href="https://github.com/bharathvbcr/ojas/tree/main/ffi/gusset/crates/gusset-example" rel="noopener"><code>ffi/gusset/crates/gusset-example</code></a></td><td>Reference example engine for <code>gusset</code></td><td>Minimal FFI worker/dispatch example crate (<code>publish = false</code>)</td><td>see <code>cargo test -p gusset-example</code></td></tr>
 </tbody></table></div>
-<p>All 27 workspace members from <code>Cargo.toml</code> are listed above (Apple Silicon Metal crates <code>tessl</code>, <code>ojas-metal</code>, <code>ojas-cluster-metal</code>, and <code>ojas-qwen35-metal</code> live in <code>bharathvbcr/tessl</code>). The dropped scaffold crates <code>ojas-optim</code> and <code>ojas-engine</code> are gone; composable layers, optimizers, and generic training helpers live in <code>ojas-nn</code>, and the nanolab GPT model lives in <code>ojas-model</code>.</p>
+<p>All 27 workspace members from <code>Cargo.toml</code> are listed above. The Apple Silicon Metal crates <code>tessl</code>, <code>ojas-metal</code>, <code>ojas-cluster-metal</code>, and <code>ojas-qwen35-metal</code> live in, and are packaged and published exclusively from, the standalone <a href="https://github.com/bharathvbcr/tessl" rel="noopener"><code>bharathvbcr/tessl</code></a> repository. The dropped scaffold crates <code>ojas-optim</code> and <code>ojas-engine</code> are gone; composable layers, optimizers, and generic training helpers live in <code>ojas-nn</code>, and the nanolab GPT model lives in <code>ojas-model</code>.</p>
 <hr>
 <h2 id="quick-start">Quick start <a class="anchor" href="#quick-start" aria-label="Link to this section">#</a></h2>
 <h3 id="checkout-layout">Checkout layout <a class="anchor" href="#checkout-layout" aria-label="Link to this section">#</a></h3>
-<p><code>ojas</code>, <code>extensions/tessl</code> (Apple Silicon Metal 4 extension), and <code>ffi/gusset</code> (in-process Rust/Go FFI runtime) live in this single repository and Cargo workspace. A single <code>git clone</code> builds and tests the entire public stack on Linux and macOS, and linked <code>git worktree</code> checkouts work natively with one <code>Cargo.lock</code>.</p>
+<p><code>ojas</code> and <code>ffi/gusset</code> (in-process Rust/Go FFI runtime) live in this single repository and Cargo workspace. A single <code>git clone</code> builds and tests it on Linux and macOS, and linked <code>git worktree</code> checkouts work natively with one <code>Cargo.lock</code>. The dependency graph is one-way: <code>tessl</code> and the Metal crates depend on ojas crates by git revision, and no ojas manifest depends on them.</p>
 <div class="table-wrap"><table>
 <thead><tr><th>Path</th><th>Component</th><th>Needed for</th></tr></thead>
 <tbody>
-<tr><td><code>.</code></td><td><code>ojas-*</code> crates</td><td>Core framework, CPU/SIMD/wgpu/Metal backends, autograd, models, trainer, Go C ABI</td></tr>
-<tr><td><code>extensions/tessl</code></td><td><code>tessl</code>, <code>numcheck</code></td><td>Apple Silicon Metal 4 runtime and kernels (<code>cfg(target_os = &#34;macos&#34;)</code>; builds as a stub off macOS without Xcode)</td></tr>
+<tr><td><code>.</code></td><td><code>ojas-*</code> crates</td><td>Core framework, CPU/SIMD/wgpu backends, autograd, models, trainer, Go C ABI</td></tr>
 <tr><td><code>ffi/gusset</code></td><td><code>gusset</code>, <code>gusset-example</code></td><td>In-process Rust-to-Go FFI runtime contract used by <code>ojas-capi</code>, <code>ojas-gusset-engine</code>, and <code>go/</code></td></tr>
+<tr><td><code>tessl</code> (external)</td><td><a href="https://github.com/bharathvbcr/tessl" rel="noopener">bharathvbcr/tessl</a></td><td>Apple Silicon Metal 4 runtime and kernels, and the <code>ojas-metal</code>, <code>ojas-cluster-metal</code> and <code>ojas-qwen35-metal</code> crates; it pins ojas crates by git revision</td></tr>
 <tr><td><code>sparsl</code> (external, optional)</td><td><a href="https://github.com/bharathvbcr/sparsl" rel="noopener">bharathvbcr/sparsl</a></td><td>Optional sparse extension; no ojas manifest depends on it</td></tr>
 </tbody></table></div>
 <div class="code"><span class="code-lang">bash</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>git clone https://github.com/bharathvbcr/ojas.git
@@ -676,7 +676,7 @@ cd ojas</code></pre></div>
 </li>
 <li><strong>Go:</strong> at least the <code>go</code> line in <code>go/go.mod</code> (1.27); CI uses the latest 1.27.x (<code>test.yml</code>, <code>GO_VERSION</code>).
 </li>
-<li><strong>macOS, for Metal and tessl:</strong> macOS 26+ on Apple silicon, Xcode 26 with the Metal Toolchain component (<code>xcodebuild -downloadComponent MetalToolchain</code>), so that <code>xcrun -f metal</code> resolves. <code>ojas-metal</code> compiles its kernels with <code>-std=metal4.0</code>.
+<li><strong>macOS:</strong> ojas itself needs no Metal toolchain. The Metal backend builds in the tessl repository, which needs macOS 26+ on Apple silicon and Xcode 26 with the Metal Toolchain component (<code>xcodebuild -downloadComponent MetalToolchain</code>).
 </li>
 <li><strong>Linux, for wgpu without a GPU:</strong> <code>mesa-vulkan-drivers</code> and <code>libvulkan1</code> (lavapipe), and <code>OJAS_WGPU_ALLOW_CPU_ADAPTER=1</code> on the test command. Without it the wgpu tests fail closed instead of running on a CPU adapter.
 </li>
@@ -687,7 +687,7 @@ cd ojas</code></pre></div>
 <div class="code"><span class="code-lang">bash</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>git clone https://github.com/bharathvbcr/ojas.git
 cd ojas
 cargo clippy --workspace --all-targets -- -D warnings</code></pre></div>
-<p>Then run the tests in <a href="#verification--test-commands">Verification &amp; Test Commands</a>. On a Mac without a Metal 4 GPU, do what the macOS CI job does: <code>OJAS_ALLOW_NO_GPU=1 cargo test --workspace --release --exclude ojas-metal --exclude tessl --no-fail-fast -- --test-threads=1</code>. That variable turns a GPU backend that fails to open into a printed <code>SKIP</code> instead of a failure, so do not set it on a machine whose GPU results you are reporting.</p>
+<p>Then run the tests in <a href="#verification--test-commands">Verification &amp; Test Commands</a>. On a Mac, do what the macOS CI job does: <code>OJAS_ALLOW_NO_GPU=1 cargo test --workspace --release --no-fail-fast -- --test-threads=1</code>. That variable turns a GPU backend that fails to open into a printed <code>SKIP</code> instead of a failure, so do not set it on a machine whose GPU results you are reporting.</p>
 <h3 id="agent-set-up-prompt">Agent set-up prompt <a class="anchor" href="#agent-set-up-prompt" aria-label="Link to this section">#</a></h3>
 <p>Paste this into a coding agent (Claude Code, Codex, Cursor and the like), started either inside an existing <code>ojas</code> checkout (or linked <code>git worktree</code>) or in an empty directory where you want to clone <code>ojas</code>. It stops after clippy; the full test suites (CI gives them 60 to 90 minutes) run only when you ask.</p>
 <div class="code"><span class="code-lang">text</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>Set up the ojas monorepo workspace. Run every command yourself, and report what
@@ -700,17 +700,16 @@ command: read it from the files named below.
    switch its branch: report its path, branch, HEAD and whether it has uncommitted
    work. Otherwise ask me before cloning:
      git clone https://github.com/bharathvbcr/ojas.git
-   `extensions/tessl` and `ffi/gusset` live inside this repository as workspace
-   members with one Cargo.lock, so no external sibling checkouts are required and
-   linked `git worktree` checkouts work natively on Linux and macOS.
+   `ffi/gusset` lives inside this repository as a workspace member with one
+   Cargo.lock, so no external sibling checkouts are required and linked
+   `git worktree` checkouts work natively on Linux and macOS. The Metal backend
+   lives in https://github.com/bharathvbcr/tessl, which depends on ojas.
    Optional external repo (no ojas manifest depends on it):
      https://github.com/bharathvbcr/sparsl.git
 
 2. Toolchains. Check and report each version:
    - rustc/cargo stable, at least rust-version in Cargo.toml; clippy and rustfmt.
    - go, at least the go line in go/go.mod.
-   - macOS only: Apple silicon, macOS 26+, Xcode 26 Metal Toolchain
-     (xcodebuild -downloadComponent MetalToolchain); `xcrun -f metal` must resolve.
    - Linux only: mesa-vulkan-drivers and libvulkan1 for the wgpu tests.
    Install nothing system-wide without asking me first.
 
@@ -720,10 +719,8 @@ command: read it from the files named below.
 4. Build, from the ojas repository root. This is the last set-up step:
      cargo clippy --workspace --all-targets -- -D warnings
    Run the test suites below only when I ask (each takes tens of minutes):
-     macOS with a Metal 4 GPU:
-       cargo test --workspace --release --no-fail-fast -- --test-threads=1
-     macOS without one (what the macOS CI job runs):
-       OJAS_ALLOW_NO_GPU=1 cargo test --workspace --release --exclude ojas-metal --exclude tessl --no-fail-fast -- --test-threads=1
+     macOS (what the macOS CI job runs):
+       OJAS_ALLOW_NO_GPU=1 cargo test --workspace --release --no-fail-fast -- --test-threads=1
      Linux without a GPU (what the Linux CI job runs):
        OJAS_WGPU_ALLOW_CPU_ADAPTER=1 cargo test --workspace --release --no-fail-fast -- --test-threads=1
    Go bindings (the -a flag is required: Go&#39;s cache does not track libgusset.a):

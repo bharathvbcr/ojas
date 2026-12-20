@@ -22,6 +22,36 @@ struct Params { w: array<vec4<u32>, 4>, }
 fn pw(i: u32) -> u32 { return P.w[i >> 2u][i & 3u]; }
 fn pf(i: u32) -> f32 { return bitcast<f32>(pw(i)); }
 fn nonfinite(x: f32) -> bool { return (bitcast<u32>(x) & 0x7f800000u) == 0x7f800000u; }
+// (p, 1 / p) for a positive normal m, with p = 2^min(floor(log2 m), 126): a
+// power of two at most m whose reciprocal is a normal f32. A sum of squares
+// of values scaled by it cannot overflow (|x| <= m gives |x / p| < 4), and
+// x * (1 / p) is exact wherever the product stays normal, so no divide (which
+// fast math may turn into a reciprocal that flushes past 2^126) is needed.
+fn pow2_scale(m: f32) -> vec2<f32> {
+    let e = min(bitcast<u32>(m) & 0x7f800000u, 0x7e800000u);
+    return vec2<f32>(bitcast<f32>(e), bitcast<f32>(0x7f000000u - e));
+}
+// x / p for p a power of two (a positive normal f32 with a zero mantissa,
+// such as pow2_scale's), exactly: a quotient below the normal range is the
+// zero of x's sign, one past FLT_MAX the infinity of its sign. It works on
+// the exponent bits, so fast math can neither turn it into a reciprocal that
+// flushes nor reassociate it. A zero or non-finite x comes back unchanged.
+fn div_pow2(x: f32, p: f32) -> f32 {
+    let b = bitcast<u32>(x);
+    let ex = i32((b >> 23u) & 0xffu);
+    if (ex == 0 || ex == 255) {
+        return x;
+    }
+    let e = ex - (i32((bitcast<u32>(p) >> 23u) & 0xffu) - 127);
+    let sign = b & 0x80000000u;
+    if (e <= 0) {
+        return bitcast<f32>(sign);
+    }
+    if (e >= 255) {
+        return bitcast<f32>(sign | 0x7f800000u);
+    }
+    return bitcast<f32>(sign | (u32(e) << 23u) | (b & 0x007fffffu));
+}
 const FAULT_RANGE_BIT: u32 = 0x80000000u;
 
 fn claim_first(word: u32) {

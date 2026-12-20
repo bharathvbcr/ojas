@@ -370,7 +370,8 @@ impl WgpuBackend {
         let bb = bind(op, &mut job, &bv)?;
         let part = job.scratch((var_part_elems as u64) * 4)?;
         let mean_b = job.scratch((ng as u64) * 4)?;
-        let rstd_b = job.scratch((ng as u64) * 4)?;
+        // gn_rstd_finish writes [3, ng]: the f32 rstd, then gn_apply's (r, m).
+        let rstd_b = job.scratch((ng as u64) * 12)?;
         job.dispatch(
             &GN_SUM_PARTIAL,
             &[u(op, ng)?, u(op, gs)?, u(op, chunks)?],
@@ -402,6 +403,7 @@ impl WgpuBackend {
                 u(op, channels)?,
                 u(op, spatial)?,
                 u(op, gs)?,
+                u(op, ng)?,
             ],
             &[&xb, &mean_b, &rstd_b, &wb, &bb, &yb],
             apply_grid,
@@ -459,7 +461,8 @@ impl WgpuBackend {
         let g_part0 = job.scratch((g_var_part_elems as u64) * 4)?;
         let g_part1 = job.scratch((g_part_elems as u64) * 4)?;
         let mean_b = job.scratch((ng as u64) * 4)?;
-        let rstd_b = job.scratch((ng as u64) * 4)?;
+        // gn_rstd_finish writes [3, ng]: the f32 rstd, then gn_apply's (r, m).
+        let rstd_b = job.scratch((ng as u64) * 12)?;
         let packed_ab = job.scratch((ng as u64) * 8)?;
 
         // Recompute group mean and rstd

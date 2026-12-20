@@ -171,8 +171,15 @@ fn probe_device(
     match flags & (FLAG_DEVICE_METAL | FLAG_DEVICE_WGPU | FLAG_DEVICE_CUDA) {
         0 => Ok(None),
         FLAG_DEVICE_METAL => {
-            let _ = budget;
-            crate::owner::open_metal(check).and_then(|()| Err(crate::metal_requires_macos()))
+            check()?;
+            let Some(provider) = crate::external::external_provider(crate::load::DEVICE_METAL)
+            else {
+                return Err(crate::metal_refused());
+            };
+            let backend =
+                crate::owner::open_external(std::sync::Arc::clone(&provider), budget(), check)?;
+            let opened = model::Opened::External { backend, provider };
+            Ok(model::device_probe(&opened)?.map(|p| (p, crate::load::DEVICE_METAL)))
         }
         FLAG_DEVICE_WGPU => {
             let opened = model::Opened::Wgpu(std::sync::Arc::new(crate::owner::open_wgpu(

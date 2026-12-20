@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -1046,8 +1047,21 @@ func TestWgpuSessionMatchesCPU(t *testing.T) {
 	deviceLeg(t, dir, DeviceWgpu)
 }
 
-// skipWithoutMetal4 loads and frees a Metal model. A build without built-in
-// Metal (Metal lives in tessl/ojas-metal) or a Mac whose GPU has no Metal 4
+// isMetalNotLinked reports whether err is the refusal of an engine that links
+// no Metal backend: ojas-metal lives in the tessl repository and reaches the
+// engine only as an external provider registered for DeviceMetal, which this
+// package's libgusset.a never does.
+func isMetalNotLinked(err error) bool {
+	var refusal *RefusalError
+	return errors.Is(err, ErrDeviceUnavailable) && errors.As(err, &refusal) &&
+		refusal.Class == RefusalClassDeviceUnavailable &&
+		refusal.Device == RefusalDeviceMetal &&
+		refusal.Reason == RefusalReasonNotCompiled &&
+		strings.HasPrefix(refusal.Detail, "metal:")
+}
+
+// skipWithoutMetal4 loads and frees a Metal model. An engine that links no
+// Metal backend (see isMetalNotLinked), or a Mac whose GPU has no Metal 4
 // command queue, such as a GitHub-hosted runner's paravirtual GPU, skips the
 // test. Any other load error fails it.
 func skipWithoutMetal4(t *testing.T) {
@@ -1055,10 +1069,12 @@ func skipWithoutMetal4(t *testing.T) {
 	ctx := context.Background()
 	probe, err := LoadModel(ctx, "model.safetensors", LoadOptions{Device: DeviceMetal})
 	if err != nil {
+		if isMetalNotLinked(err) {
+			t.Skipf("this engine links no Metal backend: %v", err)
+		}
 		var refusal *RefusalError
 		if errors.Is(err, ErrDeviceUnavailable) && errors.As(err, &refusal) &&
-			refusal.Device == RefusalDeviceMetal &&
-			(refusal.Reason == RefusalReasonNotCompiled || strings.Contains(refusal.Detail, "requires Metal 4")) {
+			refusal.Device == RefusalDeviceMetal && strings.Contains(refusal.Detail, "requires Metal 4") {
 			t.Skipf("no Metal 4 device: %v", err)
 		}
 		t.Fatalf("metal load: %v", err)
@@ -1068,32 +1084,34 @@ func skipWithoutMetal4(t *testing.T) {
 	}
 }
 
-func TestSkipWithoutMetal4SkipsWhenNotCompiled(t *testing.T) {
-	harness(t)
-	skipWithoutMetal4(t)
-}
-
-// Without a built-in Metal backend (Metal lives in tessl/ojas-metal),
-// DeviceMetal fails with a structured *RefusalError matching
-// ErrDeviceUnavailable (not_compiled) on every OS.
+// DeviceMetal trains and samples like a CPU model when the engine has a Metal
+// provider registered. This package's engine links none (ojas-metal is in the
+// tessl repository), so on every platform the load fails with the Metal
+// not_compiled *RefusalError and leaves no session.
 func TestMetalSessionMatchesCPU(t *testing.T) {
 	dir := harness(t)
-	id, err := LoadModel(context.Background(), "model.safetensors", LoadOptions{Device: DeviceMetal})
+	ctx := context.Background()
+	id, err := LoadModel(ctx, "model.safetensors", LoadOptions{Device: DeviceMetal})
 	if err != nil {
-		var refusal *RefusalError
-		if !errors.Is(err, ErrDeviceUnavailable) || !errors.As(err, &refusal) ||
-			refusal.Class != RefusalClassDeviceUnavailable ||
-			refusal.Device != RefusalDeviceMetal ||
-			refusal.Reason != RefusalReasonNotCompiled ||
-			!strings.HasPrefix(refusal.Detail, "metal:") {
-			t.Fatalf("Metal without built-in backend: id=%d err=%v", id, err)
+		if !isMetalNotLinked(err) {
+			if runtime.GOOS != "darwin" {
+				t.Fatalf("Metal off macOS: id=%d err=%v", id, err)
+			}
+			skipWithoutMetal4(t)
 		}
 		if strings.Contains(err.Error(), "ojas:REFUSAL[") {
 			t.Fatalf("wire header leaked into Error(): %v", err)
 		}
+		cpu, err := load("model.safetensors")
+		if err != nil {
+			t.Fatalf("CPU load after a Metal refusal: %v", err)
+		}
+		if err := Free(ctx, cpu); err != nil {
+			t.Fatal(err)
+		}
 		return
 	}
-	if err := Free(context.Background(), id); err != nil {
+	if err := Free(ctx, id); err != nil {
 		t.Fatal(err)
 	}
 	deviceLeg(t, dir, DeviceMetal)

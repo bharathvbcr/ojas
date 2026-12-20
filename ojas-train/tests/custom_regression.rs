@@ -15,8 +15,7 @@ use ojas_train::lappi::run_control::{ConsumedPrefix, MonotonicClock, WallClockCa
 use ojas_train::lappi::schedule::LrSchedule;
 use ojas_train::lappi::step::BatchStepProvider;
 use ojas_train::lappi::trainer::{
-    CheckpointPolicy, ConsumedBatch, Hooks, LappiTrainConfig, NonFinitePolicy, ResumeState,
-    TrainError,
+    CheckpointPolicy, ConsumedBatch, Hooks, LappiTrainConfig, ResumeState, TrainError,
 };
 use ojas_train::{parameters_digest, train, ModelStep, ParamRegistry, TapeModelAdapter};
 
@@ -163,26 +162,14 @@ fn make_batches(count: u64, budget: &Budget) -> Vec<Result<RegressionBatch, Trai
 }
 
 fn train_cfg(total_steps: u64, checkpoint: Option<CheckpointPolicy>) -> LappiTrainConfig {
-    LappiTrainConfig {
-        schedule: LrSchedule::new(1e-2, total_steps, 1, 1e-3).unwrap(),
-        cap: WallClockCap::new(3600.0).unwrap(),
-        grad_accum: 2,
-        optimizer: OptimizerRecipe {
-            lr: 1e-2,
-            beta2: 0.999,
-            lower_layers: None,
-            matrix_lr: None,
-        },
-        max_grad_norm: 1.0,
-        epoch: 0,
-        epochs: 1,
-        seed: 42,
-        checkpoint,
-        eta: None,
-        on_nonfinite: NonFinitePolicy::Abort,
-        tokenizer_hash: [0; 32],
-        git_sha: [0; 20],
-    }
+    LappiTrainConfig::new(
+        LrSchedule::new(1e-2, total_steps, 1, 1e-3).unwrap(),
+        OptimizerRecipe::adamw(1e-2).with_beta2(0.999),
+        WallClockCap::new(3600.0).unwrap(),
+    )
+    .with_grad_accum(2)
+    .with_seed(42)
+    .with_checkpoint(checkpoint)
 }
 
 #[test]

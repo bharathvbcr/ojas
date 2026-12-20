@@ -15,8 +15,8 @@ use ojas_train::run_control::{ConsumedPrefix, MonotonicClock, WallClockCap};
 use ojas_train::schedule::LrSchedule;
 use ojas_train::step::{AdamWConfig, ParamSpec, StepError, StepProvider};
 use ojas_train::trainer::{
-    BatchCounts, ConsumedBatch, Hooks, HostParams, MicroBatchPlan, MicroLoss, NonFinitePolicy,
-    Objective, SequenceWork, TrainConfig, TrainError, Trainer,
+    BatchCounts, ConsumedBatch, Hooks, HostParams, MicroBatchPlan, MicroLoss, Objective,
+    SequenceWork, TrainConfig, TrainError, Trainer,
 };
 
 const VOCAB: usize = 8;
@@ -276,27 +276,14 @@ impl Objective for HostObjective {
 }
 
 fn config(steps: u64) -> TrainConfig {
-    TrainConfig {
-        schedule: LrSchedule::new(LR, steps, 1, LR / 10.0).expect("schedule"),
-        cap: WallClockCap::new(3600.0).expect("cap"),
-        grad_accum: 1,
-        optimizer: OptimizerRecipe {
-            lr: LR,
-            beta2: BETA2,
-            lower_layers: None,
-            matrix_lr: None,
-        },
-        // Large enough that the clip does not scale the planted 1e21 gradient back into range.
-        max_grad_norm: 1e30,
-        epoch: 0,
-        epochs: 1,
-        seed: 7,
-        checkpoint: None,
-        eta: None,
-        on_nonfinite: NonFinitePolicy::Abort,
-        tokenizer_hash: [0u8; 32],
-        git_sha: [0u8; 20],
-    }
+    TrainConfig::new(
+        LrSchedule::new(LR, steps, 1, LR / 10.0).expect("schedule"),
+        OptimizerRecipe::adamw(LR).with_beta2(BETA2),
+        WallClockCap::new(3600.0).expect("cap"),
+    )
+    // Large enough that the clip does not scale the planted 1e21 gradient back into range.
+    .with_max_grad_norm(1e30)
+    .with_seed(7)
 }
 
 /// Runs `n_batches` batches of a `steps`-step schedule. Returns the loop's result, the provider

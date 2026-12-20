@@ -228,15 +228,15 @@ Counts in `README.md` and `docs/status.md` come from `docs/data/test-runs.json` 
 
 ## 10. tessl, sparsl and CUDA in brief
 
-| | tessl (`extensions/tessl`, in-repo) | sparsl (external, optional, read at 27f0500) |
+| | tessl ([bharathvbcr/tessl](https://github.com/bharathvbcr/tessl), external) | sparsl (external, optional, read at 27f0500) |
 |---|---|---|
-| Role | Apple Silicon Metal 4 extension and Mac inference engine (`extensions/tessl/AGENTS.md:5-10`) | Sparse computing extension: CSR/CSC, SpMV, affine prefix scans, event-driven simulation (`../sparsl/AGENTS.md:5-9`) |
-| Workspace layout | Root workspace member under `extensions/tessl` (`AGENTS.md:41-45`); builds from a single `git clone` or `git worktree` | External optional repository; none of ojas's manifests depend on it (`AGENTS.md:38`) |
-| Key invariants | Metal 4 only; `SharedBuf` leases over GPU completion stamps; no generic training or IO logic; entry points validate before encoding (`extensions/tessl/AGENTS.md:25-29`) | The reported device is the one that executed (no silent fallback); bit-identical within a backend and a tolerance across backends; no dense framework duplication (`../sparsl/AGENTS.md:11-30`) |
-| Fast check | `./scripts/dev_fast_check.sh tessl`; `cargo test -p tessl --release -- --test-threads=1` | See `../sparsl/AGENTS.md` (not read in full here) |
-| Rule of thumb | New Mac kernel or inference path: do it in `extensions/tessl`, then map it in `ojas-metal` | New sparse or scan kernel: do it in sparsl; never compare a GPU result to a CPU one with `==` |
+| Role | Apple Silicon Metal 4 extension and Mac inference engine; also home of `ojas-metal`, `ojas-cluster-metal` and `ojas-qwen35-metal` | Sparse computing extension: CSR/CSC, SpMV, affine prefix scans, event-driven simulation (`../sparsl/AGENTS.md:5-9`) |
+| Workspace layout | Separate repository that depends on ojas crates by git revision; no ojas manifest depends on it | External optional repository; none of ojas's manifests depend on it (`AGENTS.md:38`) |
+| Key invariants | Metal 4 only; `SharedBuf` leases over GPU completion stamps; no generic training or IO logic; entry points validate before encoding (tessl's `AGENTS.md`) | The reported device is the one that executed (no silent fallback); bit-identical within a backend and a tolerance across backends; no dense framework duplication (`../sparsl/AGENTS.md:11-30`) |
+| Fast check | In the tessl checkout: its own `cargo test --release` (see tessl's `AGENTS.md`) | See `../sparsl/AGENTS.md` (not read in full here) |
+| Rule of thumb | New Mac kernel or inference path: do it in tessl, then map it in tessl's `ojas-metal` | New sparse or scan kernel: do it in sparsl; never compare a GPU result to a CPU one with `==` |
 
-Editing `extensions/tessl` changes what `ojas-metal` builds against (and `tessl` depends on `ojas-core` and `ojas-io` within the same workspace), so run workspace clippy and tests across both crates before reporting a change done.
+A change to an ojas crate that tessl pins (`ojas-core`, `ojas-io` and the others in tessl's `Cargo.toml`) reaches tessl only when tessl moves its git revision, so re-run tessl's workspace tests at the new revision before reporting such a change done.
 
 **CUDA.** A private CUDA extension outside this repository depends on the public crates, so keep public signatures stable; nothing here depends on it.
 

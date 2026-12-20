@@ -98,7 +98,7 @@ Compare: CI is `.github/workflows/test.yml` (330 lines); `scripts/ci_local.sh` i
 | Job | Lines | Runs |
 | :--- | :--- | :--- |
 | linux | test.yml:30-114 | tracked-targets guard, #[ignore]-reason check, skip/workflow/BCE guards, fmt, clippy, workspace tests (release, serialized, --no-fail-fast) with lavapipe and `OJAS_WGPU_ALLOW_CPU_ADAPTER=1` |
-| macos | test.yml:133-192 | clippy; workspace tests `--exclude ojas-metal`, its `OJAS-SKIP:` lines held to the `macos-hosted` row of `scripts/skip_counts.txt`; `cargo test -p ojas-metal --release --no-run` (build only) |
+| macos | test.yml `macos` job | clippy; the ojas-simd feature matrix; workspace tests, their `OJAS-SKIP:` lines held to the `macos-hosted` row of `scripts/skip_counts.txt`. The Metal backend's tests run in the tessl repository, not here |
 | go | test.yml:194-248 | `sitegen -check`, `benchreport plots -check`, build of libgusset.a, `go test` (Linux and macOS matrix) |
 | gpu-compile | test.yml:250-276 | `cargo check -p ojas-hip --all-targets` (no `hip` feature) |
 | msrv | test.yml:278-311 | `cargo check --workspace --all-targets` at the manifest's `rust-version` |

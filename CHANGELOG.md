@@ -31,6 +31,47 @@ and this workspace follows [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ### Changed
 
+- **Checkpoint v3 and mandatory `Objective::shard_digest`** (`ojas-core`,
+  `ojas-io`, `ojas-train`, `ojas-model`, PR `#307`): Added `CHECKPOINT_VERSION_V3`,
+  `prefix_bytes_v3()`, and `CheckpointV1::shard_digest: Option<String>`, removed
+  the default `None` implementation of `Objective::shard_digest`, and enforced
+  constant-time `shard_digest` verification on `Trainer::resume_from`. See
+  [`MIGRATION.md`](MIGRATION.md).
+- **`#[non_exhaustive]` on `BaseIdentity` and `OpenConfig`** (`ojas-model`,
+  PR `#300`): Marked `BaseIdentity` and `OpenConfig` as `#[non_exhaustive]`;
+  external callers must use constructors (`BaseIdentity::single` /
+  `BaseIdentity::sharded`, `OpenConfig::new`) and builder methods. See
+  [`MIGRATION.md`](MIGRATION.md).
+- **`StepProvider` generalization with `BatchStepProvider` and `TapeModelAdapter`**
+  (`ojas-core`, `ojas-train`, PR `#81`): Generalized the step-provider contract
+  with `BatchStepProvider<B: ?Sized>`, `SequenceProviderAdapter<P>`,
+  `ModelStep`, `TapeModelAdapter`, and `DeviceAdamW` for non-LM models. See
+  [`MIGRATION.md`](MIGRATION.md).
+- **FP8 autocast pointwise precision and keyed matmul scaling** (`ojas-core`,
+  PR `#260`): `AutocastMode::Fp8` now keeps pointwise outputs in `f32` and
+  routes all 13 matmul-class ops through keyed delayed per-tensor scaling. See
+  [`MIGRATION.md`](MIGRATION.md).
+- **Unified built-in optimizer lifecycle and fixed-slot checkpoint codec**
+  (`ojas-nn`, PR `#243`): Unified `AdamW`, `Adam`, `Sgd`, `RMSprop`, `Adagrad`,
+  and `Muon` onto a shared lifecycle macro and fixed-slot `state_dict` codec.
+  See [`MIGRATION.md`](MIGRATION.md).
+- **`ojas_core::DType` expanded and marked `#[non_exhaustive]`** (`ojas-core`,
+  PR `#111`, PR `#237`): Added 9 `DType` variants (`F64`, `I8`, `I16`, `I32`,
+  `I64`, `U8`, `Bool`, `Fp8E4M3`, `Fp8E5M2`) and annotated `DType` with
+  `#[non_exhaustive]`. See [`MIGRATION.md`](MIGRATION.md).
+- **Backend-fused optimizers, `F16`/`Fp8` autocast, v2 checkpoints, and `ojas-dist`**
+  (`ojas-core`, `ojas-io`, `ojas-dist`, PR `#227`): Added fused optimizer ops
+  and `grad_scaler_unscale_check` to `BackendModule`, `AutocastMode::{F16, Fp8}`,
+  `CHECKPOINT_VERSION_V2`, and the `ojas-dist` crate. See
+  [`MIGRATION.md`](MIGRATION.md).
+- **`TapeStepProvider` defaults to `RowBatch::Auto`** (`ojas-model`, PR `#224`):
+  Changed default row-batching from `RowBatch::Off` to `RowBatch::Auto`. See
+  [`MIGRATION.md`](MIGRATION.md).
+- **Consolidated `ojas` umbrella facade and `ojas::train::lappi`** (`ojas`,
+  `ojas-train`, `ojas-model`, PR `#161`): Consolidated training stacks onto
+  `Trainer<P>`, `TrainConfig`, and `LrSchedule` in `ojas-train`, adding
+  `on_nonfinite`, `tokenizer_hash`, `git_sha`, and `matrix_lr` fields. See
+  [`MIGRATION.md`](MIGRATION.md).
 - **Typed `Tape::grad` / `Tape::take_grad` and scalar-root `Tape::backward`**
   (`ojas-autograd`, PR `#61`): `Tape::grad` and `Tape::take_grad` now return
   `Result<Grad<&Tensor>, OjasError>` / `Result<Grad<Tensor>, OjasError>`,

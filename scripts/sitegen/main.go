@@ -2032,7 +2032,6 @@ func containsString(items []string, target string) bool {
 var internalWorkspaceCrates = map[string]bool{
 	"ojas-test-support":                true,
 	"xtask":                            true,
-	"extensions/tessl/numcheck":        true,
 	"ffi/gusset/crates/gusset-example": true,
 }
 
