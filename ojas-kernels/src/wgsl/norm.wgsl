@@ -56,7 +56,22 @@ fn any_lane(lane: u32, cond: bool) -> bool {
     return workgroupUniformLoad(&ovf_gate) != 0u;
 }
 
-fn strided_rstd(lane: u32, s: Seg, base: u32, stride: u32, count: u32, mean: f32, subtract_mean: bool) -> f32 {
+// `cond` as lane 0 holds it, made workgroup-uniform with one barrier where
+// any_lane takes three: for a condition every lane computes alike from a
+// tree_sum result. Called at most once per kernel, from uniform control flow.
+fn lane0_flag(lane: u32, cond: bool) -> bool {
+    if (lane == 0u) {
+        ovf_gate = select(0u, 1u, cond);
+    }
+    return workgroupUniformLoad(&ovf_gate) != 0u;
+}
+
+// The row's rstd as (r, m) with rstd = r / m. m is 1 unless the f32 sum of
+// squares overflowed and the row was rescaled by m, pow2_scale's power of
+// two at most its max |d|; then r / m can fall below the normal range (and
+// flush to zero) while every d / m * r is a normal f32, so callers apply it
+// through rstd_apply, or take the f32 value through rstd_value.
+fn strided_rstd(lane: u32, s: Seg, base: u32, stride: u32, count: u32, mean: f32, subtract_mean: bool) -> vec2<f32> {
     let width = pw(3u);
     let eps = pf(2u);
     var sq = 0.0;
@@ -73,6 +88,7 @@ fn strided_rstd(lane: u32, s: Seg, base: u32, stride: u32, count: u32, mean: f32
     let denom = sum_sq / f32(count) + eps;
     let need = s.live && nonfinite(denom);
     var rstd = 0.0;
+    var row_scale = 1.0;
     if (!need) {
         if (s.live && s.at == 0u && !(denom > 0.0)) {
             raise();
@@ -96,6 +112,8 @@ fn strided_rstd(lane: u32, s: Seg, base: u32, stride: u32, count: u32, mean: f32
         }
         let m = seg_max(lane, width, local_max);
         let ok_m = need && !nonfinite(m) && m > 0.0;
+        // p: pow2_scale's power of two at most m, so d * (1 / p) is exact.
+        let ps = pow2_scale(m);
         var sq_u = 0.0;
         if (ok_m) {
             for (var c = s.at; c < count; c = c + width) {
@@ -103,7 +121,7 @@ fn strided_rstd(lane: u32, s: Seg, base: u32, stride: u32, count: u32, mean: f32
                 if (subtract_mean) {
                     d = d - mean;
                 }
-                let u = d / m;
+                let u = d * ps.y;
                 sq_u = sq_u + u * u;
             }
         }
@@ -114,18 +132,75 @@ fn strided_rstd(lane: u32, s: Seg, base: u32, stride: u32, count: u32, mean: f32
                     raise();
                 }
             } else {
-                let denom_u = sum_sq_u / f32(count) + (eps / m) / m;
+                let denom_u = sum_sq_u / f32(count) + div_pow2(div_pow2(eps, ps.x), ps.x);
                 if (nonfinite(denom_u) || !(denom_u > 0.0)) {
                     if (s.at == 0u) {
                         raise();
                     }
                 } else {
-                    rstd = (1.0 / sqrt(denom_u)) / m;
+                    rstd = 1.0 / sqrt(denom_u);
+                    row_scale = ps.x;
                 }
             }
         }
     }
-    return rstd;
+    return vec2<f32>(rstd, row_scale);
+}
+
+// d * rstd for a row whose rstd is rs.x / rs.y (see strided_rstd).
+fn rstd_apply(d: f32, rs: vec2<f32>) -> f32 {
+    if (rs.y == 1.0) {
+        return d * rs.x;
+    }
+    return div_pow2(d, rs.y) * rs.x;
+}
+
+// The f32 rstd: below the normal range it flushes to zero.
+fn rstd_value(rs: vec2<f32>) -> f32 {
+    if (rs.y == 1.0) {
+        return rs.x;
+    }
+    return div_pow2(rs.x, rs.y);
+}
+
+// k with 2^k >= count, so that a sum of count finite values each scaled by
+// 2^-k cannot overflow. Scaling by a power of two is exact for every value
+// whose scaled form stays normal; one that flushes is below 2^(k - 126),
+// negligible next to a sum that overflowed.
+fn sum_shift(count: u32) -> i32 {
+    return i32(32u - countLeadingZeros(max(count, 1u) - 1u));
+}
+
+// The row mean, sum(x) / count. When that f32 sum overflowed the mean is
+// formed again from sum(x * 2^-k) (see sum_shift) and scaled back, so a row
+// of large finite values whose sum passes FLT_MAX keeps its finite mean; a
+// non-finite x leaves it non-finite. Rows that did not overflow keep their
+// bits.
+fn row_mean(lane: u32, s: Seg, base: u32, stride: u32, count: u32) -> f32 {
+    let width = pw(3u);
+    var sum = 0.0;
+    if (s.live) {
+        for (var c = s.at; c < count; c = c + width) {
+            sum = sum + x0[base + c * stride];
+        }
+    }
+    var mean = seg_sum(lane, width, sum) / f32(count);
+    let over = s.live && nonfinite(mean);
+    if (any_lane(lane, s.at == 0u && over)) {
+        let k = sum_shift(count);
+        let down = ldexp(1.0, -k);
+        var scaled = 0.0;
+        if (over) {
+            for (var c = s.at; c < count; c = c + width) {
+                scaled = scaled + x0[base + c * stride] * down;
+            }
+        }
+        let mean_scaled = seg_sum(lane, width, scaled) / f32(count);
+        if (over) {
+            mean = ldexp(mean_scaled, k);
+        }
+    }
+    return mean;
 }
 
 // x0 = x, x1 = weight. y0 = y.
@@ -135,12 +210,22 @@ fn rms_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: v
     let dim = pw(1u);
     let s = seg_of(wg, nwg, lid.x);
     let base = s.row * dim;
-    let rstd = strided_rstd(lid.x, s, base, 1u, dim, 0.0, false);
+    let rs = strided_rstd(lid.x, s, base, 1u, dim, 0.0, false);
     if (!s.live) { return; }
-    for (var c = s.at; c < dim; c = c + pw(3u)) {
-        let v = x0[base + c] * rstd * x1[c];
-        report(v);
-        y0[base + c] = v;
+    // The rescaled row's loop is kept apart so the ordinary one stays a
+    // plain multiply.
+    if (rs.y == 1.0) {
+        for (var c = s.at; c < dim; c = c + pw(3u)) {
+            let v = x0[base + c] * rs.x * x1[c];
+            report(v);
+            y0[base + c] = v;
+        }
+    } else {
+        for (var c = s.at; c < dim; c = c + pw(3u)) {
+            let v = rstd_apply(x0[base + c], rs) * x1[c];
+            report(v);
+            y0[base + c] = v;
+        }
     }
 }
 
@@ -152,7 +237,7 @@ fn rms_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: v
     let width = pw(3u);
     let s = seg_of(wg, nwg, lid.x);
     let base = s.row * dim;
-    let rstd = strided_rstd(lid.x, s, base, 1u, dim, 0.0, false);
+    let rstd = rstd_value(strided_rstd(lid.x, s, base, 1u, dim, 0.0, false));
     var acc = 0.0;
     if (s.live) {
         for (var c = s.at; c < dim; c = c + width) {
@@ -185,19 +270,21 @@ fn layer_norm_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups)
     let width = pw(3u);
     let s = seg_of(wg, nwg, lid.x);
     let base = s.row * dim;
-    var sum = 0.0;
-    if (s.live) {
-        for (var c = s.at; c < dim; c = c + width) {
-            sum = sum + x0[base + c];
-        }
-    }
-    let mean = seg_sum(lid.x, width, sum) / f32(dim);
-    let rstd = strided_rstd(lid.x, s, base, 1u, dim, mean, true);
+    let mean = row_mean(lid.x, s, base, 1u, dim);
+    let rs = strided_rstd(lid.x, s, base, 1u, dim, mean, true);
     if (!s.live) { return; }
-    for (var c = s.at; c < dim; c = c + width) {
-        let v = (x0[base + c] - mean) * rstd * x1[c] + x2[c];
-        report(v);
-        y0[base + c] = v;
+    if (rs.y == 1.0) {
+        for (var c = s.at; c < dim; c = c + width) {
+            let v = (x0[base + c] - mean) * rs.x * x1[c] + x2[c];
+            report(v);
+            y0[base + c] = v;
+        }
+    } else {
+        for (var c = s.at; c < dim; c = c + width) {
+            let v = rstd_apply(x0[base + c] - mean, rs) * x1[c] + x2[c];
+            report(v);
+            y0[base + c] = v;
+        }
     }
 }
 
@@ -210,14 +297,8 @@ fn layer_norm_bwd_rows(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgr
     let width = pw(3u);
     let s = seg_of(wg, nwg, lid.x);
     let base = s.row * dim;
-    var sum = 0.0;
-    if (s.live) {
-        for (var c = s.at; c < dim; c = c + width) {
-            sum = sum + x0[base + c];
-        }
-    }
-    let mean = seg_sum(lid.x, width, sum) / f32(dim);
-    let rstd = strided_rstd(lid.x, s, base, 1u, dim, mean, true);
+    let mean = row_mean(lid.x, s, base, 1u, dim);
+    let rstd = rstd_value(strided_rstd(lid.x, s, base, 1u, dim, mean, true));
     var sum_dxhat = 0.0;
     var sum_dxhat_xhat = 0.0;
     if (s.live) {
@@ -340,10 +421,12 @@ fn l2_norm_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nw
         }
         let m = seg_max(lid.x, width, local_max);
         let ok_m = need && !nonfinite(m) && m > 0.0;
+        // As in strided_rstd: scaled by pow2_scale's power of two.
+        let ps = pow2_scale(m);
         var sq_u = 0.0;
         if (ok_m) {
             for (var c = s.at; c < dim; c = c + width) {
-                let u = x0[base + c] / m;
+                let u = x0[base + c] * ps.y;
                 sq_u = sq_u + u * u;
             }
         }
@@ -355,14 +438,14 @@ fn l2_norm_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nw
                 }
                 bad = true;
             } else {
-                let denom_u = max(sqrt(sum_sq_u), eps / m);
+                let denom_u = max(sqrt(sum_sq_u), div_pow2(eps, ps.x));
                 if (nonfinite(denom_u) || !(denom_u > 0.0)) {
                     if (s.at == 0u) {
                         raise();
                     }
                     bad = true;
                 } else {
-                    scale_m = m;
+                    scale_m = ps.x;
                     denom = denom_u;
                 }
             }
@@ -374,7 +457,7 @@ fn l2_norm_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nw
         if (bad) {
             v = 0.0;
         } else if (need) {
-            v = (x0[base + c] / scale_m) / denom;
+            v = div_pow2(x0[base + c], scale_m) / denom;
         } else {
             v = x0[base + c] / denom;
         }
@@ -423,10 +506,11 @@ fn l2_norm_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nw
         }
         let m = seg_max(lid.x, width, local_max);
         let ok_m = need && !nonfinite(m) && m > 0.0;
+        let ps = pow2_scale(m);
         var sq_u = 0.0;
         if (ok_m) {
             for (var c = s.at; c < dim; c = c + width) {
-                let u = x0[base + c] / m;
+                let u = x0[base + c] * ps.y;
                 sq_u = sq_u + u * u;
             }
         }
@@ -445,9 +529,9 @@ fn l2_norm_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nw
                     }
                     bad = true;
                 } else {
-                    scale_m = m;
+                    scale_m = ps.x;
                     norm = norm_u;
-                    clamped = norm_u <= (eps / m);
+                    clamped = norm_u <= div_pow2(eps, ps.x);
                 }
             }
         }
@@ -457,7 +541,7 @@ fn l2_norm_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nw
         for (var c = s.at; c < dim; c = c + width) {
             var y: f32;
             if (need) {
-                y = (x0[base + c] / scale_m) / norm;
+                y = div_pow2(x0[base + c], scale_m) / norm;
             } else {
                 y = x0[base + c] / norm;
             }
@@ -473,8 +557,8 @@ fn l2_norm_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nw
         } else if (clamped) {
             v = x1[base + c] / eps;
         } else if (need) {
-            let y = (x0[base + c] / scale_m) / norm;
-            v = ((x1[base + c] - y * dot) / norm) / scale_m;
+            let y = div_pow2(x0[base + c], scale_m) / norm;
+            v = div_pow2((x1[base + c] - y * dot) / norm, scale_m);
         } else {
             v = (x1[base + c] - (x0[base + c] / norm) * dot) / norm;
         }
@@ -507,13 +591,28 @@ fn bn_sum_partial(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocatio
         acc = acc + x0[(img * ch + c) * sp + s];
     }
     let sum = tree_sum(lid.x, acc);
+    // As in gn_sum_partial: the sum scaled by 2^-k, formed again from the
+    // scaled values only when this chunk's sum overflowed.
+    let down = ldexp(1.0, -sum_shift(count));
+    var sum_scaled = sum * down;
+    if (lane0_flag(lid.x, nonfinite(sum))) {
+        var acc_scaled = 0.0;
+        for (var idx = lo + lid.x; idx < hi; idx = idx + 256u) {
+            let img = idx / sp;
+            let s = idx - img * sp;
+            acc_scaled = acc_scaled + x0[(img * ch + c) * sp + s] * down;
+        }
+        sum_scaled = tree_sum(lid.x, acc_scaled);
+    }
     if (lid.x == 0u) {
         y0[c * chunks + chunk] = sum;
+        y0[(ch + c) * chunks + chunk] = sum_scaled;
     }
 }
 
 // Words: 0 channels, 1 chunks, 2 count (N*S), 3 momentum bits.
-// x0 = partials [C, chunks], x1 = running_mean [C].
+// x0 = partials [2, C, chunks] (sums, then sums scaled by 2^-k, see
+// sum_shift), x1 = running_mean [C].
 // y0 = saved_mean [C], y1 = new_running_mean [C].
 @compute @workgroup_size(256, 1, 1)
 fn bn_mean_finish(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
@@ -521,13 +620,22 @@ fn bn_mean_finish(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups)
     if (c >= pw(0u)) { return; }
     let chunks = pw(1u);
     let base = c * chunks;
+    let scaled_base = (pw(0u) + c) * chunks;
     var acc = 0.0;
     for (var k = lid.x; k < chunks; k = k + 256u) {
         acc = acc + x0[base + k];
     }
     let sum = tree_sum(lid.x, acc);
+    var mean = sum / f32(pw(2u));
+    if (lane0_flag(lid.x, nonfinite(mean))) {
+        var acc_scaled = 0.0;
+        for (var k = lid.x; k < chunks; k = k + 256u) {
+            acc_scaled = acc_scaled + x0[scaled_base + k];
+        }
+        let sum_scaled = tree_sum(lid.x, acc_scaled);
+        mean = ldexp(sum_scaled / f32(pw(2u)), sum_shift(pw(2u)));
+    }
     if (lid.x == 0u) {
-        let mean = sum / f32(pw(2u));
         let mom = pf(3u);
         let new_rm = (1.0 - mom) * x1[c] + mom * mean;
         report(mean);
@@ -564,13 +672,17 @@ fn bn_var_partial(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocatio
         report(d);
         peak = max(peak, abs(d));
     }
-    let scale = tree_max(lid.x, peak);
+    // The scale is pow2_scale's power of two at most max |d|: a zero or
+    // non-finite max passes through for bn_stats_finish to judge.
+    var scale = tree_max(lid.x, peak);
     var acc = 0.0;
     if (!nonfinite(scale) && scale > 0.0) {
+        let ps = pow2_scale(scale);
+        scale = ps.x;
         for (var idx = lo + lid.x; idx < hi; idx = idx + 256u) {
             let img = idx / sp;
             let s = idx - img * sp;
-            let d = (x0[(img * ch + c) * sp + s] - mean) / scale;
+            let d = (x0[(img * ch + c) * sp + s] - mean) * ps.y;
             acc = acc + d * d;
         }
     }
@@ -599,7 +711,7 @@ fn bn_stats_finish(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups
     var acc = 0.0;
     if (!nonfinite(M) && M > 0.0) {
         for (var k = lid.x; k < chunks; k = k + 256u) {
-            let r = x0[base + k * 2u] / M;
+            let r = div_pow2(x0[base + k * 2u], M);
             acc = acc + x0[base + k * 2u + 1u] * (r * r);
         }
     }
@@ -619,13 +731,29 @@ fn bn_stats_finish(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups
             invstd = 1.0 / sqrt(eps);
             new_rv = (1.0 - mom) * x1[c];
         } else {
-            let denom_u = total_ssq_u / nf + (eps / M) / M;
-            if (nonfinite(denom_u) || !(denom_u > 0.0)) {
-                raise();
+            // M is the largest chunk's power of two (bn_var_partial).
+            let denom_u = total_ssq_u / nf + div_pow2(div_pow2(eps, M), M);
+            if (M < 1.0 && nonfinite(denom_u) && !nonfinite(eps) && eps > 0.0) {
+                // eps / M^2 overflowed: the variance (below 16 M^2) is
+                // negligible next to eps here, so form var + eps unscaled.
+                invstd = 1.0 / sqrt(gen_rescale3(total_ssq_u / nf, M, M) + eps);
+            } else {
+                if (nonfinite(denom_u) || !(denom_u > 0.0)) {
+                    raise();
+                }
+                invstd = div_pow2(1.0 / sqrt(denom_u), M);
             }
-            invstd = (1.0 / sqrt(denom_u)) / M;
             let var_u_scaled = total_ssq_u / (nf - 1.0);
-            new_rv = (1.0 - mom) * x1[c] + ((mom * var_u_scaled) * M) * M;
+            // Fast math reassociates the products into M * M, which
+            // overflows once M reaches 2^64; from 2^63 up they are formed
+            // in the extended-range float, below it as before.
+            let rv_u = mom * var_u_scaled;
+            let rv_new = select(
+                (rv_u * M) * M,
+                gen_rescale3(rv_u, M, M),
+                bitcast<u32>(M) >= 0x5f000000u,
+            );
+            new_rv = (1.0 - mom) * x1[c] + rv_new;
         }
         report(invstd);
         report(new_rv);
@@ -760,6 +888,10 @@ fn bn_bwd_dx(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg:
 // ---- GroupNorm ([N, G, C_per_G * S]) ----
 // Each (n, g) is one contiguous row of length group_size = (C / G) * S.
 // Words: 0 ng (N*G), 1 group_size, 2 chunks. Grid: (chunks, ng, 1).
+// y0 = part [2, ng, chunks]: each chunk's sum of x, then its sum of x * 2^-k
+// with k = sum_shift(group_size) (summed again only for a chunk whose sum
+// overflowed), which gn_mean_finish uses only when the group's sum of x
+// overflowed.
 
 @compute @workgroup_size(256, 1, 1)
 fn gn_sum_partial(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
@@ -778,25 +910,50 @@ fn gn_sum_partial(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocatio
         acc = acc + x0[base + j];
     }
     let sum = tree_sum(lid.x, acc);
+    // sum * 2^-k is exact unless the sum overflowed (or the scaled sum
+    // flushes, where it is negligible next to any sum that overflowed).
+    let down = ldexp(1.0, -sum_shift(gs));
+    var sum_scaled = sum * down;
+    if (lane0_flag(lid.x, nonfinite(sum))) {
+        var acc_scaled = 0.0;
+        for (var j = lo + lid.x; j < hi; j = j + 256u) {
+            acc_scaled = acc_scaled + x0[base + j] * down;
+        }
+        sum_scaled = tree_sum(lid.x, acc_scaled);
+    }
     if (lid.x == 0u) {
         y0[row * chunks + chunk] = sum;
+        y0[(ng + row) * chunks + chunk] = sum_scaled;
     }
 }
 
-// Words: 0 ng, 1 chunks, 2 group_size. x0 = part [ng, chunks]. y0 = mean [ng].
+// Words: 0 ng, 1 chunks, 2 group_size. x0 = part [2, ng, chunks]. y0 = mean [ng].
+// A group of large finite values whose f32 sum overflows takes its mean from
+// the sums scaled by 2^-k (see sum_shift), scaled back; a non-finite x leaves
+// both sums non-finite.
 @compute @workgroup_size(256, 1, 1)
 fn gn_mean_finish(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let row = flat_group(wg, nwg);
-    if (row >= pw(0u)) { return; }
+    let ng = pw(0u);
+    if (row >= ng) { return; }
     let chunks = pw(1u);
     let base = row * chunks;
+    let scaled_base = (ng + row) * chunks;
     var acc = 0.0;
     for (var k = lid.x; k < chunks; k = k + 256u) {
         acc = acc + x0[base + k];
     }
     let sum = tree_sum(lid.x, acc);
+    var m = sum / f32(pw(2u));
+    if (lane0_flag(lid.x, nonfinite(m))) {
+        var acc_scaled = 0.0;
+        for (var k = lid.x; k < chunks; k = k + 256u) {
+            acc_scaled = acc_scaled + x0[scaled_base + k];
+        }
+        let sum_scaled = tree_sum(lid.x, acc_scaled);
+        m = ldexp(sum_scaled / f32(pw(2u)), sum_shift(pw(2u)));
+    }
     if (lid.x == 0u) {
-        let m = sum / f32(pw(2u));
         report(m);
         y0[row] = m;
     }
@@ -825,11 +982,14 @@ fn gn_var_partial(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocatio
         report(d);
         peak = max(peak, abs(d));
     }
-    let scale = tree_max(lid.x, peak);
+    // As in bn_var_partial: pow2_scale's power of two at most max |d|.
+    var scale = tree_max(lid.x, peak);
     var acc = 0.0;
     if (!nonfinite(scale) && scale > 0.0) {
+        let ps = pow2_scale(scale);
+        scale = ps.x;
         for (var j = lo + lid.x; j < hi; j = j + 256u) {
-            let d = (x0[base + j] - mean) / scale;
+            let d = (x0[base + j] - mean) * ps.y;
             acc = acc + d * d;
         }
     }
@@ -841,11 +1001,17 @@ fn gn_var_partial(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocatio
     }
 }
 
-// Words: 0 ng, 1 chunks, 2 group_size, 3 eps bits. x0 = part [ng, chunks, 2] of (scale, scaled_sum_sq). y0 = rstd [ng].
+// Words: 0 ng, 1 chunks, 2 group_size, 3 eps bits. x0 = part [ng, chunks, 2] of (scale, scaled_sum_sq).
+// y0 = rstd [3, ng]: the f32 rstd (what the backward kernels read), then the
+// (r, m) pair gn_apply scales by, rstd = r / m. m is 1 and r the rstd unless
+// the f32 rstd fell below the normal range (a group whose max |x - mean| is
+// past about 1e38), where gn_apply forms (x - mean) / m * r instead (m is a
+// power of two, so div_pow2 divides by it exactly).
 @compute @workgroup_size(256, 1, 1)
 fn gn_rstd_finish(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let row = flat_group(wg, nwg);
-    if (row >= pw(0u)) { return; }
+    let ng = pw(0u);
+    if (row >= ng) { return; }
     let chunks = pw(1u);
     let base = row * chunks * 2u;
     var peak = 0.0;
@@ -856,7 +1022,7 @@ fn gn_rstd_finish(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups)
     var acc = 0.0;
     if (!nonfinite(M) && M > 0.0) {
         for (var k = lid.x; k < chunks; k = k + 256u) {
-            let r = x0[base + k * 2u] / M;
+            let r = div_pow2(x0[base + k * 2u], M);
             acc = acc + x0[base + k * 2u + 1u] * (r * r);
         }
     }
@@ -864,6 +1030,8 @@ fn gn_rstd_finish(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups)
     if (lid.x == 0u) {
         let eps = pf(3u);
         var r = 0.0;
+        var r_apply = 0.0;
+        var m_apply = 1.0;
         if (nonfinite(M) || nonfinite(total_ssq_u)) {
             raise();
         } else if (M == 0.0) {
@@ -871,20 +1039,37 @@ fn gn_rstd_finish(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups)
                 raise();
             }
             r = 1.0 / sqrt(eps);
+            r_apply = r;
         } else {
-            let denom_u = total_ssq_u / f32(pw(2u)) + (eps / M) / M;
-            if (nonfinite(denom_u) || !(denom_u > 0.0)) {
-                raise();
+            // M is the largest chunk's power of two (gn_var_partial).
+            let denom_u = total_ssq_u / f32(pw(2u)) + div_pow2(div_pow2(eps, M), M);
+            if (M < 1.0 && nonfinite(denom_u) && !nonfinite(eps) && eps > 0.0) {
+                // eps / M^2 overflowed: the variance (below 16 M^2) is
+                // negligible next to eps here, so form var + eps unscaled.
+                r = 1.0 / sqrt(gen_rescale3(total_ssq_u / f32(pw(2u)), M, M) + eps);
+                r_apply = r;
+            } else {
+                if (nonfinite(denom_u) || !(denom_u > 0.0)) {
+                    raise();
+                }
+                let r_u = 1.0 / sqrt(denom_u);
+                r = div_pow2(r_u, M);
+                r_apply = r;
+                if ((bitcast<u32>(r) & 0x7f800000u) == 0u) {
+                    r_apply = r_u;
+                    m_apply = M;
+                }
             }
-            r = (1.0 / sqrt(denom_u)) / M;
         }
         report(r);
         y0[row] = r;
+        y0[ng + row] = r_apply;
+        y0[2u * ng + row] = m_apply;
     }
 }
 
-// Words: 0 total, 1 channels, 2 spatial, 3 group_size.
-// x0 = x, x1 = mean [ng], x2 = rstd [ng], x3 = weight [C], x4 = bias [C]. y0 = y.
+// Words: 0 total, 1 channels, 2 spatial, 3 group_size, 4 ng.
+// x0 = x, x1 = mean [ng], x2 = rstd [3, ng] (see gn_rstd_finish), x3 = weight [C], x4 = bias [C]. y0 = y.
 @compute @workgroup_size(256, 1, 1)
 fn gn_apply(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let i = flat_group(wg, nwg) * 256u + lid.x;
@@ -892,9 +1077,21 @@ fn gn_apply(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: 
     let ch = pw(1u);
     let sp = pw(2u);
     let gs = pw(3u);
+    let ng = pw(4u);
     let c = (i / sp) % ch;
     let row = i / gs;
-    let v = (x0[i] - x1[row]) * x2[row] * x3[c] + x4[c];
+    let d = x0[i] - x1[row];
+    // The f32 rstd is zero only where gn_rstd_finish stored a rescaled
+    // (r, m) pair (or where it faulted, with m = 1 and r = 0), so the
+    // ordinary group reads nothing beyond it.
+    let r = x2[row];
+    var xhat: f32;
+    if (r != 0.0) {
+        xhat = d * r;
+    } else {
+        xhat = div_pow2(d, x2[2u * ng + row]) * x2[ng + row];
+    }
+    let v = xhat * x3[c] + x4[c];
     report(v);
     y0[i] = v;
 }
@@ -1060,20 +1257,23 @@ fn cln_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: v
     let img = s.row / sp;
     let pos = s.row - img * sp;
     let img_base = img * ch * sp + pos;
-    var sum = 0.0;
-    if (s.live) {
-        for (var c = s.at; c < ch; c = c + width) {
-            sum = sum + x0[img_base + c * sp];
-        }
-    }
-    let mean = seg_sum(lid.x, width, sum) / f32(ch);
-    let rstd = strided_rstd(lid.x, s, img_base, sp, ch, mean, true);
+    let mean = row_mean(lid.x, s, img_base, sp, ch);
+    let rs = strided_rstd(lid.x, s, img_base, sp, ch, mean, true);
     if (!s.live) { return; }
-    for (var c = s.at; c < ch; c = c + width) {
-        let off = img_base + c * sp;
-        let v = (x0[off] - mean) * rstd * x1[c] + x2[c];
-        report(v);
-        y0[off] = v;
+    if (rs.y == 1.0) {
+        for (var c = s.at; c < ch; c = c + width) {
+            let off = img_base + c * sp;
+            let v = (x0[off] - mean) * rs.x * x1[c] + x2[c];
+            report(v);
+            y0[off] = v;
+        }
+    } else {
+        for (var c = s.at; c < ch; c = c + width) {
+            let off = img_base + c * sp;
+            let v = rstd_apply(x0[off] - mean, rs) * x1[c] + x2[c];
+            report(v);
+            y0[off] = v;
+        }
     }
 }
 
@@ -1090,14 +1290,8 @@ fn cln_bwd_pos(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nw
     let img = s.row / sp;
     let pos = s.row - img * sp;
     let img_base = img * ch * sp + pos;
-    var sum = 0.0;
-    if (s.live) {
-        for (var c = s.at; c < ch; c = c + width) {
-            sum = sum + x0[img_base + c * sp];
-        }
-    }
-    let mean = seg_sum(lid.x, width, sum) / f32(ch);
-    let rstd = strided_rstd(lid.x, s, img_base, sp, ch, mean, true);
+    let mean = row_mean(lid.x, s, img_base, sp, ch);
+    let rstd = rstd_value(strided_rstd(lid.x, s, img_base, sp, ch, mean, true));
     var sum_dxhat = 0.0;
     var sum_dxhat_xhat = 0.0;
     if (s.live) {

@@ -82,7 +82,7 @@ $$\alpha(s) = \alpha_0 \cdot \left(0.1 + 0.9 \cdot \frac{1 + \cos(\pi \cdot \min
 
 ## Execution Substrates & Precision Lanes
 
-[`ClusterDevice`](src/lib.rs) never falls back silently across devices or features (`OjasError::Unsupported` when `ClusterDevice::Metal` is requested without macOS + `metal` or without a Metal 4 GPU):
+[`ClusterDevice`](src/lib.rs) never falls back silently across devices or features. `ClusterDevice::Metal` opens only through the `ClusterEngineProvider` registered for `ClusterProviderKind::Metal` in [`provider`](src/provider.rs) (`ojas-cluster-metal` in tessl registers one): with none registered it returns `OjasError::Unsupported { op: "emeans" }` on every platform, and a registered provider without a Metal 4 GPU returns its own refusal:
 
 | Substrate | Variant | Assignment Math | Accumulation & Closing Stats | Determinism Profile |
 | :--- | :--- | :--- | :--- | :--- |

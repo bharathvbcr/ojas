@@ -11,6 +11,8 @@
 #   7. CHANGELOG.md has a matching `## [X.Y.Z]` section with non-empty body,
 #      a `[X.Y.Z]:` footer link, and no draft/merge-block markers such as
 #      `DO-NOT-MERGE-BEFORE-AB:`.
+#   8. MIGRATION.md (when present) breaking-change PR entries all appear in
+#      CHANGELOG.md.
 #
 # Also supports `--extract-changelog <version>` to print the trimmed body of
 # `## [<version>]` from CHANGELOG.md for GitHub Release notes.
@@ -193,6 +195,28 @@ if not sec_match or not sec_match.group(1).strip():
 
 if not re.search(rf"^\[{re.escape(version)}\]:\s+\S+", changelog_text, re.M):
     sys.exit(f"error: CHANGELOG.md missing footer link '[{version}]: ...'")
+
+# 8. MIGRATION.md -> CHANGELOG.md PR-parity gate.
+migration_path = root / "MIGRATION.md"
+if migration_path.is_file():
+    migration_text = migration_path.read_text(encoding="utf-8")
+    migration_prs = []
+    seen_prs = set()
+    for heading in re.findall(r"^##\s+(.+)$", migration_text, re.M):
+        for pr in re.findall(r"\bPR\s+`?#(\d+)`?", heading):
+            if pr not in seen_prs:
+                seen_prs.add(pr)
+                migration_prs.append(pr)
+    missing_prs = [
+        f"#{pr}"
+        for pr in migration_prs
+        if not re.search(rf"(?<!\d)#{re.escape(pr)}(?!\d)", changelog_text)
+    ]
+    if missing_prs:
+        sys.exit(
+            "error: CHANGELOG.md is missing breaking-change PR entries documented in MIGRATION.md: "
+            + ", ".join(missing_prs)
+        )
 
 print(f"release-ready: ojas {version} ({len(member_names)} workspace crates)")
 PY

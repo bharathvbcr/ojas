@@ -45,6 +45,8 @@ mod limits;
 mod op_registry;
 mod paged_kv;
 mod quant;
+// The typed provider registry extension points are built on (`ojas_core::registry::...`).
+pub mod registry;
 mod rng;
 mod rope;
 pub mod schedule;

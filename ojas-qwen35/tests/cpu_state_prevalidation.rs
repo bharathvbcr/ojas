@@ -14,8 +14,7 @@ use ojas_qwen35::{
 
 fn tiny() -> Qwen35TextConfig {
     Qwen35TextConfig::from_file(
-        &Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../extensions/tessl/tests/fixtures/qwen35_train/config.json"),
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/qwen35_train/config.json"),
     )
     .unwrap()
 }

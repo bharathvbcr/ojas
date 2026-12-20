@@ -31,8 +31,8 @@ use ojas_train::schedule::LrSchedule;
 use ojas_train::step::ParamSpec;
 use ojas_train::trainer::{
     BatchCounts, CheckpointPolicy, ConsumedBatch, EpochLink, EpochSource, Hooks, HostParams,
-    MicroBatchPlan, MicroLoss, NonFinitePolicy, Objective, ResumeState, SequenceWork, TrainConfig,
-    TrainError, Trainer, MAX_TRAINER_JSON_BYTES,
+    MicroBatchPlan, MicroLoss, Objective, ResumeState, SequenceWork, TrainConfig, TrainError,
+    Trainer, MAX_TRAINER_JSON_BYTES,
 };
 
 // ---------------------------------------------------------------- the run that writes a checkpoint
@@ -157,26 +157,13 @@ fn scratch(tag: &str) -> PathBuf {
 
 fn cfg(dir: PathBuf) -> TrainConfig {
     let schedule = LrSchedule::new(1e-2, 4, 1, 1e-3).unwrap();
-    TrainConfig {
+    TrainConfig::new(
         schedule,
-        cap: WallClockCap::new(3600.0).unwrap(),
-        grad_accum: 1,
-        optimizer: OptimizerRecipe {
-            lr: schedule.peak_lr(),
-            beta2: 0.999,
-            lower_layers: None,
-            matrix_lr: None,
-        },
-        max_grad_norm: 1.0,
-        epoch: 0,
-        epochs: 1,
-        seed: 7,
-        checkpoint: Some(CheckpointPolicy { dir, every: 2 }),
-        eta: None,
-        on_nonfinite: NonFinitePolicy::Abort,
-        tokenizer_hash: [0u8; 32],
-        git_sha: [0u8; 20],
-    }
+        OptimizerRecipe::adamw(schedule.peak_lr()).with_beta2(0.999),
+        WallClockCap::new(3600.0).unwrap(),
+    )
+    .with_seed(7)
+    .with_checkpoint(Some(CheckpointPolicy { dir, every: 2 }))
 }
 
 /// Two of the schedule's four steps, one checkpoint at step 2; returns that directory.

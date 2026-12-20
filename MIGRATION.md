@@ -3,6 +3,51 @@
 This guide documents breaking API changes across the `ojas` workspace and how
 to migrate downstream callers.
 
+## Strict one-way dependency graph (`gusset <- ojas <- tessl`): Metal crates moved to `tessl`
+
+### What changed
+
+1. **Workspace decoupling (`Cargo.toml`, `ojas/Cargo.toml`):** Removed
+   `extensions/tessl`, `extensions/tessl/numcheck`, and `ojas-metal` from the
+   `ojas` workspace, and removed the optional `metal` feature from `ojas-ml`.
+   The `ojas` workspace no longer depends on `tessl`, eliminating the
+   `links = "tessl"` Cargo collision when building `tessl` against `ojas`.
+2. **Host-neutral `ojas-cluster` and `ojas-qwen35`:** Removed the `tessl`
+   dependency and `metal` feature from `ojas-cluster` and `ojas-qwen35`. Host
+   CPU logic and public Rust APIs (`ojas_cluster::*`, `ojas_qwen35::*`,
+   including `Qwen35Error::Tessl`) remain in `ojas`.
+3. **Metal acceleration lives in `bharathvbcr/tessl`:** `ojas-metal`,
+   `ojas-cluster-metal`, and `ojas-qwen35-metal` live in
+   `github.com/bharathvbcr/tessl` and depend one-way on `ojas` crates.
+
+### How to migrate (macOS researchers)
+
+If you previously enabled Metal acceleration via `ojas-ml` with `--features metal`:
+
+```toml
+# Before
+[dependencies]
+ojas-ml = { version = "0.1", features = ["metal"] }
+```
+
+Depend on `ojas-metal` (and `ojas-cluster-metal` / `ojas-qwen35-metal` as
+needed) from `bharathvbcr/tessl` alongside `ojas-ml`:
+
+```toml
+# After
+[dependencies]
+ojas-ml = "0.1"
+ojas-metal = { git = "https://github.com/bharathvbcr/tessl.git" }
+```
+
+And replace `ojas_ml::metal::MetalBackend` imports with
+`ojas_metal::MetalBackend` (and `ojas_cluster::*` Metal runs with
+`ojas_cluster_metal`, `ojas_qwen35::*` Metal runs with `ojas_qwen35_metal`).
+For local co-development across sibling checkouts of `ojas` and `tessl`, copy
+`tessl/.cargo/config.local.toml.example` to `tessl/.cargo/config.local.toml`
+and configure `[patch."https://github.com/bharathvbcr/ojas.git"]` to point to
+your local `../ojas` checkout.
+
 ## Checkpoint v3 and mandatory `shard_digest` (PR `#307`)
 
 ### What changed

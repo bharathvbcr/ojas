@@ -100,6 +100,51 @@ sh docs/brand/render.sh
 5. **Metadata & OpenGraph:**
    All canonical references, twitter cards, and search engine definitions in `site/index.html` resolve to `https://ojas.vbcr.dev/` with alternate link rel pointing to `https://bharath.vbcr.dev/ojas`.
 
+### GitHub Pages and DNS Cutover Runbook
+
+Use this one-time owner runbook to cut `ojas.vbcr.dev` over from Firebase Hosting (`bharath-vbcr.web.app`, currently resolving to `199.36.158.100`) to GitHub Pages without disrupting the personal portfolio at `https://bharath.vbcr.dev/` or `https://bharath.vbcr.dev/ojas`.
+
+> [!IMPORTANT]
+> Automated workflows and coding tasks must never mutate live DNS records, GitHub repository settings, or Firebase Hosting domains directly. Complete these steps manually as the repository and domain owner.
+
+#### 1. Enable GitHub Pages on `bharathvbcr/ojas`
+1. Open **Repository Settings -> Pages** (`https://github.com/bharathvbcr/ojas/settings/pages`).
+2. Under **Build and deployment -> Source**, select **GitHub Actions** (sets `build_type=workflow` so `actions/configure-pages` and `actions/deploy-pages` succeed).
+3. Under **Custom domain**, enter `ojas.vbcr.dev` and save. This must match [`site/CNAME`](../site/CNAME), [`site/robots.txt`](../site/robots.txt), and `siteURL` in [`scripts/sitegen/main.go`](../scripts/sitegen/main.go).
+
+#### 2. Detach `ojas.vbcr.dev` from Firebase Hosting (keep `bharath.vbcr.dev` intact)
+1. Open the Firebase Console for project hosting `bharath-vbcr.web.app` (**Hosting -> Custom domains**).
+2. Remove **only** the `ojas.vbcr.dev` custom domain binding.
+3. **Do not** modify or remove `bharath.vbcr.dev`; keep `bharath.vbcr.dev` and `bharath.vbcr.dev/ojas` routed on Firebase Hosting so the personal portfolio remains unaffected.
+
+#### 3. Point DNS for `ojas.vbcr.dev` to GitHub Pages
+1. In your DNS provider for the `vbcr.dev` zone, remove any existing `A` / `AAAA` records for `ojas.vbcr.dev` pointing to Firebase Hosting (`199.36.158.100`).
+2. Create or update the `CNAME` record:
+   ```zone
+   ojas.vbcr.dev.    300    IN    CNAME    bharathvbcr.github.io.
+   ```
+3. Confirm DNS propagation before enabling HTTPS:
+   ```bash
+   dig +short CNAME ojas.vbcr.dev
+   # Expected: bharathvbcr.github.io.
+   ```
+
+#### 4. Enable HTTPS and Verify Live Deployment
+1. Return to **Settings -> Pages** on `bharathvbcr/ojas`. Once GitHub verifies DNS and finishes provisioning the TLS certificate, check **Enforce HTTPS**.
+2. Trigger [`.github/workflows/deploy-pages.yml`](../.github/workflows/deploy-pages.yml) manually via **Actions -> Deploy ojas Documentation to vbcr.dev -> Run workflow** (`workflow_dispatch`) on `main`, and confirm all jobs (`check` and `deploy`, including the post-deploy live verification step) pass.
+3. Optionally run the standalone smoke check locally:
+   ```bash
+   ./scripts/check_live_docs.sh --base-url https://ojas.vbcr.dev
+   ```
+4. Confirm `https://bharath.vbcr.dev/` and `https://bharath.vbcr.dev/ojas` still serve the personal portfolio as expected.
+
+#### 5. Rollback Procedure
+If DNS propagation, TLS issuance, or Pages routing encounters an issue and you need to temporarily restore the previous Firebase Hosting routing:
+1. In your DNS provider for `vbcr.dev`, replace the `ojas.vbcr.dev` `CNAME` (`bharathvbcr.github.io.`) with the prior Firebase Hosting `A` record (`199.36.158.100`).
+2. Re-attach `ojas.vbcr.dev` as a custom domain on `bharath-vbcr.web.app` in Firebase Hosting if it was already detached.
+3. Clear the **Custom domain** field in `bharathvbcr/ojas` **Settings -> Pages** if you are pausing the cutover (note: `deploy-pages.yml` will intentionally fail its custom-domain check until `ojas.vbcr.dev` is reconfigured).
+4. Verify `dig +short A ojas.vbcr.dev` returns `199.36.158.100` and `https://bharath.vbcr.dev/` remains healthy.
+
 ---
 
 ## 4. Interactive Features

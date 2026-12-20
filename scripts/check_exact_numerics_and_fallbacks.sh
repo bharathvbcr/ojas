@@ -167,38 +167,7 @@ check_onednn_exact_guard() {
 
 check_onednn_exact_guard || status=1
 
-# 2. Check ojas-metal/src/backend.rs for silent self.download( host-CPU fallbacks.
-check_metal_no_download_fallback() {
-  local file="ojas-metal/src/backend.rs"
-  if [ ! -f "$file" ]; then
-    echo "check_exact_numerics_and_fallbacks: missing file $file" >&2
-    return 1
-  fi
-  awk -v file="$file" '
-    BEGIN {
-      in_tests = 0
-      violations = 0
-    }
-    {
-      code = $0
-      sub(/\/\/.*/, "", code)
-      if (code ~ /^[[:space:]]*#\[cfg\(test\)\]/) {
-        in_tests = 1
-      }
-      if (!in_tests && code ~ /self\.download[[:space:]]*\(/) {
-        printf "check_exact_numerics_and_fallbacks: %s:%d: forbidden self.download() host-CPU fallback in Metal backend\n", file, NR > "/dev/stderr"
-        violations++
-      }
-    }
-    END {
-      if (violations > 0) exit 1
-    }
-  ' "$file"
-}
-
-check_metal_no_download_fallback || status=1
-
-# 3. Check every AutocastClass::Reduction op in ojas-core/src/autocast.rs calls ensure_f32.
+# 2. Check every AutocastClass::Reduction op in ojas-core/src/autocast.rs calls ensure_f32.
 check_autocast_reductions() {
   local file="ojas-core/src/autocast.rs"
   if [ ! -f "$file" ]; then

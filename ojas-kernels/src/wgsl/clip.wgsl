@@ -9,11 +9,14 @@
 // across the workgroup) and reads its chunk once; a workgroup whose chunk is
 // at or past the chunk end is a spare one of a folded grid and does nothing.
 //
-// The norm is amax * sqrt(sum((g / amax)^2)), so the f32 sum of squares
-// cannot overflow while the norm is finite: each chunk keeps its own max m
-// and its sum of (g / m)^2, and the finish rescales every chunk to the
-// global max. `status` is four words per call: 0 norm bits, 1 non-finite
-// flag, 2 amax bits.
+// The norm is p * sqrt(sum((g / p)^2)) for a chunk scale p, so the f32 sum
+// of squares cannot overflow while the norm is finite: each chunk keeps its
+// own p and its sum of (g / p)^2, and the finish rescales every chunk to the
+// largest p. p is the chunk's max |g| below 2^126, divided by with the
+// target's `/` as before; from 2^126 up it is 2^126 (pow2_scale) and the
+// division is exact on the exponent. There fast math's `g * (1 / max)` was
+// zero, and turned a norm past FLT_MAX into a reported 0. `status` is four
+// words per call: 0 norm bits, 1 non-finite flag, 2 the largest p's bits.
 
 const CHUNK: u32 = 4096u;
 const PER: u32 = 16u; // CHUNK / 256
@@ -50,8 +53,8 @@ fn slot_of(c: u32) -> u32 {
     return s;
 }
 
-// part[c] = (max |g|, sum (g / max)^2) of chunk c. A non-finite element sets
-// status[1] and is left out of both.
+// part[c] = (p, sum (g / p)^2) of chunk c, p its max |g| (2^126 from 2^126
+// up). A non-finite element sets status[1] and is left out of both.
 @compute @workgroup_size(256, 1, 1)
 fn norm_partial(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let c = pw(2u) + flat_group(wg, nwg);
@@ -86,8 +89,20 @@ fn norm_partial(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) n
         atomicOr(&status[1], 1u);
     }
     let m = tree_max(lid.x, peak);
+    // Below 2^126 the chunk keeps its max as the scale and the target's
+    // divide (its bits are what Muon's normalization was tuned against);
+    // from 2^126 up, where 1 / m leaves the normal range, the scale is
+    // pow2_scale's 2^126 and the division is its exact reciprocal.
+    var p = m;
     var acc = 0.0;
-    if (m > 0.0) {
+    if (bitcast<u32>(m) >= 0x7e800000u) {
+        let ps = pow2_scale(m);
+        p = ps.x;
+        for (var j = 0u; j < PER; j = j + 1u) {
+            let r = v[j] * ps.y;
+            acc = acc + r * r;
+        }
+    } else if (m > 0.0) {
         for (var j = 0u; j < PER; j = j + 1u) {
             let r = v[j] / m;
             acc = acc + r * r;
@@ -95,12 +110,12 @@ fn norm_partial(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) n
     }
     let total = tree_sum(lid.x, acc);
     if (lid.x == 0u) {
-        part[c] = vec2<f32>(m, total);
+        part[c] = vec2<f32>(p, total);
     }
 }
 
-// Words: 0 chunk count. One workgroup: the global max, then every chunk's
-// sum rescaled to it. status[0] = norm bits, status[2] = amax bits.
+// Words: 0 chunk count. One workgroup: the largest p, then every chunk's sum
+// rescaled to it. status[0] = norm bits, status[2] = big's bits.
 @compute @workgroup_size(256, 1, 1)
 fn norm_finish(@builtin(local_invocation_id) lid: vec3<u32>) {
     let count = pw(0u);
@@ -110,7 +125,13 @@ fn norm_finish(@builtin(local_invocation_id) lid: vec3<u32>) {
     }
     let big = tree_max(lid.x, peak);
     var acc = 0.0;
-    if (big > 0.0) {
+    if (bitcast<u32>(big) >= 0x7e800000u) {
+        // big is 2^126 (norm_partial), so div_pow2 divides by it exactly.
+        for (var i = lid.x; i < count; i = i + 256u) {
+            let r = div_pow2(part[i].x, big);
+            acc = acc + part[i].y * (r * r);
+        }
+    } else if (big > 0.0) {
         for (var i = lid.x; i < count; i = i + 256u) {
             let r = part[i].x / big;
             acc = acc + part[i].y * (r * r);

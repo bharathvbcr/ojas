@@ -307,9 +307,9 @@ impl DenseCausalLm {
         budget: &Budget,
     ) -> Result<(), OjasError> {
         const OP: &str = "DenseCausalLm::load_hf_weights";
-        let view = CheckpointView::open(path).map_err(|e| OjasError::Backend {
-            id: backend.id(),
-            detail: format!("{OP} {}: {e}", path.display()),
+        let view = CheckpointView::open(path).map_err(|e| OjasError::Io {
+            op: OP,
+            detail: format!("{}: {e}", path.display()),
         })?;
 
         // 1. Pre-flight fail-closed validation of all tensor names, shapes, and dtypes.
@@ -566,9 +566,9 @@ fn read_checkpoint_tensor<B: Backend>(
                 Tensor::from_le_reader(expected_shape, DType::F32, budget, |offset, chunk| {
                     shard
                         .read_into(name, offset, chunk)
-                        .map_err(|e| OjasError::Backend {
-                            id: backend.id(),
-                            detail: format!("{op} '{name}': {e}"),
+                        .map_err(|e| OjasError::Io {
+                            op,
+                            detail: format!("'{name}': {e}"),
                         })
                 })?;
             if !tensor.f32_slice()?.iter().all(|v| v.is_finite()) {
@@ -592,13 +592,10 @@ fn read_checkpoint_tensor<B: Backend>(
                     detail: format!("tensor '{name}' staging size overflows u64"),
                 })?;
             let _staging = budget.try_reserve(staging_bytes)?;
-            let (_shape, values) =
-                shard
-                    .read_f32_widened(name)
-                    .map_err(|e| OjasError::Backend {
-                        id: backend.id(),
-                        detail: format!("{op} '{name}': {e}"),
-                    })?;
+            let (_shape, values) = shard.read_f32_widened(name).map_err(|e| OjasError::Io {
+                op,
+                detail: format!("'{name}': {e}"),
+            })?;
             if !values.iter().all(|v| v.is_finite()) {
                 return Err(OjasError::NonFinite { op });
             }

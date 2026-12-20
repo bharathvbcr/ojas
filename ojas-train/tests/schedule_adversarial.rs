@@ -19,7 +19,7 @@ use ojas_train::schedule::{
 };
 use ojas_train::trainer::{
     BatchCounts, CheckpointPolicy, ConsumedBatch, Hooks, HostParams, MicroBatchPlan, MicroLoss,
-    NonFinitePolicy, Objective, ResumeState, SequenceWork, TrainConfig, TrainError, Trainer,
+    Objective, ResumeState, SequenceWork, TrainConfig, TrainError, Trainer,
 };
 
 // ---------------------------------------------------------------- helpers
@@ -774,26 +774,13 @@ fn scratch(tag: &str) -> PathBuf {
 }
 
 fn cfg(schedule: LrSchedule, dir: PathBuf) -> TrainConfig {
-    TrainConfig {
+    TrainConfig::new(
         schedule,
-        cap: WallClockCap::new(3600.0).unwrap(),
-        grad_accum: 1,
-        optimizer: OptimizerRecipe {
-            lr: schedule.peak_lr(),
-            beta2: 0.999,
-            lower_layers: None,
-            matrix_lr: None,
-        },
-        max_grad_norm: 1.0,
-        epoch: 0,
-        epochs: 1,
-        seed: 7,
-        checkpoint: Some(CheckpointPolicy { dir, every: 2 }),
-        eta: None,
-        on_nonfinite: NonFinitePolicy::Abort,
-        tokenizer_hash: [0u8; 32],
-        git_sha: [0u8; 20],
-    }
+        OptimizerRecipe::adamw(schedule.peak_lr()).with_beta2(0.999),
+        WallClockCap::new(3600.0).unwrap(),
+    )
+    .with_seed(7)
+    .with_checkpoint(Some(CheckpointPolicy { dir, every: 2 }))
 }
 
 /// Run 2 of the schedule's 4 steps and return the checkpoint directory.
