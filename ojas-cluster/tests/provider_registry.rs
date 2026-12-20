@@ -225,18 +225,18 @@ fn data(n: usize, d: usize, budget: &Budget) -> Tensor {
     Tensor::from_f32(&v, &[n, d], budget).unwrap()
 }
 
+/// The exact refusal `EmeansEngine::new` gives `ClusterDevice::Metal` with no
+/// provider registered.
+const UNREGISTERED_DETAIL: &str = "ClusterDevice::Metal has no registered provider; link \
+                                   ojas-cluster-metal (tessl) and call its register()";
+
 fn assert_unregistered_refusal(res: Result<impl std::fmt::Debug, OjasError>, ctx: &str) {
     match res {
         Err(OjasError::Unsupported {
             op: "emeans",
             detail,
         }) => {
-            assert!(
-                detail.contains("no registered provider")
-                    && detail.contains("ojas-cluster-metal")
-                    && detail.contains("register()"),
-                "{ctx}: refusal detail does not name the missing provider: {detail}"
-            );
+            assert_eq!(detail, UNREGISTERED_DETAIL, "{ctx}: refusal detail");
         }
         other => panic!("{ctx}: expected Unsupported {{ op: \"emeans\" }}, got {other:?}"),
     }
@@ -417,18 +417,4 @@ fn a_duplicate_registration_errors_and_keeps_the_first_provider() {
         "dropping the guard unregisters"
     );
     assert!(unregister_cluster_engine_provider(ClusterProviderKind::Metal).is_none());
-}
-
-#[test]
-fn the_provider_kind_of_each_device() {
-    assert_eq!(
-        ClusterProviderKind::for_device(&ClusterDevice::Metal {
-            precision: MetalPrecision::Bf16
-        }),
-        Some(ClusterProviderKind::Metal)
-    );
-    assert_eq!(
-        ClusterProviderKind::for_device(&ClusterDevice::default()),
-        None
-    );
 }

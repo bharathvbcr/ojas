@@ -32,17 +32,6 @@ pub enum ClusterProviderKind {
     Metal,
 }
 
-impl ClusterProviderKind {
-    /// The provider kind that serves `device`, or `None` for a device
-    /// `ojas-cluster` computes on itself ([`ClusterDevice::Cpu`]).
-    pub fn for_device(device: &ClusterDevice) -> Option<Self> {
-        match device {
-            ClusterDevice::Cpu { .. } => None,
-            ClusterDevice::Metal { .. } => Some(Self::Metal),
-        }
-    }
-}
-
 /// Opens clustering engines on one device family.
 pub trait ClusterEngineProvider: Send + Sync {
     /// Open an engine on `device`, charging its runtime and scratch to
