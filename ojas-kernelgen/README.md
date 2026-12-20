@@ -13,6 +13,7 @@
 - **`specs.rs`**: Declarative op specifications covering the 20 shared math, dropout, and regression loss kernels (`sub`, `div`, `pow`, `sqrt`, `exp`, `log`, `dropout`, `mse_loss`, `l1_loss`, `huber_loss` forward and backward) plus 18 additional activation, broadcast, reduction, and softmax kernels.
 - **`emit_wgsl.rs`**, **`emit_msl.rs`**, **`emit_cuda.rs`**, **`emit_rust.rs`**: Deterministic target emitters adhering to each backend's buffer layout, workgroup geometry, and deferred non-finite fault-reporting contract.
 - **`generated_host.rs`**: Committed Rust host mirrors verified against `CpuBackend` in unit tests.
+- **`ftz.rs`**: The one subnormal-flush helper (`gen_flush_subnormal`) shared by the WGSL and MSL emitters. Those two targets back `SubnormalMode::FlushToZero` backends, in both numerics modes, so every `f32` the generated kernels load from or store to a device buffer goes through it: a subnormal becomes the zero of its sign, taken from the bits. Arithmetic between those loads and stores is left to the hardware's own flush. CUDA and the Rust host mirrors preserve subnormals and do not use it.
 
 ## Usage
 

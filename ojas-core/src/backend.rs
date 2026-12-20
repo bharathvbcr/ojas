@@ -119,11 +119,12 @@ pub enum SubnormalMode {
     /// property that cannot be disabled by compiler flags, and portable WGSL
     /// (`WgpuBackend`), where the shading language permits FTZ.
     ///
-    /// The kernelgen-generated MSL and WGSL ops do not rely on the hardware
-    /// for this: they flush every `f32` they load from or store to a device
-    /// buffer to the zero of the same sign explicitly, in both numerics
-    /// modes, so they flush the same way on an adapter that would keep
-    /// subnormals.
+    /// For their inputs and outputs, the kernelgen-generated MSL and WGSL ops
+    /// do not rely on the hardware for this. In both numerics modes they
+    /// flush every `f32` they load from or store to a device buffer to the
+    /// zero of the same sign explicitly, so an adapter that would keep
+    /// subnormals still sees flushed operands and results. Arithmetic
+    /// between the load and the store is left to the hardware.
     #[default]
     FlushToZero,
 }

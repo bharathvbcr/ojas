@@ -199,6 +199,8 @@
 </li>
 <li><strong><code>generated_host.rs</code></strong>: Committed Rust host mirrors verified against <code>CpuBackend</code> in unit tests.
 </li>
+<li><strong><code>ftz.rs</code></strong>: The one subnormal-flush helper (<code>gen_flush_subnormal</code>) shared by the WGSL and MSL emitters. Those two targets back <code>SubnormalMode::FlushToZero</code> backends, in both numerics modes, so every <code>f32</code> the generated kernels load from or store to a device buffer goes through it: a subnormal becomes the zero of its sign, taken from the bits. Arithmetic between those loads and stores is left to the hardware&#39;s own flush. CUDA and the Rust host mirrors preserve subnormals and do not use it.
+</li>
 </ul>
 <h2 id="usage">Usage <a class="anchor" href="#usage" aria-label="Link to this section">#</a></h2>
 <p>Verify committed generated artifacts match the IR with zero drift:</p>
