@@ -33,12 +33,12 @@
 //! WGSL has no precise divide, so the WGSL emitter writes every `f32`
 //! division (`BinaryOp::Div`) as `gen_quot`, and the hand-written norm and
 //! clip kernels divide by their scales through it too. The WGSL `gen_quot`
-//! therefore settles IEEE's special cases from the bits before dividing:
-//! NaN in, `0 / 0` and `inf / inf` give NaN; `x / 0` and `inf / x` give the
-//! signed infinity; `x / inf` and `0 / x` give the signed zero. An input whose
-//! exponent field is zero is a zero (FTZ), so a subnormal divisor divides as
-//! zero. MSL keeps `precise::divide` for `BinaryOp::Div` and its `gen_quot`
-//! text is unchanged.
+//! divides with the target's own `/` unless |b| is in [2^126, 2^128), the
+//! only finite divisors whose reciprocal leaves the normal range; those take
+//! the mantissa divide above. A lean form that always took the mantissa
+//! divide, and a branch-free `select` of the two, both measured slower at
+//! 2^20 elements than this branch. MSL keeps `precise::divide` for
+//! `BinaryOp::Div` and its `gen_quot` text is unchanged.
 //!
 //! [`rescale_fns`] is the only place either emitter gets the helpers' text
 //! from.
@@ -80,33 +80,20 @@ pub(crate) fn rescale_fns(lang: Lang) -> String {
         ),
     };
     // WGSL's `gen_quot` is every generated f32 division (the emitter's
-    // `BinaryOp::Div`) and the hand-written norm and clip kernels' too, so it
-    // settles the IEEE special cases from the bits: fast math may assume no
-    // inf or NaN reaches a float operation, so `a / b` cannot be trusted to.
-    // An input with a zero exponent field is a zero (FTZ). MSL divides with
-    // `precise::divide` and never calls its `gen_quot`, whose text stays as
-    // tessl pins it.
+    // `BinaryOp::Div`) and the hand-written norm and clip kernels' too. It
+    // keeps the target's own `a / b` wherever `1 / b` is representable: |b|
+    // below 2^126 (biased exponent under 253, zero and FTZ subnormals
+    // included, whose reciprocal is the infinity IEEE gives) and a non-finite
+    // `b`. Only |b| in [2^126, 2^128) takes the extended-range divide, so a
+    // division that worked before costs one compare more and keeps its bits.
+    // The guard reads the exponent bits, which no fast-math rewrite folds.
+    // MSL divides with `precise::divide` and never calls its `gen_quot`, whose
+    // text stays as tessl pins it.
     let quot_body = match lang {
         Lang::Msl => "return gen_wide_to_f32(gen_wide_div(gen_wide_from_f32(a), gen_wide_from_f32(b)));\n",
-        Lang::Wgsl => "let ua = bitcast<u32>(a);\n\
-                       let ub = bitcast<u32>(b);\n\
-                       let sign = (ua ^ ub) & 0x80000000u;\n\
-                       let ea = ua & 0x7f800000u;\n\
-                       let eb = ub & 0x7f800000u;\n\
-                       let a_inf = ea == 0x7f800000u;\n\
-                       let b_inf = eb == 0x7f800000u;\n\
-                       let a_nan = a_inf && (ua & 0x007fffffu) != 0u;\n\
-                       let b_nan = b_inf && (ub & 0x007fffffu) != 0u;\n\
-                       let a_zero = ea == 0u;\n\
-                       let b_zero = eb == 0u;\n\
-                       if (a_nan || b_nan || (a_inf && b_inf) || (a_zero && b_zero)) {\n\
-                       return bitcast<f32>(0x7fc00000u);\n\
-                       }\n\
-                       if (a_inf || b_zero) {\n\
-                       return bitcast<f32>(sign | 0x7f800000u);\n\
-                       }\n\
-                       if (b_inf || a_zero) {\n\
-                       return bitcast<f32>(sign);\n\
+        Lang::Wgsl => "let eb = bitcast<u32>(b) & 0x7f800000u;\n\
+                       if (eb < 0x7e800000u || eb == 0x7f800000u) {\n\
+                       return a / b;\n\
                        }\n\
                        return gen_wide_to_f32(gen_wide_div(gen_wide_from_f32(a), gen_wide_from_f32(b)));\n",
     };

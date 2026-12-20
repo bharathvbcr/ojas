@@ -19,7 +19,7 @@ use ojas_cpu::CpuBackend;
 use ojas_wgpu::WgpuBackend;
 
 /// Ulps a GPU quotient may differ from the correctly rounded CPU quotient.
-const QUOT_ULPS: u32 = 2;
+const QUOT_ULPS: u32 = 1;
 
 fn budget() -> Budget {
     Budget::new(1 << 24)

@@ -1793,6 +1793,8 @@ mod tests {
                 "return gen_wide_normalize(a.m / b.m, a.e - b.e);",
                 "mantissa quotient",
             ),
+            // gen_quot's own divide, behind its guard: |b| < 2^126 or b non-finite.
+            ("return a / b;", "gen_quot below 2^126"),
             // A power of two: the reciprocal is exact.
             ("return f32(top24) / 16777216.0;", "uniform from 24 bits"),
             // u32 loop bound and index arithmetic.
@@ -1848,80 +1850,105 @@ mod tests {
         assert!(msl.contains("precise::divide("));
     }
 
-    /// Host-side oracle for the WGSL `gen_quot` special cases: the emitted
-    /// bit tests decide the same result class as IEEE division of the FTZ
-    /// inputs. The finite, non-zero quotient itself is the GPU's, checked by
-    /// the `ojas-wgpu` parity test.
+    /// Host-side oracle for the WGSL `gen_quot`: a model of the emitted text
+    /// (the exponent guard, the target's `/` on one side and the GenWideFloat
+    /// divide on the other) run with IEEE host division gives the FTZ'd IEEE
+    /// quotient for zeros, subnormals, infinities, NaN and the divisors past
+    /// 2^126. Only |b| in [2^126, 2^128) takes the wide divide. The GPU's own
+    /// `/` is checked by the `ojas-wgpu` parity test.
     #[test]
-    fn wgsl_gen_quot_special_cases_match_ieee_division() {
-        fn special(a: f32, b: f32) -> Option<f32> {
-            let (ua, ub) = (a.to_bits(), b.to_bits());
-            let sign = (ua ^ ub) & 0x8000_0000;
-            let (ea, eb) = (ua & 0x7f80_0000, ub & 0x7f80_0000);
-            let (a_inf, b_inf) = (ea == 0x7f80_0000, eb == 0x7f80_0000);
-            let a_nan = a_inf && (ua & 0x007f_ffff) != 0;
-            let b_nan = b_inf && (ub & 0x007f_ffff) != 0;
-            let (a_zero, b_zero) = (ea == 0, eb == 0);
-            if a_nan || b_nan || (a_inf && b_inf) || (a_zero && b_zero) {
-                return Some(f32::NAN);
-            }
-            if a_inf || b_zero {
-                return Some(f32::from_bits(sign | 0x7f80_0000));
-            }
-            if b_inf || a_zero {
-                return Some(f32::from_bits(sign));
-            }
-            None
-        }
-        let quot = balanced_fn_text(&generate_wgsl_prelude(), "fn gen_quot(").to_string();
-        for needle in [
-            "let sign = (ua ^ ub) & 0x80000000u;",
-            "let a_nan = a_inf && (ua & 0x007fffffu) != 0u;",
-            "let b_nan = b_inf && (ub & 0x007fffffu) != 0u;",
-            "if (a_nan || b_nan || (a_inf && b_inf) || (a_zero && b_zero)) {",
-            "if (a_inf || b_zero) {",
-            "if (b_inf || a_zero) {",
-            "return bitcast<f32>(0x7fc00000u);",
-            "return bitcast<f32>(sign | 0x7f800000u);",
-            "return bitcast<f32>(sign);",
-        ] {
-            assert!(quot.contains(needle), "gen_quot lost `{needle}`:\n{quot}");
-        }
-        let ftz = |x: f32| {
+    fn wgsl_gen_quot_model_matches_ieee_division() {
+        fn ftz(x: f32) -> f32 {
             if x.is_subnormal() {
                 f32::from_bits(x.to_bits() & 0x8000_0000)
             } else {
                 x
             }
-        };
+        }
+        fn normalize(m_in: f32, e: i32) -> (f32, i32) {
+            let m = ftz(m_in);
+            let u = m.to_bits();
+            let exp_bits = u & 0x7f80_0000;
+            if exp_bits == 0x7f80_0000 || exp_bits == 0 {
+                return (m, 0);
+            }
+            let de = ((u >> 23) & 0xff) as i32 - 127;
+            (f32::from_bits((u & 0x807f_ffff) | 0x3f80_0000), e + de)
+        }
+        fn to_f32((m, e): (f32, i32)) -> f32 {
+            let u = m.to_bits();
+            if (u & 0x7f80_0000) == 0x7f80_0000 || (u & 0x7fff_ffff) == 0 {
+                return m;
+            }
+            let sign = u & 0x8000_0000;
+            if e > 127 {
+                return f32::from_bits(sign | 0x7f80_0000);
+            }
+            if e >= -126 {
+                return f32::from_bits((u & 0x807f_ffff) | (((e + 127) as u32) << 23));
+            }
+            f32::from_bits(sign)
+        }
+        // Returns the quotient and whether the wide divide produced it.
+        fn model(a: f32, b: f32) -> (f32, bool) {
+            let eb = b.to_bits() & 0x7f80_0000;
+            if eb < 0x7e80_0000 || eb == 0x7f80_0000 {
+                return (ftz(ftz(a) / ftz(b)), false);
+            }
+            let (am, ae) = normalize(a, 0);
+            let (bm, be) = normalize(b, 0);
+            (to_f32(normalize(am / bm, ae - be)), true)
+        }
+        let quot = balanced_fn_text(&generate_wgsl_prelude(), "fn gen_quot(").to_string();
+        for needle in [
+            "let eb = bitcast<u32>(b) & 0x7f800000u;",
+            "if (eb < 0x7e800000u || eb == 0x7f800000u) {",
+            "return a / b;",
+            "return gen_wide_to_f32(gen_wide_div(gen_wide_from_f32(a), gen_wide_from_f32(b)));",
+        ] {
+            assert!(quot.contains(needle), "gen_quot lost `{needle}`:\n{quot}");
+        }
+        let two126 = f32::from_bits(0x7e80_0000);
         let samples = [
             0.0,
             -0.0,
             1.0,
             -3.5,
+            7.0,
             1e-40,
             -1e-40,
             f32::MIN_POSITIVE,
+            1e30,
             1e38,
+            -2e38,
+            3e38,
+            two126,
+            f32::from_bits(0x7e7f_ffff),
             f32::MAX,
             f32::INFINITY,
             f32::NEG_INFINITY,
             f32::NAN,
         ];
+        let mut wide_taken = 0;
         for &a in &samples {
             for &b in &samples {
-                let ieee = ftz(a) / ftz(b);
-                match special(a, b) {
-                    Some(s) if s.is_nan() => assert!(ieee.is_nan(), "{a:e} / {b:e}"),
-                    Some(s) => assert_eq!(s.to_bits(), ieee.to_bits(), "{a:e} / {b:e}"),
-                    // Only finite, non-zero (after FTZ) operands reach the wide divide.
-                    None => assert!(
-                        ftz(a).is_finite() && ftz(a) != 0.0 && ftz(b).is_finite() && ftz(b) != 0.0,
-                        "{a:e} / {b:e} reached the wide divide"
-                    ),
+                let want = ftz(ftz(a) / ftz(b));
+                let (got, wide) = model(a, b);
+                let in_band = b.is_finite() && b.abs() >= two126;
+                assert_eq!(wide, in_band, "{a:e} / {b:e}: wide path taken = {wide}");
+                wide_taken += usize::from(wide);
+                if want.is_nan() {
+                    assert!(got.is_nan(), "{a:e} / {b:e} gave {got:e}, want NaN");
+                } else {
+                    assert_eq!(
+                        got.to_bits(),
+                        want.to_bits(),
+                        "{a:e} / {b:e} gave {got:e}, want {want:e}"
+                    );
                 }
             }
         }
+        assert!(wide_taken > 0);
     }
 
     /// Host-side oracle for the emitted `gen_half`: it is exactly `0.5 * x`
