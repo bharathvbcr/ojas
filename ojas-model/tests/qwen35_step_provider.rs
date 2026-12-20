@@ -1651,17 +1651,6 @@ fn a_zero_sequence_then_a_real_one_sums_to_the_real_one() {
     assert!(grads_of(&mut q).iter().flatten().all(|x| *x == 0.0));
 }
 
-/// `None` when there is no Metal device and `OJAS_ALLOW_NO_GPU` is set.
-
-/// Gradient reads the budget has counted so far: device readbacks plus
-/// windows lent in place (`ojas_core::lend`), so each read counts once
-/// whichever route it took.
-
-#[cfg(target_os = "macos")]
-fn n_trainable_any<B: ojas_core::Backend>(p: &TapeStepProvider<B>) -> usize {
-    p.parameters().iter().filter(|s| s.trainable).count()
-}
-
 type Seen = std::rc::Rc<std::cell::RefCell<Vec<ojas_core::Budget>>>;
 
 fn recording_hooks(seen: &Seen, honour: bool) -> DeviceHooks<DeviceLike> {

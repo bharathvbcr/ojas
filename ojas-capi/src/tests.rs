@@ -2334,12 +2334,155 @@ fn an_early_return_never_leaks_a_deferred_fault_into_the_next_call() {
     }
 }
 
+/// ojas-capi links no Metal backend (`ojas-metal` lives in the tessl
+/// repository), so with no provider registered for `DEVICE_METAL` a Metal
+/// load is the structured Metal refusal on every platform, and no CPU
+/// session stands in for it.
 #[test]
-fn metal_without_external_provider_is_an_error_not_a_cpu_session() {
+fn metal_without_a_registered_provider_is_an_error_not_a_cpu_session() {
     let (_g, _dir) = fresh();
+    assert!(crate::external::unregister_external_device_provider(load::DEVICE_METAL).is_none());
     let err = load_device(load::DEVICE_METAL, 1, "model.safetensors").unwrap_err();
-    assert_eq!(err, crate::metal_requires_macos());
+    assert_eq!(err, crate::metal_refused());
+    assert!(
+        err.starts_with(
+            "ojas:REFUSAL[class=device_unavailable,device=metal,reason=not_compiled]: metal:"
+        ),
+        "{err}"
+    );
     assert_eq!(session::session_count(), 0);
+}
+
+/// The external provider these tests register for `DEVICE_METAL`. The real
+/// one is tessl's `ojas-metal`, which ojas cannot depend on; a device backend
+/// stands in for it here so the route a host's Metal provider takes
+/// (registration, open on the owner thread, cancel, the session's device
+/// kind, device-resident steps and samples) is exercised with device
+/// readbacks to count. That backend is wgpu, so the numerics checked are
+/// wgpu's; Metal's own numerics are tessl's tests.
+struct DeviceAsMetalProvider;
+
+impl crate::external::ExternalDeviceProvider for DeviceAsMetalProvider {
+    fn open(
+        &self,
+        budget: ojas_core::Budget,
+    ) -> Result<Arc<dyn ojas_core::Backend + Send + Sync>, ojas_device::DeviceError> {
+        let backend = ojas_wgpu::WgpuBackend::open(budget)?;
+        Ok(Arc::new(backend))
+    }
+}
+
+/// Unregisters the `DEVICE_METAL` provider when dropped, so a failing test
+/// cannot leave it registered for the next one.
+struct MetalProviderRegistration;
+
+impl MetalProviderRegistration {
+    fn register() -> Self {
+        crate::external::register_external_device_provider(
+            load::DEVICE_METAL,
+            Arc::new(DeviceAsMetalProvider),
+        )
+        .unwrap();
+        Self
+    }
+}
+
+impl Drop for MetalProviderRegistration {
+    fn drop(&mut self) {
+        let _ = crate::external::unregister_external_device_provider(load::DEVICE_METAL);
+    }
+}
+
+/// Load a session on `DEVICE_METAL` through the registered provider. When its
+/// device does not open, the load must leave no session, so no CPU session
+/// stands in; then `open_or_skip` decides: a counted skip under
+/// `OJAS_ALLOW_NO_GPU=1`, a failure otherwise.
+fn load_metal_or_skip(path: &str) -> Option<session::Session> {
+    let loaded = match load_device(load::DEVICE_METAL, 1, path) {
+        Ok(metal) => {
+            assert_eq!(metal.device, DeviceKind::Metal, "{metal:?}");
+            Ok(metal)
+        }
+        Err(err) => {
+            assert!(
+                ojas_wgpu::WgpuContext::open().is_err(),
+                "the provider's device opens but the load failed: {err}"
+            );
+            assert_eq!(session::session_count(), 0);
+            Err(err)
+        }
+    };
+    open_or_skip(Gpu::Wgpu, "Metal-provider load", loaded)
+}
+
+/// A registered Metal provider whose device does not open (tessl's
+/// `ojas-metal` on a Mac with no Metal 4 GPU) is the structured Metal
+/// `no_device` refusal, and leaves no session.
+#[test]
+fn a_metal_provider_with_no_device_is_the_structured_metal_refusal() {
+    struct NoMetalDevice;
+    impl crate::external::ExternalDeviceProvider for NoMetalDevice {
+        fn open(
+            &self,
+            _budget: ojas_core::Budget,
+        ) -> Result<Arc<dyn ojas_core::Backend + Send + Sync>, ojas_device::DeviceError> {
+            Err(ojas_device::DeviceError::NoDevice {
+                kind: ojas_device::Device::Metal,
+                detail: "no Metal 4 command queue".to_string(),
+            })
+        }
+    }
+
+    let (_g, _dir) = fresh();
+    crate::external::register_external_device_provider(load::DEVICE_METAL, Arc::new(NoMetalDevice))
+        .unwrap();
+    let _provider = MetalProviderRegistration;
+    let err = load_device(load::DEVICE_METAL, 1, "model.safetensors").unwrap_err();
+    assert!(
+        err.starts_with("ojas:REFUSAL[class=device_unavailable,device=metal,reason=no_device]:"),
+        "{err}"
+    );
+    assert!(err.contains("no Metal 4 command queue"), "{err}");
+    assert_eq!(session::session_count(), 0);
+}
+
+#[test]
+fn a_registered_metal_provider_serves_metal_sessions_until_it_is_unregistered() {
+    let (_g, _dir) = fresh();
+    {
+        let _provider = MetalProviderRegistration::register();
+        let err = crate::external::register_external_device_provider(
+            load::DEVICE_METAL,
+            Arc::new(DeviceAsMetalProvider),
+        )
+        .unwrap_err();
+        assert!(err.contains("already has a registered provider"), "{err}");
+        if load_metal_or_skip("model.safetensors").is_none() {
+            return;
+        }
+        session::clear_sessions();
+    }
+    let err = load_device(load::DEVICE_METAL, 1, "model.safetensors").unwrap_err();
+    assert_eq!(err, crate::metal_refused());
+    assert_eq!(session::session_count(), 0);
+}
+
+#[test]
+fn metal_session_trains_on_the_device_and_matches_a_cpu_session() {
+    let (_g, dir) = fresh();
+    let _provider = MetalProviderRegistration::register();
+    if let Some(metal) = load_metal_or_skip("model.safetensors") {
+        assert_device_steps_match_cpu(metal, &dir);
+    }
+}
+
+#[test]
+fn metal_session_samples_on_the_device_and_matches_cpu() {
+    let (_g, _dir) = fresh();
+    let _provider = MetalProviderRegistration::register();
+    if let Some(metal) = load_metal_or_skip("model.safetensors") {
+        assert_device_samples_match_cpu(metal);
+    }
 }
 
 /// LOAD, NEW and RESUME's reply: `(id, budget)` from `id: u64, tensors: u32,
@@ -2371,6 +2514,28 @@ fn the_load_reply_names_the_session_budget() {
     };
     assert_eq!(open(Some(64 << 20)), 64 << 20);
     assert_eq!(open(None), load::DEFAULT_BUDGET_BYTES);
+}
+
+#[test]
+fn metal_load_refuses_a_bad_file_and_honors_cancel() {
+    let (_g, _dir) = fresh();
+    let _provider = MetalProviderRegistration::register();
+    if load_metal_or_skip("model.safetensors").is_some() {
+        session::clear_sessions();
+        assert_device_load_refuses_a_bad_file_and_honors_cancel(load::DEVICE_METAL);
+    }
+}
+
+/// The same through the Metal provider route, whose device defers
+/// non-finite faults (`docs/metal-deferred-faults.md`).
+#[test]
+fn an_early_return_never_leaks_a_deferred_metal_fault_into_the_next_call() {
+    let (_g, dir) = fresh();
+    let _provider = MetalProviderRegistration::register();
+    if load_metal_or_skip("model.safetensors").is_some() {
+        session::clear_sessions();
+        assert_an_early_return_does_not_leak(load::DEVICE_METAL, &dir);
+    }
 }
 
 /// A flag the test keeps: cancelling through the job's own context reaches

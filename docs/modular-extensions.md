@@ -6,13 +6,13 @@ This document specifies the architecture, integration contracts, and design rati
 
 ## 1. System Topology & Ecosystem Roles
 
-Dependency direction is a strict one-way external DAG (`gusset <- ojas <- tessl`): the hardware-neutral `ojas` framework and in-process FFI bridge (`ffi/gusset`) live in `github.com/bharathvbcr/ojas`, while `tessl` (Apple Silicon Metal 4 extension and Mac inference engine, hosting `ojas-metal`, `ojas-cluster-metal`, and `ojas-qwen35-metal`), `sparsl` (optional sparse computing extension), and `ojas-cuda` (private NVIDIA CUDA backend) live in separate external repositories:
+The public runtime (`ojas`) and vendored Rust/Go FFI bridge (`ffi/gusset`) live in `github.com/bharathvbcr/ojas`, while the Apple Silicon Metal 4 extension (`tessl`, including `ojas-metal`, `ojas-cluster-metal`, and `ojas-qwen35-metal`), `sparsl` (optional sparse computing extension), and `ojas-cuda` (private NVIDIA CUDA backend) live in separate repositories with a strict one-way dependency graph (`gusset <- ojas <- tessl`):
 
 ```mermaid
 flowchart TD
-    accTitle: System topology of ojas with standalone tessl and sparsl extensions
-    accDescr: Shows the central hardware-neutral ojas workspace crates consumed one-way by standalone tessl (hosting ojas-metal, ojas-cluster-metal, and ojas-qwen35-metal), private ojas-cuda, and optional sparsl.
-    subgraph UniversalCore["Central Universal Framework: ojas"]
+    accTitle: System topology of ojas with tessl and sparsl extensions
+    accDescr: Shows the central ojas workspace crates feeding one-way into the dedicated tessl Metal 4 repository (ojas-metal, ojas-cluster-metal, ojas-qwen35-metal) and connecting optionally to the sparsl sparse computing extension.
+    subgraph UniversalCore["Central Universal Framework: ojas (github.com/bharathvbcr/ojas)"]
         Core["ojas-core (Tensor, DType, Budget, OjasError, HAL Traits)"]
         Tape["ojas-autograd (Dynamic Tape, Var, f64 Gradcheck)"]
         Cpu["ojas-cpu (CpuBackend, Numerics::Exact, Packed GEMM)"]
@@ -23,7 +23,7 @@ flowchart TD
         Core --> PortBe
     end
 
-    subgraph AppleExtension["Standalone Metal 4 Extension: github.com/bharathvbcr/tessl"]
+    subgraph AppleExtension["Dedicated Metal 4 Extension: tessl (github.com/bharathvbcr/tessl)"]
         MetalAd["ojas-metal / ojas-cluster-metal / ojas-qwen35-metal"]
         SharedBuf["SharedBuf (StorageModeShared UMA)"]
         Pool["BufferPool with BudgetTrimHandler"]
@@ -39,7 +39,7 @@ flowchart TD
         SparseRep --> SparseKern --> SparseGates
     end
 
-    MetalAd -->|One-way dep on ojas-core / ojas-io| Core
+    MetalAd -->|depends one-way on| Core
     Core -.->|Sparse Matrices & Masking| SparseRep
 ```
 
@@ -47,30 +47,22 @@ flowchart TD
 
 | Component | Location / Repository | Primary Role | Target Hardware | Code Duplication Rule |
 | :--- | :--- | :--- | :--- | :--- |
-| **`ojas`** | `github.com/bharathvbcr/ojas` (workspace root) | Central universal training framework, autograd tape, budget ledger, CPU reference | Universal (x86_64, aarch64; CPU, wgpu) | Authoritative owner of tensors, budgets, training loops, and validation contracts; zero dependencies on `tessl` |
-| **`tessl`** | `github.com/bharathvbcr/tessl` (external, public) | Dedicated Apple Silicon / Metal 4 acceleration, `ojas-metal`, `ojas-cluster-metal`, `ojas-qwen35-metal`, and high-throughput Mac inference | Apple Silicon M-series (macOS 26+, Metal 4) | Single canonical source for Metal kernels (`DEP_TESSL_KERNELS`), `ojas-metal`, and Mac inference engines; consumes `ojas` one-way |
+| **`ojas`** | `github.com/bharathvbcr/ojas` (workspace root) | Central universal training framework, autograd tape, budget ledger, CPU reference | Universal (x86_64, aarch64; CPU, wgpu, HIP) | Authoritative owner of tensors, budgets, training loops, and validation contracts; zero dependency on `tessl` |
+| **`tessl`** | `github.com/bharathvbcr/tessl` (external, depends one-way on `ojas`) | Dedicated Apple Silicon / Metal 4 acceleration (`ojas-metal`, `ojas-cluster-metal`, `ojas-qwen35-metal`) and Mac inference | Apple Silicon M-series (macOS 26+, Metal 4; target-gated stub off macOS) | Canonical source for Metal kernels (`DEP_TESSL_KERNELS`) and Mac inference engines; no generic training loops |
 | **`gusset`** | `github.com/bharathvbcr/ojas` (`ffi/gusset`) | In-process Rust-to-Go FFI runtime contract (panic firewall, bounded concurrency, allocator accounting) | Unix (Linux, macOS) | Single umbrella staticlib (`ojas-gusset-engine` -> `libgusset.a`) per Go binary |
 | **`sparsl`** | `github.com/bharathvbcr/sparsl` (external, optional) | Dedicated sparse computing, SpMV, and affine prefix scan substrate | Generic CPU (SIMD), optional Apple Silicon Metal | Canonical source for sparse matrix representations and scan algorithms; no dense tensor runtime duplication |
-| **`ojas-cuda`** | private repository (external, optional) | NVIDIA CUDA backend | NVIDIA CUDA GPUs | Implements `ojas_core::Backend` from outside the workspace; nothing in `ojas` or `tessl` depends on it |
+| **`ojas-cuda`** | private repository (external, optional) | NVIDIA CUDA backend | — | Implements `ojas_core::Backend` from outside the workspace; nothing in ojas depends on it |
 
 ---
 
-## 2. Strict One-Way Dependency DAG (`gusset <- ojas <- tessl`)
+## 2. One-Way Dependency Graph & Modular Boundaries
 
-`ojas` stays strictly hardware-neutral and declares zero dependencies on `tessl`, `ojas-metal`, `sparsl`, or `ojas-cuda`:
+To avoid Cargo `links = "tessl"` collisions and circular workspace dependencies, the ecosystem enforces a strict one-way dependency graph: **`gusset <- ojas <- tessl`**.
 
-### 1. Independent Release Cadences Without Cycles
-- **`ojas` builds standalone:** A single `git clone` of `ojas` builds and passes all CPU, WGPU, and Go tests on Linux and macOS without Xcode Metal toolchains or a `tessl` checkout.
-- **`tessl` owns all Metal runtime and inference releases:** Standalone `bharathvbcr/tessl` hosts `tessl`, `ojas-metal`, `ojas-cluster-metal`, and `ojas-qwen35-metal`, consuming `ojas-*` crates one-way and pinning its validated `ojas` commit in `tessl/OJAS_PIN`.
-- **No circular path dependencies:** Because `ojas` never depends on `tessl`, linked `git worktree` checkouts and independent crates.io publishing work cleanly without circular Cargo graph cycles.
-
-### 2. Synchronized Downstream Pins
-- Downstream consumers (`ojas-cuda` and `Lappi-decision`) lock a validated `(ojas, tessl)` commit pair (`OJAS_PIN` + `TESSL_PIN` in `ojas-cuda`, `upstream.lock.json` in `Lappi-decision`), and CI verifies that the pinned `tessl` commit's `OJAS_PIN` matches the downstream `ojas` pin.
-- While `ojas-core` and `ojas-io` remain unpublished on crates.io, downstream workspaces retain `[patch.crates-io]` overrides pointing at their sibling `ojas` checkout.
-
-### 3. External Extensions Remain Decoupled
-- **`sparsl` stays external:** No `ojas` manifest depends on `sparsl`; keeping it separate avoids pulling its heavy mutation and property-test suites into every dense-training build.
-- **`ojas-cuda` stays private and external:** `ojas-cuda` continues to build beside this repository (`../ojas-cuda`) against `ojas-core` and sibling crates via its `OJAS_PIN` contract, with zero reverse dependencies from public `ojas` or `tessl`.
+- **`ojas` never depends on `tessl`:** Every crate in `github.com/bharathvbcr/ojas` builds and tests in complete isolation without `tessl` or Apple Metal toolchains. Host-neutral types and CPU implementations (`ojas-cluster`, `ojas-qwen35`, `ojas-core`, `ojas-device`) remain in `ojas`.
+- **`tessl` depends one-way on `ojas`:** `github.com/bharathvbcr/tessl` owns `tessl`, `ojas-metal`, `ojas-cluster-metal`, and `ojas-qwen35-metal`, resolving `ojas-*` crates via pinned git dependencies in standalone builds or via `[patch."https://github.com/bharathvbcr/ojas.git"]` for local sibling co-development.
+- **`ffi/gusset` stays vendored in `ojas`:** `ffi/gusset` remains vendored inside `ojas` so `ojas-gusset-engine` builds self-contained.
+- **External Extensions Remain Decoupled:** Neither `sparsl` nor `ojas-cuda` is depended on by any `ojas` manifest.
 
 ---
 

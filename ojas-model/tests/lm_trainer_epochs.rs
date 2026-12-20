@@ -27,8 +27,8 @@ use ojas_train::run_control::{MonotonicClock, WallClockCap};
 use ojas_train::schedule::LrSchedule;
 use ojas_train::step::StepProvider;
 use ojas_train::trainer::{
-    CheckpointPolicy, EpochSource, Hooks, NonFinitePolicy, ResumeState, TrainConfig, TrainError,
-    TrainResult, Trainer,
+    CheckpointPolicy, EpochSource, Hooks, ResumeState, TrainConfig, TrainError, TrainResult,
+    Trainer,
 };
 use qwen35_common::lora::*;
 use qwen35_common::*;
@@ -84,24 +84,17 @@ fn open() -> P {
 
 /// A run of `epochs` epochs of `EPOCH_LEN` steps under `seed`, a checkpoint after every step.
 fn config_for(dir: &Path, epochs: u64, seed: u64) -> TrainConfig {
-    TrainConfig {
-        schedule: LrSchedule::new(5e-3, EPOCH_LEN * epochs, 2, 5e-4).unwrap(),
-        cap: WallClockCap::new(3600.0).unwrap(),
-        grad_accum: 1,
-        optimizer: OptimizerRecipe::adamw(5e-3),
-        max_grad_norm: 1.0,
-        epoch: 0,
-        epochs,
-        seed,
-        checkpoint: Some(CheckpointPolicy {
-            dir: dir.to_path_buf(),
-            every: 1,
-        }),
-        eta: None,
-        on_nonfinite: NonFinitePolicy::Abort,
-        tokenizer_hash: [0; 32],
-        git_sha: [0; 20],
-    }
+    TrainConfig::new(
+        LrSchedule::new(5e-3, EPOCH_LEN * epochs, 2, 5e-4).unwrap(),
+        OptimizerRecipe::adamw(5e-3),
+        WallClockCap::new(3600.0).unwrap(),
+    )
+    .with_epochs(epochs)
+    .with_seed(seed)
+    .with_checkpoint(Some(CheckpointPolicy {
+        dir: dir.to_path_buf(),
+        every: 1,
+    }))
 }
 
 /// Epoch `epoch`'s windows over a deterministic id stream (the fixture's vocabulary is 8320).

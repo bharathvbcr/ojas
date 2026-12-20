@@ -26,7 +26,8 @@ const ONBOARDING_DOC_FILES: &[&str] = &[
     "docs/handbook/why-ojas.md",
 ];
 const RETIRED_SIBLING_PATHS: &[&str] = &[
-    "extensions/tessl",
+    "../tessl",
+    "../../tessl",
     "../../devtools/gusset",
     "../../../devtools/gusset",
 ];
@@ -657,22 +658,89 @@ fn check_op_coverage_md(root: &std::path::Path) -> Result<(), String> {
 }
 
 fn check_onboarding_docs(root: &Path) -> Result<(), String> {
+    let workspace_packages = load_workspace_package_names(root)?;
     for rel in ONBOARDING_DOC_FILES {
         let path = root.join(rel);
         let content =
             fs::read_to_string(&path).map_err(|e| format!("failed to read {rel}: {e}"))?;
-        validate_onboarding_doc(root, rel, &content)?;
+        validate_onboarding_doc_with_packages(root, rel, &content, &workspace_packages)?;
     }
     Ok(())
 }
 
+fn load_workspace_package_names(root: &Path) -> Result<BTreeSet<String>, String> {
+    let cargo_toml = fs::read_to_string(root.join("Cargo.toml"))
+        .map_err(|e| format!("failed to read Cargo.toml: {e}"))?;
+    let members = parse_workspace_members(&cargo_toml)?;
+    let mut packages = BTreeSet::new();
+    for member in members {
+        let member_manifest = root.join(&member).join("Cargo.toml");
+        let manifest_text = fs::read_to_string(&member_manifest)
+            .map_err(|e| format!("failed to read {}: {e}", member_manifest.display()))?;
+        let pkg_name = parse_package_name(&manifest_text).ok_or_else(|| {
+            format!(
+                "could not parse [package] name from {}",
+                member_manifest.display()
+            )
+        })?;
+        packages.insert(pkg_name);
+    }
+    Ok(packages)
+}
+
+fn parse_package_name(manifest: &str) -> Option<String> {
+    let mut in_package = false;
+    for line in manifest.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            in_package = trimmed == "[package]";
+            continue;
+        }
+        if !in_package {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("name") {
+            let rest = rest.trim_start();
+            if let Some(rest) = rest.strip_prefix('=') {
+                let rest = rest.trim_start();
+                if let Some(quoted) = rest.strip_prefix('"') {
+                    if let Some(end) = quoted.find('"') {
+                        return Some(quoted[..end].to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
 fn validate_onboarding_doc(root: &Path, doc_name: &str, content: &str) -> Result<(), String> {
+    let workspace_packages = load_workspace_package_names(root)?;
+    validate_onboarding_doc_with_packages(root, doc_name, content, &workspace_packages)
+}
+
+fn validate_onboarding_doc_with_packages(
+    root: &Path,
+    doc_name: &str,
+    content: &str,
+    workspace_packages: &BTreeSet<String>,
+) -> Result<(), String> {
+    let mut in_doc_drift_section = false;
     for (line_idx, line) in content.lines().enumerate() {
         let line_no = line_idx + 1;
+        let trimmed = line.trim();
+        if trimmed == "## Doc drift noticed" {
+            in_doc_drift_section = true;
+            continue;
+        } else if trimmed.starts_with("## ") {
+            in_doc_drift_section = false;
+        }
+
         for retired in RETIRED_SIBLING_PATHS {
             if line.contains(retired) {
                 return Err(format!(
-                    "{doc_name}:{line_no} references retired path `{retired}`; tessl is standalone (`github.com/bharathvbcr/tessl`) and gusset lives at `ffi/gusset`"
+                    "{doc_name}:{line_no} references retired sibling-checkout path `{retired}`; use the in-repo `ffi/gusset` path, or name tessl by its repository (github.com/bharathvbcr/tessl)"
                 ));
             }
         }
@@ -683,8 +751,87 @@ fn validate_onboarding_doc(root: &Path, doc_name: &str, content: &str) -> Result
                 ));
             }
         }
+        if !in_doc_drift_section {
+            for pkg in extract_cargo_test_packages(line) {
+                if !workspace_packages.contains(pkg) {
+                    return Err(format!(
+                        "{doc_name}:{line_no} references unknown workspace package `{pkg}` in `cargo test -p {pkg}`"
+                    ));
+                }
+            }
+            if has_stale_pkg_config_path(line) {
+                return Err(format!(
+                    "{doc_name}:{line_no} references stale PKG_CONFIG_PATH (`$PWD` or `$PWD/linux`); use `PKG_CONFIG_PATH=\"$PWD/.pkgconfig/<os>-<profile>\"` (matching `go/gen-pkgconfig.sh`)"
+                ));
+            }
+        }
     }
     Ok(())
+}
+
+fn extract_cargo_test_packages(line: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut pos = 0;
+    while let Some(rel) = line[pos..].find("cargo test ") {
+        let start = pos + rel + "cargo test ".len();
+        pos = start;
+        let tail = &line[start..];
+        let mut iter = tail.split_whitespace();
+        while let Some(raw_tok) = iter.next() {
+            let tok = raw_tok.trim_matches(|c: char| matches!(c, '`' | '"' | '\'' | '(' | ')'));
+            if matches!(tok, "&&" | "||" | ";" | "|") {
+                break;
+            }
+            let pkg_candidate = if tok == "-p" || tok == "--package" {
+                iter.next()
+            } else {
+                tok.strip_prefix("--package=")
+            };
+            if let Some(raw_pkg) = pkg_candidate {
+                let pkg = raw_pkg.trim_matches(|c: char| {
+                    matches!(c, '`' | '"' | '\'' | ',' | '.' | ';' | ':' | ')' | '(')
+                });
+                if !pkg.is_empty()
+                    && !(pkg.starts_with('<') && pkg.ends_with('>'))
+                    && !pkg.starts_with('$')
+                {
+                    out.push(pkg);
+                }
+                if raw_pkg.contains('`') {
+                    break;
+                }
+            }
+            if raw_tok.ends_with('`') {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn has_stale_pkg_config_path(line: &str) -> bool {
+    if line.contains("\"$PWD/linux\"")
+        || line.contains("'$PWD/linux'")
+        || line.contains("PKG_CONFIG_PATH=$PWD/linux")
+        || line.contains("\"$PWD/darwin\"")
+        || line.contains("'$PWD/darwin'")
+        || line.contains("PKG_CONFIG_PATH=$PWD/darwin")
+    {
+        return true;
+    }
+    if line.contains("PKG_CONFIG_PATH=\"$PWD\"") || line.contains("PKG_CONFIG_PATH='$PWD'") {
+        return true;
+    }
+    let mut pos = 0;
+    while let Some(rel) = line[pos..].find("PKG_CONFIG_PATH=$PWD") {
+        let after = pos + rel + "PKG_CONFIG_PATH=$PWD".len();
+        pos = after;
+        let next = line.as_bytes().get(after).copied();
+        if next.is_none() || matches!(next, Some(b' ' | b'\t' | b'`' | b';' | b')')) {
+            return true;
+        }
+    }
+    false
 }
 
 fn extract_script_paths(line: &str) -> Vec<&str> {
@@ -858,8 +1005,8 @@ mod tests {
 
         let valid = "\
 Run `./scripts/fmt_check.sh` and `go run scripts/sitegen/main.go -check`.\n\
-External repos `../tessl`, `../sparsl`, and `../ojas-cuda` remain outside the workspace.\n\
-In-repo FFI crates live under `ffi/gusset`.\n";
+External optional repos `../sparsl` and `../ojas-cuda` remain outside the workspace.\n\
+In-repo crates live under `extensions/tessl` and `ffi/gusset`.\n";
         assert!(validate_onboarding_doc(&root, "sample.md", valid).is_ok());
 
         let deleted_siblings = "Layout check: `./scripts/check_siblings.sh`.\n";
@@ -877,14 +1024,49 @@ In-repo FFI crates live under `ffi/gusset`.\n";
         );
 
         for retired in [
-            "Look in `extensions/tessl/build.rs:8`.\n",
+            "Look in `../tessl/build.rs:8`.\n",
+            "Depends on `../../tessl`.\n",
             "Bridge at `../../devtools/gusset`.\n",
             "Crate at `../../../devtools/gusset/crates/gusset`.\n",
         ] {
             let err = validate_onboarding_doc(&root, "sample.md", retired).unwrap_err();
             assert!(
-                err.contains("retired path"),
+                err.contains("retired sibling-checkout path"),
                 "unexpected for {retired:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn onboarding_doc_parity_validates_cargo_test_packages_and_pkg_config_paths() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("workspace root")
+            .to_path_buf();
+
+        let valid = "\
+Run `cargo test -p ojas-ml --test facade` and `cargo test -p <crate> --release`.\n\
+Set `PKG_CONFIG_PATH=\"$PWD/.pkgconfig/<os>-<profile>\"` or `PKG_CONFIG_PATH=\"$PWD/.pkgconfig/$(uname -s | tr '[:upper:]' '[:lower:]')-debug\"`.\n\
+## Doc drift noticed\n\
+Historical note mentioning `cargo test -p ojas` and `PKG_CONFIG_PATH=\"$PWD\"`.\n";
+        assert!(validate_onboarding_doc(&root, "sample.md", valid).is_ok());
+
+        let stale_pkg = "Run `cargo test -p ojas` to test the umbrella crate.\n";
+        let err = validate_onboarding_doc(&root, "sample.md", stale_pkg).unwrap_err();
+        assert!(
+            err.contains("unknown workspace package `ojas`"),
+            "unexpected: {err}"
+        );
+
+        for stale_pc in [
+            "Set `PKG_CONFIG_PATH=\"$PWD\"` from `go/`.\n",
+            "Or `\"$PWD/linux\"` on Linux.\n",
+            "Run `PKG_CONFIG_PATH=$PWD go test ./...`.\n",
+        ] {
+            let err = validate_onboarding_doc(&root, "sample.md", stale_pc).unwrap_err();
+            assert!(
+                err.contains("stale PKG_CONFIG_PATH"),
+                "unexpected for {stale_pc:?}: {err}"
             );
         }
     }

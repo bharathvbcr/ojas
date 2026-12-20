@@ -16,7 +16,7 @@ use ojas_train::schedule::{
 };
 use ojas_train::trainer::{
     BatchCounts, CheckpointPolicy, ConsumedBatch, Hooks, HostParams, MicroBatchPlan, MicroLoss,
-    NonFinitePolicy, Objective, ResumeState, SequenceWork, TrainConfig, TrainError, Trainer,
+    Objective, ResumeState, SequenceWork, TrainConfig, TrainError, Trainer,
 };
 
 const STEP_4_HALF: Decay = Decay::Step {
@@ -345,29 +345,16 @@ fn a_checkpoint_records_and_reads_back_each_decay() {
     }
     for (i, d) in kinds().into_iter().enumerate() {
         let schedule = LrSchedule::with_decay(1e-2, 4, 1, 1e-3, d).unwrap();
-        let cfg = TrainConfig {
+        let cfg = TrainConfig::new(
             schedule,
-            cap: WallClockCap::new(3600.0).unwrap(),
-            grad_accum: 1,
-            optimizer: OptimizerRecipe {
-                lr: 1e-2,
-                beta2: 0.999,
-                lower_layers: None,
-                matrix_lr: None,
-            },
-            max_grad_norm: 1.0,
-            epoch: 0,
-            epochs: 1,
-            seed: 7,
-            checkpoint: Some(CheckpointPolicy {
-                dir: root.join(format!("run{i}")),
-                every: 2,
-            }),
-            eta: None,
-            on_nonfinite: NonFinitePolicy::Abort,
-            tokenizer_hash: [0u8; 32],
-            git_sha: [0u8; 20],
-        };
+            OptimizerRecipe::adamw(1e-2).with_beta2(0.999),
+            WallClockCap::new(3600.0).unwrap(),
+        )
+        .with_seed(7)
+        .with_checkpoint(Some(CheckpointPolicy {
+            dir: root.join(format!("run{i}")),
+            every: 2,
+        }));
         let mut trainer = Trainer::new(ToyProvider::new(8, 4, 2, 42).unwrap(), cfg);
         let result = trainer
             .train(

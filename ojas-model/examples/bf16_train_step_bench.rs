@@ -53,7 +53,11 @@ struct CliArgs {
 
 impl CliArgs {
     fn parse(raw: &[String]) -> Result<Self, String> {
-        let mut backend = "cpu".to_string();
+        let mut backend = if cfg!(target_os = "macos") {
+            "metal".to_string()
+        } else {
+            "cpu".to_string()
+        };
         let mut model = "nanolab124m".to_string();
         let mut batch = 1usize;
         let mut seq = 1024usize;
@@ -721,7 +725,7 @@ fn main() {
             power_source,
         ),
         other => Err(format!(
-            "backend {other:?} is unavailable in core ojas (supported: cpu; Metal lives in standalone tessl)"
+            "backend {other:?} is unavailable in this crate (supported: cpu; Metal lives in ojas-metal in tessl)"
         )),
     };
     match outcome {

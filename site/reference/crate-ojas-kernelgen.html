@@ -180,11 +180,11 @@
 <h1 id="ojas-kernelgen">ojas-kernelgen <a class="anchor" href="#ojas-kernelgen" aria-label="Link to this section">#</a></h1>
 <p><code>ojas-kernelgen</code> is a shared declarative GPU kernel code generator (<code>#![forbid(unsafe_code)]</code>, zero runtime dependencies) that compiles a single typed expression IR into four deterministic targets:</p>
 <ul>
-<li><strong>WGSL</strong> (<code>ojas-kernels/src/wgsl/generated_math.wgsl</code>) for <code>WgpuBackend</code>
+<li><strong>WGSL</strong> (<code>ojas-kernels/src/wgsl/generated_math.wgsl</code>, plus the shared helper prelude <code>ojas-kernels/src/wgsl/generated_wide.wgsl</code>) for <code>WgpuBackend</code>
 </li>
-<li><strong>MSL</strong> (<code>ojas-metal/kernels/generated_math.metal</code>) for <code>MetalBackend</code>
+<li><strong>MSL</strong> (via <code>--msl-out &lt;path&gt;</code>) for <code>MetalBackend</code> in <code>bharathvbcr/tessl</code>
 </li>
-<li><strong>Strict CUDA C</strong> (<code>--fmad=false</code>, <code>#include</code>-free, deferred <code>NonFinite</code> fault-index compatible) for <code>ojas-cuda</code>
+<li><strong>Strict CUDA C</strong> (<code>--fmad=false</code>, <code>#include</code>-free, deferred <code>NonFinite</code> fault-index compatible, via <code>--cuda-out &lt;path&gt;</code>) for <code>ojas-cuda</code>
 </li>
 <li><strong>Rust host mirrors</strong> (<code>ojas-kernelgen/src/generated_host.rs</code>) for host parity validation against <code>CpuBackend</code>
 </li>
@@ -199,14 +199,21 @@
 </li>
 <li><strong><code>generated_host.rs</code></strong>: Committed Rust host mirrors verified against <code>CpuBackend</code> in unit tests.
 </li>
+<li><strong><code>generated_wide.wgsl</code></strong> (emitted by <code>emit_wgsl_prelude</code>): the one WGSL definition of the flush, <code>GenWideFloat</code> and its helpers, the wide tree sum, and the <code>rescale.rs</code> helpers. <code>ojas-kernels</code> prepends it, after <code>common.wgsl</code>, to the generated math module and to the hand-written modules that call those helpers, so <code>generated_math.wgsl</code> and the hand-written sources carry no copy; an <code>ojas-kernels</code> test fails if any other WGSL source declares one of its names.
+</li>
+<li><strong><code>ftz.rs</code></strong>: The one subnormal-flush helper (<code>gen_flush_subnormal</code>) shared by the WGSL and MSL emitters. Those two targets back <code>SubnormalMode::FlushToZero</code> backends, in both numerics modes, so every <code>f32</code> the generated kernels load from or store to a device buffer goes through it: a subnormal becomes the zero of its sign, taken from the bits. Arithmetic between those loads and stores is left to the hardware&#39;s own flush. CUDA and the Rust host mirrors preserve subnormals and do not use it.
+</li>
+<li><strong><code>rescale.rs</code></strong>: The bit-level helpers (<code>gen_rescale2</code>, <code>gen_rescale3</code>, <code>gen_quot</code>, <code>gen_half</code>) shared by the WGSL and MSL emitters for the max-rescaled loss reductions. wgpu compiles WGSL on Metal with fast math, which may reorder <code>s * (s * mean)</code> into the overflowing <code>(s * s) * mean</code>, factor <code>0.5 * p - 0.5 * t</code> into <code>0.5 * (p - t)</code>, or divide through a reciprocal that flushes to zero above 2^126. The helpers work on the bits or in the extended-range float, so none of those rewrites applies. The products and the halving round exactly as the written <code>f32</code> expression whenever that result is normal; the quotient divides mantissas in <code>[1, 2)</code> with the target&#39;s own <code>/</code>, so it is as accurate as that division.
+</li>
 </ul>
 <h2 id="usage">Usage <a class="anchor" href="#usage" aria-label="Link to this section">#</a></h2>
 <p>Verify committed generated artifacts match the IR with zero drift:</p>
 <div class="code"><span class="code-lang">sh</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>./scripts/check_kernelgen.sh</code></pre></div>
-<p>Regenerate committed WGSL, MSL, and Rust host mirror files in place:</p>
+<p>Regenerate committed WGSL and Rust host mirror files in place:</p>
 <div class="code"><span class="code-lang">sh</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>cargo run -p ojas-kernelgen -- --write</code></pre></div>
-<p>Emit the CUDA C kernel module to an external path (for <code>ojas-cuda</code>):</p>
-<div class="code"><span class="code-lang">sh</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>cargo run -p ojas-kernelgen -- --write --cuda-out ../ojas-cuda/src/generated_ops_kernels.cu</code></pre></div>
+<p>Emit the MSL or CUDA C kernel module to an external path (for <code>tessl</code>/<code>ojas-metal</code> or <code>ojas-cuda</code>):</p>
+<div class="code"><span class="code-lang">sh</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>cargo run -p ojas-kernelgen -- --write --msl-out ../tessl/ojas-metal/kernels/generated_math.metal
+cargo run -p ojas-kernelgen -- --write --cuda-out ../ojas-cuda/src/generated_ops_kernels.cu</code></pre></div>
       </article>
       <p class="ref-source">Rendered from <a href="https://github.com/bharathvbcr/ojas/blob/main/ojas-kernelgen/README.md" rel="noopener"><code>ojas-kernelgen/README.md</code></a>. If this page and the repository disagree, the repository wins.</p>
       <nav class="ref-pager" aria-label="Previous and next">

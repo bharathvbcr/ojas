@@ -882,7 +882,3 @@ fn a_refusal_at_any_leaf_with_a_clip_scale_leaves_the_bank_bit_identical_and_the
         failures.join("\n")
     );
 }
-
-// ---------------------------------------------------------------------------
-// Attack 5: Metal readback counts
-// ---------------------------------------------------------------------------

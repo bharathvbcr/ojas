@@ -112,7 +112,7 @@ A zero extent is not an error: `m == 0` or `n == 0` writes nothing, and `k == 0`
 
 ## Vector Operations: Accelerate (macOS) and NEON (aarch64)
 
-The vDSP and vForce items below exist only with the `accelerate` feature on macOS (`#[cfg(all(feature = "accelerate", target_os = "macos"))]`); the NEON-named items exist only on aarch64 with NEON (`#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]`, `ojas-simd/src/lib.rs:866,975,1066`). `ojas-simd` exposes these primitives beyond matrix multiplication:
+The vDSP and vForce items below exist only with the `accelerate` feature on macOS (`#[cfg(all(feature = "accelerate", target_os = "macos"))]`); off macOS, enabling `accelerate` (or `--all-features`) is a safe additive no-op with no macOS framework link directives (matching `ojas-metal`). The NEON-named items exist only on aarch64 with NEON (`#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]`, `ojas-simd/src/lib.rs:866,975,1066`). `ojas-simd` exposes these primitives beyond matrix multiplication:
 
 - **vDSP Elementwise Kernels:** [`vdsp_vmul`], [`vdsp_vadd`], and their append forms call stride-1 Apple vDSP kernels for high-throughput single-precision vector math.
 - **Row Movement:** [`vdsp_mmov`] and [`vdsp_mmov_append`] copy 2D matrix rows with bitwise preservation of sign bits, subnormals, and `-0.0`.

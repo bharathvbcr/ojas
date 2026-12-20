@@ -935,5 +935,3 @@ fn the_a_prime_bounds_reject_a_wrong_scaling_or_a_missing_site() {
     }
     assert!(missed.is_empty(), "(a') accepts: {missed:?}");
 }
-
-// ---- Metal merge -----------------------------------------------------------

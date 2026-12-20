@@ -171,15 +171,15 @@ fn probe_device(
     match flags & (FLAG_DEVICE_METAL | FLAG_DEVICE_WGPU | FLAG_DEVICE_CUDA) {
         0 => Ok(None),
         FLAG_DEVICE_METAL => {
-            if let Some(provider) = crate::external::external_provider(crate::load::DEVICE_METAL) {
-                let backend =
-                    crate::owner::open_external(std::sync::Arc::clone(&provider), budget(), check)?;
-                let opened = model::Opened::External { backend, provider };
-                Ok(model::device_probe(&opened)?.map(|p| (p, crate::load::DEVICE_METAL)))
-            } else {
-                let _ = budget;
-                crate::owner::open_metal(check).and_then(|()| Err(crate::metal_requires_macos()))
-            }
+            check()?;
+            let Some(provider) = crate::external::external_provider(crate::load::DEVICE_METAL)
+            else {
+                return Err(crate::metal_refused());
+            };
+            let backend =
+                crate::owner::open_external(std::sync::Arc::clone(&provider), budget(), check)?;
+            let opened = model::Opened::External { backend, provider };
+            Ok(model::device_probe(&opened)?.map(|p| (p, crate::load::DEVICE_METAL)))
         }
         FLAG_DEVICE_WGPU => {
             let opened = model::Opened::Wgpu(std::sync::Arc::new(crate::owner::open_wgpu(
@@ -444,13 +444,6 @@ mod tests {
         let mut payload = budget.to_le_bytes().to_vec();
         payload.extend_from_slice(&flag.to_le_bytes());
         profile_request(&payload, never()).map(|out| decode(&out))
-    }
-
-    #[test]
-    fn the_metal_flag_without_external_provider_returns_not_compiled() {
-        assert!(device_profile(1 << 30, FLAG_DEVICE_METAL)
-            .unwrap_err()
-            .contains("reason=not_compiled"));
     }
 
     /// The wgpu flag records native VRAM capacity and room on backends that

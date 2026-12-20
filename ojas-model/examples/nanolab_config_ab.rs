@@ -44,7 +44,6 @@
 //!
 //! Every mode reads `sysctl -n vm.loadavg` before and after the timed loop.
 
-// Metal backend lives in standalone `tessl` (`ojas-metal`).
 #![allow(dead_code, unused_imports)]
 
 use std::time::Instant;
@@ -490,7 +489,7 @@ fn phase_row<B: Backend>(b: B, a: &PhaseArgs) -> R<String> {
 
 fn run(_mode: &Mode) -> R<String> {
     Err(fail(
-        "the config A/B runs on Metal, which lives in standalone `tessl` (`ojas-metal`)",
+        "the config A/B runs on Metal, which moved to ojas-metal in tessl",
     ))
 }
 

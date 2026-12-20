@@ -16,8 +16,10 @@
 //! assert_eq!(y.to_f32_vec().unwrap(), vec![1.0, 2.0, 4.0, 5.0]);
 //! ```
 //!
-//! Heavy GPU backends are opt-in via Cargo features (`wgpu`, `metal`, `hip`) so
-//! lightweight callers do not pull in GPU dependencies by default.
+//! Heavy GPU backends are opt-in via Cargo features (`wgpu`, `hip`) so
+//! lightweight callers do not pull in GPU dependencies by default. For Apple
+//! Silicon Metal 4 acceleration, use the `ojas-metal` crate from the
+//! [`tessl`](https://github.com/bharathvbcr/tessl) repository.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]

@@ -253,7 +253,7 @@
 </ol>
 <hr>
 <h2 id="execution-substrates--precision-lanes">Execution Substrates &amp; Precision Lanes <a class="anchor" href="#execution-substrates--precision-lanes" aria-label="Link to this section">#</a></h2>
-<p><a href="https://github.com/bharathvbcr/ojas/blob/main/ojas-cluster/src/lib.rs" rel="noopener"><code>ClusterDevice</code></a> never falls back silently across devices or features (<code>OjasError::Unsupported</code> when <code>ClusterDevice::Metal</code> is requested without macOS + <code>metal</code> or without a Metal 4 GPU):</p>
+<p><a href="https://github.com/bharathvbcr/ojas/blob/main/ojas-cluster/src/lib.rs" rel="noopener"><code>ClusterDevice</code></a> never falls back silently across devices or features. <code>ClusterDevice::Metal</code> opens only through the <code>ClusterEngineProvider</code> registered for <code>ClusterProviderKind::Metal</code> in <a href="https://github.com/bharathvbcr/ojas/blob/main/ojas-cluster/src/provider.rs" rel="noopener"><code>provider</code></a> (<code>ojas-cluster-metal</code> in tessl registers one): with none registered it returns <code>OjasError::Unsupported { op: &#34;emeans&#34; }</code> on every platform, and a registered provider without a Metal 4 GPU returns its own refusal:</p>
 <div class="table-wrap"><table>
 <thead><tr><th>Substrate</th><th>Variant</th><th>Assignment Math</th><th>Accumulation &amp; Closing Stats</th><th>Determinism Profile</th></tr></thead>
 <tbody>

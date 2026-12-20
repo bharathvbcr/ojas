@@ -228,18 +228,13 @@ fn cpu_arms(scratch: &Path) -> Vec<String> {
     ]
 }
 
-fn metal_arms(_scratch: &Path) -> Vec<String> {
-    Vec::new()
-}
-
 #[test]
 #[ignore = "bit golden of Accelerate GEMM, which repeats only on the machine class and macOS build that wrote it (Apple M5 Pro, macOS 27.2.1 26B131); run with --ignored on such a Mac"]
 fn the_dense_arms_are_byte_identical_to_the_base_commit() {
     let scratch = std::env::temp_dir().join(format!("ojas-dense-golden-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&scratch);
     std::fs::create_dir_all(&scratch).unwrap();
-    let mut lines = cpu_arms(&scratch);
-    lines.extend(metal_arms(&scratch));
+    let lines = cpu_arms(&scratch);
     let _ = std::fs::remove_dir_all(&scratch);
     let got = lines.join("\n") + "\n";
     if let Some(out) = std::env::var_os("OJAS_WRITE_DENSE_GOLDEN") {
@@ -252,12 +247,8 @@ fn the_dense_arms_are_byte_identical_to_the_base_commit() {
             fixture().display()
         )
     });
-    // A skipped Metal arm is absent from `got`; every arm that ran must match its golden line.
-    let metal_ran = lines.iter().any(|l| l.starts_with("metal-"));
-    let want: Vec<&str> = want
-        .lines()
-        .filter(|l| metal_ran || !l.starts_with("metal-"))
-        .collect();
+    // Metal arms moved to tessl/ojas-metal; compare all CPU arms against the golden.
+    let want: Vec<&str> = want.lines().filter(|l| !l.starts_with("metal-")).collect();
     let got: Vec<&str> = got.lines().collect();
     assert_eq!(got, want, "arms differ");
 }

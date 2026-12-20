@@ -1,8 +1,9 @@
 //! Device opens on a short-lived thread, so a cancelled load does not wait
-//! for the device. The Metal thread calls [`ojas_metal::MetalBackend::new`],
-//! whose own device thread is the only owner of tessl's `GpuRuntime` (which is
-//! not `Send`); this crate never opens a second one. The wgpu thread calls
-//! [`ojas_wgpu::WgpuBackend::open`].
+//! for the device. The wgpu thread calls [`ojas_wgpu::WgpuBackend::open`]; an
+//! external provider's thread (CUDA, or Metal from the tessl repository's
+//! `ojas-metal`, registered with
+//! [`crate::external::register_external_device_provider`]) calls its
+//! [`crate::external::ExternalDeviceProvider::open`].
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
@@ -10,15 +11,9 @@ use std::time::Duration;
 
 use ojas_core::Budget;
 
-/// In-tree Metal is not compiled into `ojas-capi`; Metal lives in standalone
-/// `tessl` (`ojas-metal`) and may be registered via [`crate::ExternalDeviceProvider`].
-pub fn open_metal(mut check: impl FnMut() -> Result<(), String>) -> Result<(), String> {
-    check()?;
-    Err(crate::metal_requires_macos())
-}
-
-/// Open a [`ojas_wgpu::WgpuBackend`] charging `budget`, polling `check` as
-/// [`open_metal`] does. No adapter is a structured `wgpu` refusal.
+/// Open a [`ojas_wgpu::WgpuBackend`] charging `budget` on a short-lived
+/// thread, polling `check` while it opens so a cancelled load returns without
+/// waiting for the device. No adapter is a structured `wgpu` refusal.
 pub fn open_wgpu(
     budget: Budget,
     check: impl FnMut() -> Result<(), String>,
@@ -35,7 +30,7 @@ pub fn open_wgpu(
 }
 
 /// Open the backend of a registered external provider charging `budget`,
-/// polling `check` as [`open_metal`] does, so a cancelled load returns
+/// polling `check` as [`open_wgpu`] does, so a cancelled load returns
 /// without waiting for the provider's device to initialize.
 pub fn open_external(
     provider: std::sync::Arc<dyn crate::external::ExternalDeviceProvider>,
@@ -54,7 +49,7 @@ pub fn open_external(
 }
 
 /// Open a [`crate::plugin::PluginBackend`] from the active dynamic CUDA plugin
-/// charging `budget`, polling `check` as [`open_metal`] does.
+/// charging `budget`, polling `check` as [`open_wgpu`] does.
 pub(crate) fn open_cuda_plugin(
     budget: Budget,
     check: impl FnMut() -> Result<(), String>,

@@ -4,7 +4,7 @@ _Read at ojas d405669 plus the uncommitted working tree, 2026-11-22. Claims carr
 
 This page is for an AI coding agent that has been asked to change ojas, and for the person briefing it. It does not replace [`AGENTS.md`](../../AGENTS.md), which is the binding rule file: read that first, and read it again when it changes. This page adds the working detail that file leaves out (which seams a change must touch, which gates run in what order, which mistakes recur) and corrects the places where `AGENTS.md` has fallen behind the code. For the product, start with the [guide index](README.md) and [why ojas](why-ojas.md); the contracts are in [specifications](specifications.md) and the open problems in [limitations and known issues](limitations-and-known-issues.md).
 
-Extensions and companion repositories are covered in a short section near the end: `tessl` (`tessl`, in this monorepo) and `sparsl` (`../sparsl`, optional external repo, always spelled "sparsl").
+Extensions and companion repositories are covered in a short section near the end: `tessl` (`extensions/tessl`, in this monorepo) and `sparsl` (`../sparsl`, optional external repo, always spelled "sparsl").
 
 ## 1. Ground rules in one screen
 
@@ -174,7 +174,7 @@ First decide whose kernel it is. `AGENTS.md:63-73`: ojas does not add a `.metal`
 
 | Target | Where the kernel goes | Evidence |
 |---|---|---|
-| Metal (Mac) | tessl first. Look in `tessl/kernels/`. ojas-metal compiles only its own overlay (`ojas-metal/build.rs` lists seven sources in `SOURCES`, `:13-21`) and includes tessl's shared headers through `DEP_TESSL_KERNELS` (`ojas-metal/kernels/ojas_backend.metal:30-31`) | tessl owns GEMM, RMSNorm, AdamW and residual add (`ojas-metal/build.rs:3`) |
+| Metal (Mac) | tessl first. Look in `extensions/tessl/kernels/`. ojas-metal compiles only its own overlay (`ojas-metal/build.rs` lists seven sources in `SOURCES`, `:13-21`) and includes tessl's shared headers through `DEP_TESSL_KERNELS` (`ojas-metal/kernels/ojas_backend.metal:30-31`) | tessl owns GEMM, RMSNorm, AdamW and residual add (`ojas-metal/build.rs:3`) |
 | wgpu | WGSL text and grid geometry in `ojas-kernels` (`ojas-kernels/README.md`), dispatched from `ojas-wgpu` | |
 | CUDA | Out of tree (section 10) | |
 | Sparse or scan | sparsl, not ojas | `AGENTS.md:29-34` |
@@ -228,15 +228,15 @@ Counts in `README.md` and `docs/status.md` come from `docs/data/test-runs.json` 
 
 ## 10. tessl, sparsl and CUDA in brief
 
-| | tessl (`tessl`, in-repo) | sparsl (external, optional, read at 27f0500) |
+| | tessl ([bharathvbcr/tessl](https://github.com/bharathvbcr/tessl), external) | sparsl (external, optional, read at 27f0500) |
 |---|---|---|
-| Role | Apple Silicon Metal 4 extension and Mac inference engine (`tessl/AGENTS.md:5-10`) | Sparse computing extension: CSR/CSC, SpMV, affine prefix scans, event-driven simulation (`../sparsl/AGENTS.md:5-9`) |
-| Workspace layout | Root workspace member under `tessl` (`AGENTS.md:41-45`); builds from a single `git clone` or `git worktree` | External optional repository; none of ojas's manifests depend on it (`AGENTS.md:38`) |
-| Key invariants | Metal 4 only; `SharedBuf` leases over GPU completion stamps; no generic training or IO logic; entry points validate before encoding (`tessl/AGENTS.md:25-29`) | The reported device is the one that executed (no silent fallback); bit-identical within a backend and a tolerance across backends; no dense framework duplication (`../sparsl/AGENTS.md:11-30`) |
-| Fast check | `./scripts/dev_fast_check.sh tessl`; `cargo test -p tessl --release -- --test-threads=1` | See `../sparsl/AGENTS.md` (not read in full here) |
-| Rule of thumb | New Mac kernel or inference path: do it in `tessl`, then map it in `ojas-metal` | New sparse or scan kernel: do it in sparsl; never compare a GPU result to a CPU one with `==` |
+| Role | Apple Silicon Metal 4 extension and Mac inference engine; also home of `ojas-metal`, `ojas-cluster-metal` and `ojas-qwen35-metal` | Sparse computing extension: CSR/CSC, SpMV, affine prefix scans, event-driven simulation (`../sparsl/AGENTS.md:5-9`) |
+| Workspace layout | Separate repository that depends on ojas crates by git revision; no ojas manifest depends on it | External optional repository; none of ojas's manifests depend on it (`AGENTS.md:38`) |
+| Key invariants | Metal 4 only; `SharedBuf` leases over GPU completion stamps; no generic training or IO logic; entry points validate before encoding (tessl's `AGENTS.md`) | The reported device is the one that executed (no silent fallback); bit-identical within a backend and a tolerance across backends; no dense framework duplication (`../sparsl/AGENTS.md:11-30`) |
+| Fast check | In the tessl checkout: its own `cargo test --release` (see tessl's `AGENTS.md`) | See `../sparsl/AGENTS.md` (not read in full here) |
+| Rule of thumb | New Mac kernel or inference path: do it in tessl, then map it in tessl's `ojas-metal` | New sparse or scan kernel: do it in sparsl; never compare a GPU result to a CPU one with `==` |
 
-Editing `tessl` changes what `ojas-metal` builds against (and `tessl` depends on `ojas-core` and `ojas-io` within the same workspace), so run workspace clippy and tests across both crates before reporting a change done.
+A change to an ojas crate that tessl pins (`ojas-core`, `ojas-io` and the others in tessl's `Cargo.toml`) reaches tessl only when tessl moves its git revision, so re-run tessl's workspace tests at the new revision before reporting such a change done.
 
 **CUDA.** A private CUDA extension outside this repository depends on the public crates, so keep public signatures stable; nothing here depends on it.
 

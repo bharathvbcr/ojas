@@ -1,8 +1,7 @@
 name: test
 
-# CI for hardware-neutral ojas and in-tree ffi/gusset.
-# Apple Silicon Metal 4 crates (tessl, ojas-metal, ojas-cluster-metal,
-# ojas-qwen35-metal) live in standalone bharathvbcr/tessl (gusset <- ojas <- tessl).
+# Unified CI for ojas and vendored ffi/gusset.
+# Every job checks out this single repository with one actions/checkout step.
 
 on:
   push:
@@ -71,6 +70,10 @@ jobs:
           ./scripts/check_workflow_gates.sh
       - name: Deny policy merger self-test
         run: ./ci/merge_deny_test.sh
+      - name: Release readiness and changelog parity gate
+        run: |
+          ./scripts/check_release_ready_test.sh
+          ./scripts/check_release_ready.sh
       - name: fmt
         run: ./scripts/fmt_check.sh
       - name: Generated GPU kernels are fresh (ojas-kernelgen --check)
@@ -79,6 +82,10 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: clippy (cblas feature)
         run: cargo clippy -p ojas-simd -p ojas-cpu --features cblas --all-targets -- -D warnings
+      - name: feature-matrix check (ojas-simd)
+        run: |
+          cargo check -p ojas-simd --all-features --all-targets
+          cargo check -p ojas-simd --features accelerate --all-targets
       - name: crates.io packaging dry-run
         run: ./scripts/publish_crates.sh --package-only --allow-dirty
       - name: Build libgusset.a (release, for gusset exports_match)
@@ -94,8 +101,7 @@ jobs:
           cargo run --release -p ojas-nn --example image_classifier
           cargo run --release -p ojas-model --example first_training_step
       - name: test (release, serialized)
-        # tessl and ojas-metal build as stubs off macOS, so the whole workspace
-        # is tested here. The opt-in lets the wgpu tests run on lavapipe;
+        # The opt-in lets the wgpu tests run on lavapipe;
         # without it they fail closed.
         shell: bash
         env:
@@ -123,15 +129,29 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Select the newest Xcode
+        run: |
+          xcode=$(find /Applications -maxdepth 1 -name "Xcode*.app" | sort -V | tail -1)
+          sudo xcode-select -s "$xcode/Contents/Developer"
+          xcrun --sdk macosx --show-sdk-version
       - name: Rust toolchain
         run: |
           rustup toolchain install stable --profile minimal --component clippy
           rustup default stable
       - name: clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: feature-matrix check (ojas-simd)
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: |
+          cargo check -p ojas-simd --all-features --all-targets
+          cargo test -p ojas-simd --features accelerate
+          cargo doc -p ojas-simd --no-deps --features accelerate
       - name: Build libgusset.a (release, for gusset exports_match)
         run: cargo build -p ojas-gusset-engine --release
       - name: test (release, serialized)
+        # Metal backend tests live in bharathvbcr/tessl; this hosted macOS job
+        # validates the full host-neutral + wgpu ojas workspace.
         shell: bash
         env:
           OJAS_ALLOW_NO_GPU: "1"
@@ -173,15 +193,20 @@ jobs:
         run: cargo run -p xtask -- doc-parity --check
       - name: rustdoc (deny warnings and missing_docs on macOS)
         # Linux rustdoc runs in the dedicated reusable `rustdoc` job; keep
-        # macOS here so Metal and extensions/tessl docs are also checked.
+        # macOS here so macOS-specific docs are also checked.
         if: runner.os == 'macOS'
         env:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc --workspace --no-deps
       - name: doc snippets and ojas-nn doctests
         run: |
-          cargo test -p ojas-nn --doc
-          cargo test -p ojas-model --test doc_snippets
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            cargo test -p ojas-nn --doc
+            cargo test -p ojas-model --test doc_snippets
+          else
+            cargo test -p ojas-nn --doc
+            cargo test -p ojas-model --test doc_snippets
+          fi
       - name: site is generated from the markdown
         if: runner.os == 'Linux'
         run: go run scripts/sitegen/main.go -check
@@ -266,151 +291,6 @@ jobs:
       go-version: "1.27.x"
 
   # ---------------------------------------------------------------------------
-  # Ephemeral bare-metal Apple Silicon Metal 4 suite (`ojas-metal` + full workspace).
-  #
-  # Hosted macOS runners expose a paravirtual GPU without Metal 4 command queues,
-  # so the `macos` job above excludes `ojas-metal` and expects 90 skips. This
-  # pipeline provisions a single-use ephemeral bare-metal Apple Silicon host with
-  # Metal 4 and M5-class TensorOps via GitHub OIDC, runs the full workspace suite
-  # with OJAS_ALLOW_NO_GPU unset (enforcing `darwin-gpu` = 0 skips), and tears
-  # the runner down unconditionally on completion or timeout.
-  # ---------------------------------------------------------------------------
-  provision-metal-gpu:
-    name: provision ephemeral Apple Silicon Metal 4 runner
-    if: ${{ vars.EPHEMERAL_METAL_RUNNER_ENABLED == 'true' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && contains(github.event.pull_request.labels.*.name, 'run-gpu'))) }}
-    environment: gpu-runners
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    permissions:
-      contents: read
-      id-token: write
-    outputs:
-      runner_label: ${{ steps.provision.outputs.runner_label }}
-      instance_id: ${{ steps.provision.outputs.instance_id }}
-    steps:
-      - name: Provision ephemeral Apple Silicon Metal 4 runner via OIDC
-        id: provision
-        env:
-          METAL_GPU_RUNNER: ${{ vars.METAL_GPU_RUNNER }}
-          PROVISION_URL: ${{ vars.METAL_CLOUD_PROVISION_URL }}
-          OIDC_AUDIENCE: ${{ vars.CLOUD_OIDC_AUDIENCE || 'ojas-ci-gpu-runners' }}
-          SPEND_CAP_USD: ${{ vars.GPU_MONTHLY_SPEND_CAP_USD || '300' }}
-        run: |
-          set -euo pipefail
-          if [ -n "$PROVISION_URL" ]; then
-            oidc_token=$(curl -fsSL \
-              -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
-              "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${OIDC_AUDIENCE}" | jq -r '.value')
-            [ -n "$oidc_token" ] && [ "$oidc_token" != "null" ] || {
-              echo "::error::failed to mint GitHub OIDC token for Apple Silicon provisioning" >&2
-              exit 1
-            }
-            payload=$(jq -n \
-              --arg backend "metal4-m5" \
-              --arg repo "$GITHUB_REPOSITORY" \
-              --arg run_id "$GITHUB_RUN_ID" \
-              --arg run_attempt "$GITHUB_RUN_ATTEMPT" \
-              --argjson max_lifetime_minutes 105 \
-              --argjson spend_cap_usd "$SPEND_CAP_USD" \
-              '{backend: $backend, repository: $repo, run_id: $run_id, run_attempt: $run_attempt, ephemeral: true, require_metal4_tensorops: true, max_lifetime_minutes: $max_lifetime_minutes, monthly_spend_cap_usd: $spend_cap_usd}')
-            resp=$(curl -fsSL -X POST "$PROVISION_URL" \
-              -H "Authorization: Bearer $oidc_token" \
-              -H "Content-Type: application/json" \
-              -d "$payload")
-            runner_label=$(jq -er '.runner_label' <<<"$resp")
-            instance_id=$(jq -er '.instance_id' <<<"$resp")
-            printf 'runner_label=%s\n' "$runner_label" >> "$GITHUB_OUTPUT"
-            printf 'instance_id=%s\n' "$instance_id" >> "$GITHUB_OUTPUT"
-            echo "Provisioned ephemeral Apple Silicon runner $instance_id (label: $runner_label)"
-          elif [ -n "$METAL_GPU_RUNNER" ]; then
-            printf 'runner_label=%s\n' "$METAL_GPU_RUNNER" >> "$GITHUB_OUTPUT"
-            printf 'instance_id=\n' >> "$GITHUB_OUTPUT"
-            echo "Using ephemeral Apple Silicon runner pool label: $METAL_GPU_RUNNER"
-          else
-            echo "::error::configure either vars.METAL_CLOUD_PROVISION_URL (OIDC) or vars.METAL_GPU_RUNNER" >&2
-            exit 1
-          fi
-
-  macos-metal-gpu:
-    name: macos Metal 4 GPU suite (ephemeral Apple Silicon)
-    needs: provision-metal-gpu
-    if: ${{ vars.EPHEMERAL_METAL_RUNNER_ENABLED == 'true' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && contains(github.event.pull_request.labels.*.name, 'run-gpu'))) }}
-    runs-on: ${{ needs.provision-metal-gpu.outputs.runner_label }}
-    timeout-minutes: 90
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          path: code/research/ojas
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          repository: bharathvbcr/gusset
-          ref: ${{ env.GUSSET_REF }}
-          path: code/devtools/gusset
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          repository: bharathvbcr/tessl
-          ref: ${{ env.TESSL_REF }}
-          path: code/research/tessl
-      - name: Select the newest Xcode and verify Metal Toolchain
-        run: |
-          xcode=$(find /Applications -maxdepth 1 -name "Xcode*.app" | sort -V | tail -1)
-          if [ -n "$xcode" ]; then
-            sudo xcode-select -s "$xcode/Contents/Developer"
-          fi
-          xcrun --sdk macosx --show-sdk-version
-          if ! xcrun --find metal >/dev/null 2>&1; then
-            xcodebuild -downloadComponent MetalToolchain
-          fi
-          xcrun -f metal
-          xcrun metal --version
-      - name: Report Apple Silicon GPU hardware
-        run: |
-          sw_vers
-          system_profiler SPDisplaysDataType | head -20
-      - name: Rust toolchain
-        run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
-      - name: Full workspace + ojas-metal GPU test suite (darwin-gpu skip check)
-        working-directory: ${{ env.OJAS }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          unset OJAS_ALLOW_NO_GPU
-          cargo test --workspace --release --no-fail-fast -- --test-threads=1 2>&1 | tee "$RUNNER_TEMP/test.log"
-          ./scripts/check_skips.sh count darwin-gpu "$RUNNER_TEMP/test.log"
-
-  teardown-metal-gpu:
-    name: teardown ephemeral Apple Silicon Metal 4 runner
-    needs: [provision-metal-gpu, macos-metal-gpu]
-    if: ${{ always() && needs.provision-metal-gpu.outputs.instance_id != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    permissions:
-      contents: read
-      id-token: write
-    steps:
-      - name: Terminate ephemeral Apple Silicon runner via OIDC
-        env:
-          PROVISION_URL: ${{ vars.METAL_CLOUD_PROVISION_URL }}
-          INSTANCE_ID: ${{ needs.provision-metal-gpu.outputs.instance_id }}
-          OIDC_AUDIENCE: ${{ vars.CLOUD_OIDC_AUDIENCE || 'ojas-ci-gpu-runners' }}
-        run: |
-          set -euo pipefail
-          oidc_token=$(curl -fsSL \
-            -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
-            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${OIDC_AUDIENCE}" | jq -r '.value')
-          [ -n "$oidc_token" ] && [ "$oidc_token" != "null" ] || {
-            echo "::error::failed to mint GitHub OIDC token for Apple Silicon teardown" >&2
-            exit 1
-          }
-          curl -fsSL -X DELETE "${PROVISION_URL%/}/${INSTANCE_ID}" \
-            -H "Authorization: Bearer $oidc_token"
-          echo "Terminated ephemeral Apple Silicon runner instance $INSTANCE_ID"
-
-  # ---------------------------------------------------------------------------
   # Ephemeral AMD ROCm HIP GPU suite (`ojas-hip --features hip`).
   #
   # Hosted Linux runners lack ROCm headers and AMD GPUs, so `gpu-compile` above
@@ -485,18 +365,6 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          path: code/research/ojas
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          repository: bharathvbcr/gusset
-          ref: ${{ env.GUSSET_REF }}
-          path: code/devtools/gusset
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          repository: bharathvbcr/tessl
-          ref: ${{ env.TESSL_REF }}
-          path: code/research/tessl
       - name: Rust toolchain
         run: |
           rustup toolchain install stable --profile minimal --component clippy
@@ -520,10 +388,8 @@ jobs:
             exit 1
           fi
       - name: clippy (ojas-hip --features hip)
-        working-directory: ${{ env.OJAS }}
         run: cargo clippy --locked -p ojas-hip --features hip --all-targets -- -D warnings
       - name: test ojas-hip --features hip (HipDevice::open and copy_roundtrip)
-        working-directory: ${{ env.OJAS }}
         run: cargo test --locked --release -p ojas-hip --features hip --no-fail-fast -- --test-threads=1 --nocapture
 
   teardown-rocm-gpu:

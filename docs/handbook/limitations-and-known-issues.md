@@ -2,7 +2,7 @@
 
 _Read at ojas d405669 plus the uncommitted working tree, 2026-11-22. Claims carry file:line evidence; where code and this page disagree, the code wins._
 
-This page lists what ojas does not do, where it is restricted, and what is recorded as broken or open. It is a snapshot, not a status board. Every issue is dated by the document that recorded it, and the wording "as recorded in X on DATE; not re-run" means this page did not re-execute the check. Nothing here was built or tested while writing it. `tessl` and `ffi/gusset` live inside this monorepo; `sparsl` is an optional external repository (read at 27f0500, clean).
+This page lists what ojas does not do, where it is restricted, and what is recorded as broken or open. It is a snapshot, not a status board. Every issue is dated by the document that recorded it, and the wording "as recorded in X on DATE; not re-run" means this page did not re-execute the check. Nothing here was built or tested while writing it. `extensions/tessl` and `ffi/gusset` live inside this monorepo; `sparsl` is an optional external repository (read at 27f0500, clean).
 
 Evidence labels: **verified** means read in code or in a dated report; **inferred** means deduced; **(unverified)** means not checked.
 
@@ -71,8 +71,8 @@ Read the sources, not this summary: [bench-gpu-vs-torch.md](../bench-gpu-vs-torc
 
 ## 4. Platform constraints
 
-- **Single-clone monorepo layout.** `ojas`, `tessl`, and `ffi/gusset` live inside this repository as root Cargo workspace members (`Cargo.toml`; `AGENTS.md:41-45`). No external sibling checkouts are required, and linked `git worktree` checkouts build and test natively on Linux and macOS.
-- **macOS-only GPU crates.** `tessl` and `ojas-metal` build as stubs off macOS (section 1.4), and `ojas-cluster`'s `metal` feature is macOS-only; `ojas-qwen35` compiles on all platforms with macOS-only `tessl` config cross-checks (`ojas-qwen35/src/lib.rs:25-26`). The Metal path needs Apple Silicon with Metal 4 (AGENTS.md:28; README.md:82 records the host as an Apple M5 Pro, macOS 27). I did not find a code check of a minimum OS or GPU family in ojas itself; that requirement is enforced in tessl (unverified).
+- **Single-clone monorepo layout.** `ojas`, `extensions/tessl`, and `ffi/gusset` live inside this repository as root Cargo workspace members (`Cargo.toml`; `AGENTS.md:41-45`). No external sibling checkouts are required, and linked `git worktree` checkouts build and test natively on Linux and macOS.
+- **macOS-only GPU crates.** `extensions/tessl` and `ojas-metal` build as stubs off macOS (section 1.4), and `ojas-cluster`'s `metal` feature is macOS-only; `ojas-qwen35` compiles on all platforms with macOS-only `tessl` config cross-checks (`ojas-qwen35/src/lib.rs:25-26`). The Metal path needs Apple Silicon with Metal 4 (AGENTS.md:28; README.md:82 records the host as an Apple M5 Pro, macOS 27). I did not find a code check of a minimum OS or GPU family in ojas itself; that requirement is enforced in tessl (unverified).
 - **Toolchains.** The workspace `rust-version` is 1.100 (Cargo.toml:35), set by owner override on 2026-11-12 (AGENTS.md MSRV bullet). Go is 1.27.x in CI (test.yml env `GO_VERSION`). Rust 1.100 changed Cargo's build-dir layout: test binaries are under `target/<profile>/build/<pkg>/<hash>/out/`, so a `deps/` glob finds nothing (AGENTS.md Commands section).
 - **Machine lock.** On macOS `scripts/ci_local.sh` takes the `mac_heavy` lock, found via `OJAS_MAC_HEAVY` or a sibling path, and fails closed (exit 1) if none exists; waits are bounded and its exit codes 75 and 76 pass through (scripts/ci_local.sh header). The lock script lives outside this repo, in the Lappi-decision checkout.
 - **Linux.** The Linux CI job runs the whole workspace including wgpu on software Vulkan; the Metal stub runs, device tests do not (test.yml:101-116).
@@ -98,7 +98,7 @@ Compare: CI is `.github/workflows/test.yml` (330 lines); `scripts/ci_local.sh` i
 | Job | Lines | Runs |
 | :--- | :--- | :--- |
 | linux | test.yml:30-114 | tracked-targets guard, #[ignore]-reason check, skip/workflow/BCE guards, fmt, clippy, workspace tests (release, serialized, --no-fail-fast) with lavapipe and `OJAS_WGPU_ALLOW_CPU_ADAPTER=1` |
-| macos | test.yml:133-192 | clippy; workspace tests `--exclude ojas-metal`, its `OJAS-SKIP:` lines held to the `macos-hosted` row of `scripts/skip_counts.txt`; `cargo test -p ojas-metal --release --no-run` (build only) |
+| macos | test.yml `macos` job | clippy; the ojas-simd feature matrix; workspace tests, their `OJAS-SKIP:` lines held to the `macos-hosted` row of `scripts/skip_counts.txt`. The Metal backend's tests run in the tessl repository, not here |
 | go | test.yml:194-248 | `sitegen -check`, `benchreport plots -check`, build of libgusset.a, `go test` (Linux and macOS matrix) |
 | gpu-compile | test.yml:250-276 | `cargo check -p ojas-hip --all-targets` (no `hip` feature) |
 | msrv | test.yml:278-311 | `cargo check --workspace --all-targets` at the manifest's `rust-version` |

@@ -693,12 +693,7 @@ fn a_resident_2b_base_forward_equals_its_dense_twin_bitwise() {
         );
         return;
     }
-    let default = if cfg!(target_os = "macos") {
-        "metal"
-    } else {
-        "cpu"
-    };
-    let label = var("OJAS_QUANT_2B_BACKEND").unwrap_or_else(|| default.to_string());
+    let label = var("OJAS_QUANT_2B_BACKEND").unwrap_or_else(|| "cpu".to_string());
     match label.as_str() {
         "cpu" => {
             let cpu = ojas_cpu::CpuBackend::new(Budget::new(BUDGET))

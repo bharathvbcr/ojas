@@ -23,7 +23,7 @@ fn open_metal_engine(precision: MetalPrecision, budget: &Budget) -> Option<Emean
     let res = EmeansEngine::new(ClusterDevice::Metal { precision }, budget);
     match res {
         Err(OjasError::Unsupported { op: "emeans", .. }) => None,
-        other => panic!("expected Unsupported without external Metal backend, got {other:?}"),
+        other => panic!("expected Unsupported without ojas-cluster-metal, got {other:?}"),
     }
 }
 

@@ -66,6 +66,10 @@ fn main() -> ExitCode {
             ojas_kernelgen::generate_wgsl(),
         ),
         (
+            root.join("ojas-kernels/src/wgsl/generated_wide.wgsl"),
+            ojas_kernelgen::generate_wgsl_prelude(),
+        ),
+        (
             root.join("ojas-kernelgen/src/generated_host.rs"),
             ojas_kernelgen::generate_rust_host(),
         ),

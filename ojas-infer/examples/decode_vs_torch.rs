@@ -63,5 +63,5 @@ fn main() {
 }
 
 fn metal() -> Result<(), String> {
-    Err("the metal lane lives in standalone `tessl` (`ojas-metal`)".into())
+    Err("the metal lane lives in ojas-metal in the tessl repository".into())
 }

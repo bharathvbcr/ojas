@@ -181,11 +181,11 @@
 <p>This document specifies the architecture, integration contracts, and design rationale behind <strong>ojas</strong> and its dedicated modular extensions: <strong>tessl</strong> (Apple Silicon Metal 4 acceleration and Mac inference) and <strong>sparsl</strong> (deterministic sparse computing and scan kernels).</p>
 <hr>
 <h2 id="1-system-topology--ecosystem-roles">1. System Topology &amp; Ecosystem Roles <a class="anchor" href="#1-system-topology--ecosystem-roles" aria-label="Link to this section">#</a></h2>
-<p>Dependency direction is a strict one-way external DAG (<code>gusset &lt;- ojas &lt;- tessl</code>): the hardware-neutral <code>ojas</code> framework and in-process FFI bridge (<code>ffi/gusset</code>) live in <code>github.com/bharathvbcr/ojas</code>, while <code>tessl</code> (Apple Silicon Metal 4 extension and Mac inference engine, hosting <code>ojas-metal</code>, <code>ojas-cluster-metal</code>, and <code>ojas-qwen35-metal</code>), <code>sparsl</code> (optional sparse computing extension), and <code>ojas-cuda</code> (private NVIDIA CUDA backend) live in separate external repositories:</p>
+<p>The public runtime (<code>ojas</code>) and vendored Rust/Go FFI bridge (<code>ffi/gusset</code>) live in <code>github.com/bharathvbcr/ojas</code>, while the Apple Silicon Metal 4 extension (<code>tessl</code>, including <code>ojas-metal</code>, <code>ojas-cluster-metal</code>, and <code>ojas-qwen35-metal</code>), <code>sparsl</code> (optional sparse computing extension), and <code>ojas-cuda</code> (private NVIDIA CUDA backend) live in separate repositories with a strict one-way dependency graph (<code>gusset &lt;- ojas &lt;- tessl</code>):</p>
 <figure class="diagram" aria-labelledby="diagram-1-title"><pre class="mermaid">flowchart TD
-    accTitle: System topology of ojas with standalone tessl and sparsl extensions
-    accDescr: Shows the central hardware-neutral ojas workspace crates consumed one-way by standalone tessl (hosting ojas-metal, ojas-cluster-metal, and ojas-qwen35-metal), private ojas-cuda, and optional sparsl.
-    subgraph UniversalCore[&#34;Central Universal Framework: ojas&#34;]
+    accTitle: System topology of ojas with tessl and sparsl extensions
+    accDescr: Shows the central ojas workspace crates feeding one-way into the dedicated tessl Metal 4 repository (ojas-metal, ojas-cluster-metal, ojas-qwen35-metal) and connecting optionally to the sparsl sparse computing extension.
+    subgraph UniversalCore[&#34;Central Universal Framework: ojas (github.com/bharathvbcr/ojas)&#34;]
         Core[&#34;ojas-core (Tensor, DType, Budget, OjasError, HAL Traits)&#34;]
         Tape[&#34;ojas-autograd (Dynamic Tape, Var, f64 Gradcheck)&#34;]
         Cpu[&#34;ojas-cpu (CpuBackend, Numerics::Exact, Packed GEMM)&#34;]
@@ -196,7 +196,7 @@
         Core --&gt; PortBe
     end
 
-    subgraph AppleExtension[&#34;Standalone Metal 4 Extension: github.com/bharathvbcr/tessl&#34;]
+    subgraph AppleExtension[&#34;Dedicated Metal 4 Extension: tessl (github.com/bharathvbcr/tessl)&#34;]
         MetalAd[&#34;ojas-metal / ojas-cluster-metal / ojas-qwen35-metal&#34;]
         SharedBuf[&#34;SharedBuf (StorageModeShared UMA)&#34;]
         Pool[&#34;BufferPool with BudgetTrimHandler&#34;]
@@ -212,42 +212,29 @@
         SparseRep --&gt; SparseKern --&gt; SparseGates
     end
 
-    MetalAd --&gt;|One-way dep on ojas-core / ojas-io| Core
-    Core -.-&gt;|Sparse Matrices &amp; Masking| SparseRep</pre><figcaption id="diagram-1-title">System topology of ojas with standalone tessl and sparsl extensions</figcaption></figure>
+    MetalAd --&gt;|depends one-way on| Core
+    Core -.-&gt;|Sparse Matrices &amp; Masking| SparseRep</pre><figcaption id="diagram-1-title">System topology of ojas with tessl and sparsl extensions</figcaption></figure>
 <h3 id="role-separation-matrix">Role Separation Matrix <a class="anchor" href="#role-separation-matrix" aria-label="Link to this section">#</a></h3>
 <div class="table-wrap"><table>
 <thead><tr><th>Component</th><th>Location / Repository</th><th>Primary Role</th><th>Target Hardware</th><th>Code Duplication Rule</th></tr></thead>
 <tbody>
-<tr><td><strong><code>ojas</code></strong></td><td><code>github.com/bharathvbcr/ojas</code> (workspace root)</td><td>Central universal training framework, autograd tape, budget ledger, CPU reference</td><td>Universal (x86_64, aarch64; CPU, wgpu)</td><td>Authoritative owner of tensors, budgets, training loops, and validation contracts; zero dependencies on <code>tessl</code></td></tr>
-<tr><td><strong><code>tessl</code></strong></td><td><code>github.com/bharathvbcr/tessl</code> (external, public)</td><td>Dedicated Apple Silicon / Metal 4 acceleration, <code>ojas-metal</code>, <code>ojas-cluster-metal</code>, <code>ojas-qwen35-metal</code>, and high-throughput Mac inference</td><td>Apple Silicon M-series (macOS 26+, Metal 4)</td><td>Single canonical source for Metal kernels (<code>DEP_TESSL_KERNELS</code>), <code>ojas-metal</code>, and Mac inference engines; consumes <code>ojas</code> one-way</td></tr>
+<tr><td><strong><code>ojas</code></strong></td><td><code>github.com/bharathvbcr/ojas</code> (workspace root)</td><td>Central universal training framework, autograd tape, budget ledger, CPU reference</td><td>Universal (x86_64, aarch64; CPU, wgpu, HIP)</td><td>Authoritative owner of tensors, budgets, training loops, and validation contracts; zero dependency on <code>tessl</code></td></tr>
+<tr><td><strong><code>tessl</code></strong></td><td><code>github.com/bharathvbcr/tessl</code> (external, depends one-way on <code>ojas</code>)</td><td>Dedicated Apple Silicon / Metal 4 acceleration (<code>ojas-metal</code>, <code>ojas-cluster-metal</code>, <code>ojas-qwen35-metal</code>) and Mac inference</td><td>Apple Silicon M-series (macOS 26+, Metal 4; target-gated stub off macOS)</td><td>Canonical source for Metal kernels (<code>DEP_TESSL_KERNELS</code>) and Mac inference engines; no generic training loops</td></tr>
 <tr><td><strong><code>gusset</code></strong></td><td><code>github.com/bharathvbcr/ojas</code> (<code>ffi/gusset</code>)</td><td>In-process Rust-to-Go FFI runtime contract (panic firewall, bounded concurrency, allocator accounting)</td><td>Unix (Linux, macOS)</td><td>Single umbrella staticlib (<code>ojas-gusset-engine</code> -&gt; <code>libgusset.a</code>) per Go binary</td></tr>
 <tr><td><strong><code>sparsl</code></strong></td><td><code>github.com/bharathvbcr/sparsl</code> (external, optional)</td><td>Dedicated sparse computing, SpMV, and affine prefix scan substrate</td><td>Generic CPU (SIMD), optional Apple Silicon Metal</td><td>Canonical source for sparse matrix representations and scan algorithms; no dense tensor runtime duplication</td></tr>
-<tr><td><strong><code>ojas-cuda</code></strong></td><td>private repository (external, optional)</td><td>NVIDIA CUDA backend</td><td>NVIDIA CUDA GPUs</td><td>Implements <code>ojas_core::Backend</code> from outside the workspace; nothing in <code>ojas</code> or <code>tessl</code> depends on it</td></tr>
+<tr><td><strong><code>ojas-cuda</code></strong></td><td>private repository (external, optional)</td><td>NVIDIA CUDA backend</td><td>—</td><td>Implements <code>ojas_core::Backend</code> from outside the workspace; nothing in ojas depends on it</td></tr>
 </tbody></table></div>
 <hr>
-<h2 id="2-strict-one-way-dependency-dag-gusset---ojas---tessl">2. Strict One-Way Dependency DAG (<code>gusset &lt;- ojas &lt;- tessl</code>) <a class="anchor" href="#2-strict-one-way-dependency-dag-gusset---ojas---tessl" aria-label="Link to this section">#</a></h2>
-<p><code>ojas</code> stays strictly hardware-neutral and declares zero dependencies on <code>tessl</code>, <code>ojas-metal</code>, <code>sparsl</code>, or <code>ojas-cuda</code>:</p>
-<h3 id="1-independent-release-cadences-without-cycles">1. Independent Release Cadences Without Cycles <a class="anchor" href="#1-independent-release-cadences-without-cycles" aria-label="Link to this section">#</a></h3>
+<h2 id="2-one-way-dependency-graph--modular-boundaries">2. One-Way Dependency Graph &amp; Modular Boundaries <a class="anchor" href="#2-one-way-dependency-graph--modular-boundaries" aria-label="Link to this section">#</a></h2>
+<p>To avoid Cargo <code>links = &#34;tessl&#34;</code> collisions and circular workspace dependencies, the ecosystem enforces a strict one-way dependency graph: <strong><code>gusset &lt;- ojas &lt;- tessl</code></strong>.</p>
 <ul>
-<li><strong><code>ojas</code> builds standalone:</strong> A single <code>git clone</code> of <code>ojas</code> builds and passes all CPU, WGPU, and Go tests on Linux and macOS without Xcode Metal toolchains or a <code>tessl</code> checkout.
+<li><strong><code>ojas</code> never depends on <code>tessl</code>:</strong> Every crate in <code>github.com/bharathvbcr/ojas</code> builds and tests in complete isolation without <code>tessl</code> or Apple Metal toolchains. Host-neutral types and CPU implementations (<code>ojas-cluster</code>, <code>ojas-qwen35</code>, <code>ojas-core</code>, <code>ojas-device</code>) remain in <code>ojas</code>.
 </li>
-<li><strong><code>tessl</code> owns all Metal runtime and inference releases:</strong> Standalone <code>bharathvbcr/tessl</code> hosts <code>tessl</code>, <code>ojas-metal</code>, <code>ojas-cluster-metal</code>, and <code>ojas-qwen35-metal</code>, consuming <code>ojas-*</code> crates one-way and pinning its validated <code>ojas</code> commit in <code>tessl/OJAS_PIN</code>.
+<li><strong><code>tessl</code> depends one-way on <code>ojas</code>:</strong> <code>github.com/bharathvbcr/tessl</code> owns <code>tessl</code>, <code>ojas-metal</code>, <code>ojas-cluster-metal</code>, and <code>ojas-qwen35-metal</code>, resolving <code>ojas-*</code> crates via pinned git dependencies in standalone builds or via <code>[patch.&#34;https://github.com/bharathvbcr/ojas.git&#34;]</code> for local sibling co-development.
 </li>
-<li><strong>No circular path dependencies:</strong> Because <code>ojas</code> never depends on <code>tessl</code>, linked <code>git worktree</code> checkouts and independent crates.io publishing work cleanly without circular Cargo graph cycles.
+<li><strong><code>ffi/gusset</code> stays vendored in <code>ojas</code>:</strong> <code>ffi/gusset</code> remains vendored inside <code>ojas</code> so <code>ojas-gusset-engine</code> builds self-contained.
 </li>
-</ul>
-<h3 id="2-synchronized-downstream-pins">2. Synchronized Downstream Pins <a class="anchor" href="#2-synchronized-downstream-pins" aria-label="Link to this section">#</a></h3>
-<ul>
-<li>Downstream consumers (<code>ojas-cuda</code> and <code>Lappi-decision</code>) lock a validated <code>(ojas, tessl)</code> commit pair (<code>OJAS_PIN</code> + <code>TESSL_PIN</code> in <code>ojas-cuda</code>, <code>upstream.lock.json</code> in <code>Lappi-decision</code>), and CI verifies that the pinned <code>tessl</code> commit&#39;s <code>OJAS_PIN</code> matches the downstream <code>ojas</code> pin.
-</li>
-<li>While <code>ojas-core</code> and <code>ojas-io</code> remain unpublished on crates.io, downstream workspaces retain <code>[patch.crates-io]</code> overrides pointing at their sibling <code>ojas</code> checkout.
-</li>
-</ul>
-<h3 id="3-external-extensions-remain-decoupled">3. External Extensions Remain Decoupled <a class="anchor" href="#3-external-extensions-remain-decoupled" aria-label="Link to this section">#</a></h3>
-<ul>
-<li><strong><code>sparsl</code> stays external:</strong> No <code>ojas</code> manifest depends on <code>sparsl</code>; keeping it separate avoids pulling its heavy mutation and property-test suites into every dense-training build.
-</li>
-<li><strong><code>ojas-cuda</code> stays private and external:</strong> <code>ojas-cuda</code> continues to build beside this repository (<code>../ojas-cuda</code>) against <code>ojas-core</code> and sibling crates via its <code>OJAS_PIN</code> contract, with zero reverse dependencies from public <code>ojas</code> or <code>tessl</code>.
+<li><strong>External Extensions Remain Decoupled:</strong> Neither <code>sparsl</code> nor <code>ojas-cuda</code> is depended on by any <code>ojas</code> manifest.
 </li>
 </ul>
 <hr>
@@ -311,10 +298,7 @@
     <nav class="ref-toc" aria-label="On this page"><p>On this page</p><ol>
 <li><a href="#1-system-topology--ecosystem-roles">1. System Topology &amp; Ecosystem Roles</a></li>
 <li class="sub"><a href="#role-separation-matrix">Role Separation Matrix</a></li>
-<li><a href="#2-strict-one-way-dependency-dag-gusset---ojas---tessl">2. Strict One-Way Dependency DAG (gusset &lt;- ojas &lt;- tessl)</a></li>
-<li class="sub"><a href="#1-independent-release-cadences-without-cycles">1. Independent Release Cadences Without Cycles</a></li>
-<li class="sub"><a href="#2-synchronized-downstream-pins">2. Synchronized Downstream Pins</a></li>
-<li class="sub"><a href="#3-external-extensions-remain-decoupled">3. External Extensions Remain Decoupled</a></li>
+<li><a href="#2-one-way-dependency-graph--modular-boundaries">2. One-Way Dependency Graph &amp; Modular Boundaries</a></li>
 <li><a href="#3-integration-contracts--shared-memory-architecture">3. Integration Contracts &amp; Shared Memory Architecture</a></li>
 <li class="sub"><a href="#shared-memory-pools-zero-copy-uma">Shared Memory Pools (Zero-Copy UMA)</a></li>
 <li class="sub"><a href="#sparse-substrate-interoperability">Sparse Substrate Interoperability</a></li>
