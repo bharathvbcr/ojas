@@ -388,8 +388,9 @@ fn batch_norm_matches_cpu_on_a_tiny_row_and_faults_where_the_cpu_does() {
 
 /// clip_grad_norm: a gradient whose true norm (about 5.4e38) overflows must
 /// fault, as on the CPU, never report 0; a finite norm past 2^126 (2e38,
-/// clipped to 1e30, so the scale 5e-9 is normal) and a tiny one match the
-/// CPU's norm and clipped gradients.
+/// clipped to 1e30, so the scale 5e-9 is normal), one spread over a chunk
+/// past 2^126 and one below it, and a tiny one match the CPU's norm and
+/// clipped gradients.
 #[test]
 fn clip_grad_norm_faults_on_an_overflowing_norm_and_matches_past_2_pow_126() {
     let run = |grads: &[f32], max_norm: f32| {
@@ -407,9 +408,17 @@ fn clip_grad_norm_faults_on_an_overflowing_norm_and_matches_past_2_pow_126() {
             .and_then(|n| Ok((n, cg[0].to_f32_vec()?)));
         (gn, cn)
     };
+    // Two 4096-element chunks: the first's max is past 2^126 (scale 2^126),
+    // the second's is 3e37 (its own max as the scale), so the finish
+    // rescales a scale below 2^126 to 2^126.
+    let mut two_chunks = vec![0.0f32; 8192];
+    two_chunks[0] = 2e38;
+    two_chunks[4096] = 3e37;
+    two_chunks[5000] = -1e37;
     for (label, grads, max_norm) in [
         ("past 2^126", &[2e38f32][..], 1e30f32),
         ("two past 2^126", &[1.5e38, -1e38, 0.0, 1e30][..], 1e30),
+        ("chunks either side of 2^126", &two_chunks[..], 1e30),
         ("tiny", &TINY[..], 1.0),
     ] {
         let (gn, cn) = run(grads, max_norm);
