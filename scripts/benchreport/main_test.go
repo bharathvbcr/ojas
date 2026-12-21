@@ -1022,9 +1022,10 @@ const wantSumCancel = 1.0
 func writeCheckDocsRepo(t *testing.T, extra map[string]string) string {
 	t.Helper()
 	files := map[string]string{
-		"README.md":       "# ojas\nClean doc.\n",
-		"docs/status.md":  "# status\nClean doc.\n",
-		"site/index.html": "<html><body>Clean page</body></html>\n",
+		"README.md":                  "# ojas\nClean doc.\n",
+		"docs/status.md":             "# status\nClean doc.\n",
+		"docs/modular-extensions.md": "# modular extensions\nClean doc.\n",
+		"site/index.html":            "<html><body>Clean page</body></html>\n",
 	}
 	for k, v := range extra {
 		files[k] = v
@@ -1114,7 +1115,7 @@ func TestCheckDocsRejectsTmpScripts(t *testing.T) {
 
 	// /tmp/ script inside a referenced bench/results summary.
 	dir2 := writeCheckDocsRepo(t, map[string]string{
-		"README.md":                               "See `bench/results/2026-11-02-tmp/summary.md`.\n",
+		"README.md": "See `bench/results/2026-11-02-tmp/summary.md`.\n",
 		"bench/results/2026-11-02-tmp/summary.md": "Command: python3 /tmp/run_bench.py\n",
 	})
 	out.Reset()
@@ -1147,8 +1148,8 @@ func TestCheckDocsResolvesDocRelativeBenchResults(t *testing.T) {
 	if code := runCheckDocs(dir, &out, &errb); code != 0 {
 		t.Fatalf("exit %d, stdout %q, stderr %q; want 0", code, out.String(), errb.String())
 	}
-	if !strings.Contains(out.String(), "3 docs checked") {
-		t.Errorf("stdout %q does not confirm 3 docs checked", out.String())
+	if !strings.Contains(out.String(), "4 docs checked") {
+		t.Errorf("stdout %q does not confirm 4 docs checked", out.String())
 	}
 }
 
@@ -1169,7 +1170,7 @@ func TestCheckDocsRejectsProvenanceImports(t *testing.T) {
 
 func TestCheckDocsRejectsExceeds10Percent(t *testing.T) {
 	dir := writeCheckDocsRepo(t, map[string]string{
-		"docs/status.md":                               "See `bench/results/gemm_panel_walk_m5pro.txt`.\n",
+		"docs/status.md": "See `bench/results/gemm_panel_walk_m5pro.txt`.\n",
 		"docs/bench/results/gemm_panel_walk_m5pro.txt": "walk_nn_lmhead_50304 (self-spread 27.0%)\n  EXCEEDS 10%: ratios below are not comparable\n",
 	})
 	var out, errb bytes.Buffer
@@ -1203,7 +1204,7 @@ func TestCheckDocsRejectsRefusedPairedVerdicts(t *testing.T) {
 func TestCheckDocsSubdirLocalFlatResult(t *testing.T) {
 	// Clean doc-relative flat file passes.
 	dir := writeCheckDocsRepo(t, map[string]string{
-		"docs/status.md":                                        "Raw file: `bench/results/qwen35_prefill_score_h2h_m5pro.txt`.\n",
+		"docs/status.md": "Raw file: `bench/results/qwen35_prefill_score_h2h_m5pro.txt`.\n",
 		"docs/bench/results/qwen35_prefill_score_h2h_m5pro.txt": "git: abcdef (dirty files: 0)\nscore ok\n",
 	})
 	var out, errb bytes.Buffer
@@ -1233,5 +1234,65 @@ func TestCheckDocsSubdirLocalFlatResult(t *testing.T) {
 	}
 	if !strings.Contains(errb.String(), "dirty git tree (dirty files: 3)") {
 		t.Errorf("stderr %q does not mention dirty git tree", errb.String())
+	}
+}
+
+func TestCheckDocsRejectsSiblingRepoPaths(t *testing.T) {
+	cases := map[string]struct {
+		doc  string
+		want string
+	}{
+		"SpikeTrack path in modular-extensions": {
+			doc:  "See `SpikeTrack/bench/results/coreml-trunk/README.md`.\n",
+			want: "SpikeTrack/bench/results/coreml-trunk/README.md",
+		},
+		"gemma-metal decisions in modular-extensions": {
+			doc:  "The Gemma half is `gemma-metal/DECISIONS.md` D20.\n",
+			want: "gemma-metal/DECISIONS.md",
+		},
+		"gemma-metal bench results in modular-extensions": {
+			doc:  "Measured in `gemma-metal/bench/results/gemv_fraction_of_peak_20261104/`.\n",
+			want: "gemma-metal/bench/results/gemv_fraction_of_peak_20261104/",
+		},
+	}
+	for name, tc := range cases {
+		dir := writeCheckDocsRepo(t, map[string]string{
+			"docs/modular-extensions.md": tc.doc,
+		})
+		var out, errb bytes.Buffer
+		if code := runCheckDocs(dir, &out, &errb); code == 0 {
+			t.Errorf("%s: exit 0 on sibling-repo path; want non-zero", name)
+			continue
+		}
+		if !strings.Contains(errb.String(), "external sibling-repo path") || !strings.Contains(errb.String(), tc.want) {
+			t.Errorf("%s: stderr %q does not flag %q", name, errb.String(), tc.want)
+		}
+	}
+}
+
+func TestCheckDocsRejectsNonQuietArtifact(t *testing.T) {
+	dir := writeCheckDocsRepo(t, map[string]string{
+		"docs/modular-extensions.md":                     "See `bench/results/2026-10-30-gemm-class/summary.md`.\n",
+		"bench/results/2026-10-30-gemm-class/summary.md": "The machine had load averages of 7-10, so it was not quiet.\n",
+	})
+	var out, errb bytes.Buffer
+	if code := runCheckDocs(dir, &out, &errb); code == 0 {
+		t.Fatalf("exit 0 on non-quiet bench/results summary; want non-zero")
+	}
+	if !strings.Contains(errb.String(), "not quiet") {
+		t.Errorf("stderr %q does not mention non-quiet run", errb.String())
+	}
+}
+
+func TestCheckDocsAllowsRetractedModularExtensions(t *testing.T) {
+	dir := writeCheckDocsRepo(t, map[string]string{
+		"docs/modular-extensions.md": "# Modular Extensions\n\n" +
+			"External SpikeTrack and gemma-metal figures are retracted and unverified in this repo.\n" +
+			"See `bench/results/2026-11-04-conv2d-tensorops/README.md` for opt-in Conv2dTensorOps caveats.\n",
+		"bench/results/2026-11-04-conv2d-tensorops/README.md": "# Conv2dTensorOps\nOpt-in route, defaults to Off.\n",
+	})
+	var out, errb bytes.Buffer
+	if code := runCheckDocs(dir, &out, &errb); code != 0 {
+		t.Fatalf("exit %d on clean retracted modular-extensions.md, stderr %q; want 0", code, errb.String())
 	}
 }

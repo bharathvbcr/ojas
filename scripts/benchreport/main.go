@@ -5432,15 +5432,17 @@ func sweepFit(args []string, w *strings.Builder) (int, error) {
 var defaultProvenanceDocs = []string{
 	"README.md",
 	"docs/status.md",
+	"docs/modular-extensions.md",
 	"site/index.html",
 }
 
 var (
-	reBenchResultRef = regexp.MustCompile(`bench/results/([A-Za-z0-9][A-Za-z0-9._-]*)(?:/([A-Za-z0-9._/-]+))?(?::([0-9,-]+))?`)
-	reDirtyFiles     = regexp.MustCompile(`(?i)dirty files:\s*([0-9]+)`)
-	reTmpScript      = regexp.MustCompile(`(?:^|[\s"'` + "`" + `(>])(/tmp/[A-Za-z0-9._/-]+)`)
-	reProvenanceItem = regexp.MustCompile("^\\s*-\\s*`([^`]+)`")
-	reRefusedVerdict = regexp.MustCompile(`(?i)(?:no verdict|refused by bench_paired|"(?:verdict|status)"\s*:\s*"refused")`)
+	reBenchResultRef  = regexp.MustCompile(`bench/results/([A-Za-z0-9][A-Za-z0-9._-]*)(?:/([A-Za-z0-9._/-]+))?(?::([0-9,-]+))?`)
+	reDirtyFiles      = regexp.MustCompile(`(?i)dirty files:\s*([0-9]+)`)
+	reTmpScript       = regexp.MustCompile(`(?:^|[\s"'` + "`" + `(>])(/tmp/[A-Za-z0-9._/-]+)`)
+	reSiblingRepoPath = regexp.MustCompile(`(?:^|[\s"'` + "`" + `(>./])((?:SpikeTrack|gemma-metal)/[A-Za-z0-9._/-]*)`)
+	reProvenanceItem  = regexp.MustCompile("^\\s*-\\s*`([^`]+)`")
+	reRefusedVerdict  = regexp.MustCompile(`(?i)(?:no verdict|refused by bench_paired|"(?:verdict|status)"\s*:\s*"refused")`)
 )
 
 func resolveBenchResultsBase(root, doc string) string {
@@ -5518,6 +5520,10 @@ func checkDocs(root string, docFiles []string) ([]string, error) {
 			for _, m := range reTmpScript.FindAllStringSubmatch(line, -1) {
 				tmpPath := strings.TrimRight(m[1], ".,;:")
 				add(fmt.Sprintf("%s:%d: uncommitted /tmp/ script path %q", doc, lineNo, tmpPath))
+			}
+			for _, m := range reSiblingRepoPath.FindAllStringSubmatch(line, -1) {
+				sibPath := strings.TrimRight(m[1], ".,;:")
+				add(fmt.Sprintf("%s:%d: external sibling-repo path %q is not verifiable in this repository", doc, lineNo, sibPath))
 			}
 			for _, m := range reBenchResultRef.FindAllStringSubmatch(line, -1) {
 				rawRef := m[0]
@@ -5647,6 +5653,14 @@ func checkDocs(root string, docFiles []string) ([]string, error) {
 					for _, al := range artLines {
 						if reRefusedVerdict.MatchString(al) {
 							add(fmt.Sprintf("%s:%d: %s: %s records a refused paired verdict", doc, lineNo, rawRef, relArt))
+							break
+						}
+					}
+
+					// 6. Non-quiet machine caveat check (e.g. load 7-10 logs marked "not quiet").
+					for _, al := range artLines {
+						if strings.Contains(strings.ToLower(al), "not quiet") {
+							add(fmt.Sprintf("%s:%d: %s: %s records a non-quiet run (\"not quiet\")", doc, lineNo, rawRef, relArt))
 							break
 						}
 					}
