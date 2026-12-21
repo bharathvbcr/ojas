@@ -12,11 +12,22 @@ use ojas_core::step::AdapterMode;
 use ojas_core::{rope_tables_1d, BackendCore, Budget, DType, OjasError, RopeScaling, Tensor};
 
 use crate::exec::Executor;
-use crate::layers::{Embedding, Linear, RmsNorm};
+use crate::layers::{BoundLinear, Embedding, Linear, RmsNorm};
 use crate::module::Module;
-use crate::param::ParamStore;
+use crate::param::{ParamStore, Parameter};
 
 const SWAP_TIME_HEADS: [usize; 4] = [0, 2, 1, 3];
+
+/// Activation checkpointing policy for [`DenseCausalLm::forward_hidden_with_options`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ActivationCheckpoint {
+    /// Retain every intermediate activation during forward (no recomputation).
+    #[default]
+    Off,
+    /// Wrap each [`TransformerBlock`] in [`Executor::checkpoint`], dropping
+    /// block-internal activations during forward and recomputing them during backward.
+    Blocks,
+}
 
 /// Rotary positional embedding (`RoPE`) table and applicator.
 ///
@@ -233,6 +244,62 @@ impl RotaryEmbedding {
             &[seq_len, self.head_dim],
             budget,
         )?;
+        Ok((cos, sin))
+    }
+
+    /// Return `(cos, sin)` tables of shape `[T_total, head_dim]` for a packed
+    /// multi-sequence batch whose segment boundaries are `cu_seqlens`
+    /// (`[0, s1, s2, ..., T_total]`).
+    ///
+    /// Each segment `cu_seqlens[i]..cu_seqlens[i + 1]` receives independent
+    /// RoPE positions `0..(cu_seqlens[i + 1] - cu_seqlens[i])`, guaranteeing
+    /// strict positional isolation across packed boundaries.
+    pub fn cos_sin_packed(
+        &self,
+        cu_seqlens: &[u32],
+        budget: &Budget,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        const OP: &str = "RotaryEmbedding::cos_sin_packed";
+        validate_cu_seqlens(OP, cu_seqlens, None)?;
+        let total_len = *cu_seqlens.last().unwrap() as usize;
+        let max_seg = cu_seqlens
+            .windows(2)
+            .map(|w| (w[1] - w[0]) as usize)
+            .max()
+            .unwrap_or(0);
+        if max_seg > self.max_seq_len {
+            return Err(OjasError::OutOfRange {
+                op: OP,
+                detail: format!(
+                    "packed segment length ({max_seg}) exceeds max_seq_len ({})",
+                    self.max_seq_len
+                ),
+            });
+        }
+        if cu_seqlens.len() == 2 {
+            return self.cos_sin_slice(0, total_len, budget);
+        }
+        let n = total_len
+            .checked_mul(self.head_dim)
+            .ok_or_else(|| OjasError::OutOfRange {
+                op: OP,
+                detail: format!(
+                    "packed RoPE size {total_len} * {} overflows usize",
+                    self.head_dim
+                ),
+            })?;
+        let src_cos = self.cos.f32_slice()?;
+        let src_sin = self.sin.f32_slice()?;
+        let mut cos_vals = Vec::with_capacity(n);
+        let mut sin_vals = Vec::with_capacity(n);
+        for w in cu_seqlens.windows(2) {
+            let seg_len = (w[1] - w[0]) as usize;
+            let end = seg_len * self.head_dim;
+            cos_vals.extend_from_slice(&src_cos[..end]);
+            sin_vals.extend_from_slice(&src_sin[..end]);
+        }
+        let cos = Tensor::from_f32(&cos_vals, &[total_len, self.head_dim], budget)?;
+        let sin = Tensor::from_f32(&sin_vals, &[total_len, self.head_dim], budget)?;
         Ok((cos, sin))
     }
 
@@ -551,13 +618,64 @@ impl GroupedQueryAttention {
         self.head_dim
     }
 
-    /// Execute grouped-query causal self-attention with an explicit RoPE
-    /// position `offset` on rank-3 `[B, T, hidden_size]` input.
-    pub fn forward_with_offset<E: Executor>(
+    /// Construct a `GroupedQueryAttention` directly from pre-built sublayers
+    /// (used by checkpoint loaders to avoid allocating throwaway weights).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_parts(
+        q_proj: Linear,
+        k_proj: Linear,
+        v_proj: Linear,
+        o_proj: Linear,
+        q_norm: Option<RmsNorm>,
+        k_norm: Option<RmsNorm>,
+        rope: RotaryEmbedding,
+        window: Option<usize>,
+        hidden_size: usize,
+        num_heads: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+    ) -> Self {
+        Self {
+            q_proj,
+            k_proj,
+            v_proj,
+            o_proj,
+            q_norm,
+            k_norm,
+            rope,
+            window,
+            hidden_size,
+            num_heads,
+            num_kv_heads,
+            head_dim,
+        }
+    }
+
+    /// Bind all attention parameters onto `exec` before entering a checkpointed segment.
+    pub(crate) fn bind<E: Executor>(
         &self,
         exec: &mut E,
+    ) -> Result<BoundGroupedQueryAttention<E::Value>, OjasError> {
+        Ok(BoundGroupedQueryAttention {
+            q_proj: self.q_proj.bind(exec)?,
+            k_proj: self.k_proj.bind(exec)?,
+            v_proj: self.v_proj.bind(exec)?,
+            o_proj: self.o_proj.bind(exec)?,
+            q_norm: self.q_norm.as_ref().map(|n| n.bind(exec)).transpose()?,
+            k_norm: self.k_norm.as_ref().map(|n| n.bind(exec)).transpose()?,
+        })
+    }
+
+    /// Execute grouped-query causal self-attention using pre-bound parameters,
+    /// pre-sliced `(cos, sin)` RoPE tables, and optional packed `cu_seqlens`.
+    pub(crate) fn forward_bound<E: Executor>(
+        &self,
+        exec: &mut E,
+        bound: &BoundGroupedQueryAttention<E::Value>,
         input: E::Value,
-        offset: usize,
+        cos: &Tensor,
+        sin: &Tensor,
+        cu_seqlens: Option<&[u32]>,
     ) -> Result<E::Value, OjasError> {
         const OP: &str = "GroupedQueryAttention::forward";
         let shape = exec.shape_of(&input)?;
@@ -577,34 +695,70 @@ impl GroupedQueryAttention {
             });
         }
 
-        let q = self.q_proj.forward(exec, input.clone())?;
-        let k = self.k_proj.forward(exec, input.clone())?;
-        let v = self.v_proj.forward(exec, input)?;
+        let q = Linear::forward_bound(exec, &bound.q_proj, input.clone())?;
+        let k = Linear::forward_bound(exec, &bound.k_proj, input.clone())?;
+        let v = Linear::forward_bound(exec, &bound.v_proj, input)?;
 
         let q = exec.reshape(&q, &[batch, seq_len, self.num_heads, self.head_dim])?;
         let k = exec.reshape(&k, &[batch, seq_len, self.num_kv_heads, self.head_dim])?;
         let v = exec.reshape(&v, &[batch, seq_len, self.num_kv_heads, self.head_dim])?;
 
-        let q = match &self.q_norm {
-            Some(norm) => norm.forward(exec, q)?,
-            None => q,
+        let q = match (&self.q_norm, &bound.q_norm) {
+            (Some(norm), Some(w)) => norm.forward_bound(exec, w, q)?,
+            _ => q,
         };
-        let k = match &self.k_norm {
-            Some(norm) => norm.forward(exec, k)?,
-            None => k,
+        let k = match (&self.k_norm, &bound.k_norm) {
+            (Some(norm), Some(w)) => norm.forward_bound(exec, w, k)?,
+            _ => k,
         };
 
-        let (q, k) = self.rope.apply_qk(exec, &q, &k, offset)?;
+        let q = exec.rope(&q, cos, sin)?;
+        let k = exec.rope(&k, cos, sin)?;
 
         let q = exec.permute(&q, &SWAP_TIME_HEADS)?;
         let k = exec.permute(&k, &SWAP_TIME_HEADS)?;
         let v = exec.permute(&v, &SWAP_TIME_HEADS)?;
 
-        let attn = exec.causal_sdpa(&q, &k, &v, self.window)?;
+        let attn = match cu_seqlens {
+            Some(cu) => exec.attention_packed(&q, &k, &v, true, self.window, None, cu.to_vec())?,
+            None => exec.causal_sdpa(&q, &k, &v, self.window)?,
+        };
         let attn = exec.permute(&attn, &SWAP_TIME_HEADS)?;
         let attn = exec.reshape(&attn, &[batch, seq_len, self.num_heads * self.head_dim])?;
-        self.o_proj.forward(exec, attn)
+        Linear::forward_bound(exec, &bound.o_proj, attn)
     }
+
+    /// Execute grouped-query causal self-attention with an explicit RoPE
+    /// position `offset` on rank-3 `[B, T, hidden_size]` input.
+    pub fn forward_with_offset<E: Executor>(
+        &self,
+        exec: &mut E,
+        input: E::Value,
+        offset: usize,
+    ) -> Result<E::Value, OjasError> {
+        const OP: &str = "GroupedQueryAttention::forward";
+        let shape = exec.shape_of(&input)?;
+        let &[_, seq_len, _] = shape.as_slice() else {
+            return Err(OjasError::Shape {
+                op: OP,
+                detail: format!("expected rank-3 [B, T, hidden_size] input, got {shape:?}"),
+            });
+        };
+        let (cos, sin) = self
+            .rope
+            .cos_sin_slice(offset, seq_len, exec.backend().budget())?;
+        let bound = self.bind(exec)?;
+        self.forward_bound(exec, &bound, input, &cos, &sin, None)
+    }
+}
+
+pub(crate) struct BoundGroupedQueryAttention<V> {
+    q_proj: BoundLinear<V>,
+    k_proj: BoundLinear<V>,
+    v_proj: BoundLinear<V>,
+    o_proj: BoundLinear<V>,
+    q_norm: Option<V>,
+    k_norm: Option<V>,
 }
 
 impl Module for GroupedQueryAttention {
@@ -686,12 +840,40 @@ impl SwiGluMlp {
     }
 }
 
+pub(crate) struct BoundSwiGluMlp<V> {
+    gate_proj: BoundLinear<V>,
+    up_proj: BoundLinear<V>,
+    down_proj: BoundLinear<V>,
+}
+
+impl SwiGluMlp {
+    pub(crate) fn bind<E: Executor>(
+        &self,
+        exec: &mut E,
+    ) -> Result<BoundSwiGluMlp<E::Value>, OjasError> {
+        Ok(BoundSwiGluMlp {
+            gate_proj: self.gate_proj.bind(exec)?,
+            up_proj: self.up_proj.bind(exec)?,
+            down_proj: self.down_proj.bind(exec)?,
+        })
+    }
+
+    pub(crate) fn forward_bound<E: Executor>(
+        exec: &mut E,
+        bound: &BoundSwiGluMlp<E::Value>,
+        input: E::Value,
+    ) -> Result<E::Value, OjasError> {
+        let gate = Linear::forward_bound(exec, &bound.gate_proj, input.clone())?;
+        let up = Linear::forward_bound(exec, &bound.up_proj, input)?;
+        let hidden = exec.swiglu(&gate, &up)?;
+        Linear::forward_bound(exec, &bound.down_proj, hidden)
+    }
+}
+
 impl Module for SwiGluMlp {
     fn forward<E: Executor>(&self, exec: &mut E, input: E::Value) -> Result<E::Value, OjasError> {
-        let gate = self.gate_proj.forward(exec, input.clone())?;
-        let up = self.up_proj.forward(exec, input)?;
-        let hidden = exec.swiglu(&gate, &up)?;
-        self.down_proj.forward(exec, hidden)
+        let bound = self.bind(exec)?;
+        Self::forward_bound(exec, &bound, input)
     }
 }
 
@@ -830,6 +1012,47 @@ impl TransformerBlock {
         })
     }
 
+    /// Bind all parameters of this Transformer block onto `exec` before entering
+    /// an [`Executor::checkpoint`] closure.
+    pub(crate) fn bind<E: Executor>(
+        &self,
+        exec: &mut E,
+    ) -> Result<BoundTransformerBlock<E::Value>, OjasError> {
+        Ok(BoundTransformerBlock {
+            input_layernorm: self.input_layernorm.bind(exec)?,
+            self_attn: self.self_attn.bind(exec)?,
+            post_attention_layernorm: self.post_attention_layernorm.bind(exec)?,
+            mlp: self.mlp.bind(exec)?,
+        })
+    }
+
+    /// Run this Transformer block using pre-bound parameters, pre-sliced RoPE
+    /// `(cos, sin)` tables, and optional packed `cu_seqlens`.
+    pub(crate) fn forward_bound<E: Executor>(
+        &self,
+        exec: &mut E,
+        bound: &BoundTransformerBlock<E::Value>,
+        input: E::Value,
+        cos: &Tensor,
+        sin: &Tensor,
+        cu_seqlens: Option<&[u32]>,
+    ) -> Result<E::Value, OjasError> {
+        let normed =
+            self.input_layernorm
+                .forward_bound(exec, &bound.input_layernorm, input.clone())?;
+        let attn =
+            self.self_attn
+                .forward_bound(exec, &bound.self_attn, normed, cos, sin, cu_seqlens)?;
+        let h = exec.add(&input, &attn)?;
+        let normed2 = self.post_attention_layernorm.forward_bound(
+            exec,
+            &bound.post_attention_layernorm,
+            h.clone(),
+        )?;
+        let mlp_out = SwiGluMlp::forward_bound(exec, &bound.mlp, normed2)?;
+        exec.add(&h, &mlp_out)
+    }
+
     /// Run this Transformer block with an explicit RoPE position `offset`.
     pub fn forward_with_offset<E: Executor>(
         &self,
@@ -837,13 +1060,28 @@ impl TransformerBlock {
         input: E::Value,
         offset: usize,
     ) -> Result<E::Value, OjasError> {
-        let normed = self.input_layernorm.forward(exec, input.clone())?;
-        let attn = self.self_attn.forward_with_offset(exec, normed, offset)?;
-        let h = exec.add(&input, &attn)?;
-        let normed2 = self.post_attention_layernorm.forward(exec, h.clone())?;
-        let mlp_out = self.mlp.forward(exec, normed2)?;
-        exec.add(&h, &mlp_out)
+        const OP: &str = "TransformerBlock::forward_with_offset";
+        let shape = exec.shape_of(&input)?;
+        let &[_, seq_len, _] = shape.as_slice() else {
+            return Err(OjasError::Shape {
+                op: OP,
+                detail: format!("expected rank-3 [B, T, hidden_size] input, got {shape:?}"),
+            });
+        };
+        let (cos, sin) =
+            self.self_attn
+                .rope
+                .cos_sin_slice(offset, seq_len, exec.backend().budget())?;
+        let bound = self.bind(exec)?;
+        self.forward_bound(exec, &bound, input, &cos, &sin, None)
     }
+}
+
+pub(crate) struct BoundTransformerBlock<V> {
+    input_layernorm: V,
+    self_attn: BoundGroupedQueryAttention<V>,
+    post_attention_layernorm: V,
+    mlp: BoundSwiGluMlp<V>,
 }
 
 impl Module for TransformerBlock {
@@ -1540,6 +1778,26 @@ impl DenseCausalLm {
         Ok(())
     }
 
+    /// Construct a `DenseCausalLm` directly from pre-built components
+    /// (used by checkpoint loaders to avoid allocating throwaway weights).
+    pub(crate) fn from_parts(
+        config: DenseCausalLmConfig,
+        embed_tokens: Embedding,
+        layers: Vec<TransformerBlock>,
+        norm: RmsNorm,
+        lm_head: Option<Linear>,
+    ) -> Self {
+        Self {
+            config,
+            embed_tokens,
+            layers,
+            norm,
+            lm_head,
+            adapter_enabled: Arc::new(AtomicBool::new(true)),
+            has_lora: false,
+        }
+    }
+
     /// Run token embedding, all [`TransformerBlock`] layers, and final
     /// [`RmsNorm`], returning `[B, T, hidden_size]` hidden states.
     pub fn forward_hidden<E: Executor>(
@@ -1547,8 +1805,30 @@ impl DenseCausalLm {
         exec: &mut E,
         input_ids: &Tensor,
     ) -> Result<E::Value, OjasError> {
+        self.forward_hidden_with_options(exec, input_ids, None, ActivationCheckpoint::Off)
+    }
+
+    /// Run token embedding, all [`TransformerBlock`] layers, and final
+    /// [`RmsNorm`] with optional packed `cu_seqlens` segment isolation and
+    /// per-block [`ActivationCheckpoint`].
+    ///
+    /// When `activations == ActivationCheckpoint::Blocks`, each block's
+    /// parameters are bound onto `exec` *before* entering [`Executor::checkpoint`]
+    /// so no tape leaves are recorded inside a checkpointed segment.
+    ///
+    /// When `cu_seqlens` is `Some(cu)`, `input_ids` must have shape `[1, T_total]`
+    /// with `cu` starting at `0`, strictly increasing, and ending at `T_total`;
+    /// each segment receives independent RoPE positions `0..seg_len` and
+    /// causal attention strictly isolated to its own segment.
+    pub fn forward_hidden_with_options<E: Executor>(
+        &self,
+        exec: &mut E,
+        input_ids: &Tensor,
+        cu_seqlens: Option<&[u32]>,
+        activations: ActivationCheckpoint,
+    ) -> Result<E::Value, OjasError> {
         const OP: &str = "DenseCausalLm::forward_hidden";
-        let &[_, seq_len] = input_ids.shape() else {
+        let &[batch, seq_len] = input_ids.shape() else {
             return Err(OjasError::Shape {
                 op: OP,
                 detail: format!(
@@ -1563,20 +1843,69 @@ impl DenseCausalLm {
                 detail: "input_ids sequence length must be > 0".to_string(),
             });
         }
-        if seq_len > self.config.max_position_embeddings {
-            return Err(OjasError::OutOfRange {
-                op: OP,
-                detail: format!(
-                    "sequence length ({seq_len}) exceeds max_position_embeddings ({})",
-                    self.config.max_position_embeddings
-                ),
-            });
-        }
+        let rope = &self.layers[0].self_attn.rope;
+        let (cos, sin) = match cu_seqlens {
+            Some(cu) => {
+                if batch != 1 {
+                    return Err(OjasError::Shape {
+                        op: OP,
+                        detail: format!("packed forward requires batch 1, got {batch}"),
+                    });
+                }
+                validate_cu_seqlens(OP, cu, Some(seq_len))?;
+                rope.cos_sin_packed(cu, exec.backend().budget())?
+            }
+            None => {
+                if seq_len > self.config.max_position_embeddings {
+                    return Err(OjasError::OutOfRange {
+                        op: OP,
+                        detail: format!(
+                            "sequence length ({seq_len}) exceeds max_position_embeddings ({})",
+                            self.config.max_position_embeddings
+                        ),
+                    });
+                }
+                rope.cos_sin_slice(0, seq_len, exec.backend().budget())?
+            }
+        };
+
         let mut h = self.embed_tokens.forward_ids(exec, input_ids)?;
         for layer in &self.layers {
-            h = layer.forward(exec, h)?;
+            let bound = layer.bind(exec)?;
+            h = match activations {
+                ActivationCheckpoint::Off => {
+                    layer.forward_bound(exec, &bound, h, &cos, &sin, cu_seqlens)?
+                }
+                ActivationCheckpoint::Blocks => {
+                    let mut outs = exec.checkpoint(|exec| {
+                        layer
+                            .forward_bound(exec, &bound, h, &cos, &sin, cu_seqlens)
+                            .map(|y| vec![y])
+                    })?;
+                    outs.pop().ok_or_else(|| OjasError::Shape {
+                        op: OP,
+                        detail: "checkpointed TransformerBlock returned no output".to_string(),
+                    })?
+                }
+            };
         }
         self.norm.forward(exec, h)
+    }
+
+    /// Return the `[vocab_size, hidden_size]` weight parameter usable directly
+    /// with fused chunked [`ojas_autograd::Tape::linear_cross_entropy`], or
+    /// `None` if `lm_head` carries a bias or an active LoRA adapter.
+    pub fn chunked_lm_head_weight(&self) -> Option<&Parameter> {
+        match &self.lm_head {
+            Some(head) => {
+                if head.bias.is_none() && head.lora().is_none() {
+                    Some(&head.weight)
+                } else {
+                    None
+                }
+            }
+            None => Some(&self.embed_tokens.weight),
+        }
     }
 
     /// Project final normed hidden states `h` (`[..., hidden_size]`) through the
@@ -1645,4 +1974,49 @@ impl DenseCausalLm {
         let logits_2d = exec.reshape(&logits, &[rows, self.config.vocab_size])?;
         exec.cross_entropy(&logits_2d, &targets_1d, ignore_index)
     }
+}
+
+fn validate_cu_seqlens(
+    op: &'static str,
+    cu_seqlens: &[u32],
+    expected_total: Option<usize>,
+) -> Result<(), OjasError> {
+    if cu_seqlens.len() < 2 {
+        return Err(OjasError::Shape {
+            op,
+            detail: format!(
+                "cu_seqlens must have at least 2 entries, got {}",
+                cu_seqlens.len()
+            ),
+        });
+    }
+    if cu_seqlens[0] != 0 {
+        return Err(OjasError::Shape {
+            op,
+            detail: format!("cu_seqlens must start at 0, got {}", cu_seqlens[0]),
+        });
+    }
+    for w in cu_seqlens.windows(2) {
+        if w[1] <= w[0] {
+            return Err(OjasError::Shape {
+                op,
+                detail: format!(
+                    "cu_seqlens must be strictly increasing, found {} then {}",
+                    w[0], w[1]
+                ),
+            });
+        }
+    }
+    if let Some(total) = expected_total {
+        let last = *cu_seqlens.last().unwrap() as usize;
+        if last != total {
+            return Err(OjasError::Shape {
+                op,
+                detail: format!(
+                    "cu_seqlens ends at {last}, which does not match sequence length {total}"
+                ),
+            });
+        }
+    }
+    Ok(())
 }
