@@ -4,7 +4,7 @@ _Read at ojas d405669 plus the uncommitted working tree, 2026-11-22. Claims carr
 
 This page summarizes each normative contract of ojas, names the code and tests that enforce it, and links the canonical document. It does not restate counts, coverage tables or benchmark numbers; those drift, so it links [op-coverage.md](../op-coverage.md), [status.md](../status.md) and [test-runs.json](../data/test-runs.json) instead. The other guide pages are [README.md](README.md), [why-ojas.md](why-ojas.md), [getting-started.md](getting-started.md), [using-ojas.md](using-ojas.md), [limitations-and-known-issues.md](limitations-and-known-issues.md) and [for-ai-agents.md](for-ai-agents.md).
 
-Paths are relative to the ojas repository root (including `extensions/tessl` and `ffi/gusset`, which live in this monorepo). Labels: a claim with a path:line was read at that line; "(inferred)" means read from code but not run; "(unverified)" means not checked. No test was run for this page (no cargo, no GPU), so "pinned by" means "a test of that name exists and asserts it", not "it passed today". Passing runs are recorded in [test-runs.json](../data/test-runs.json).
+Paths are relative to the ojas repository root (including `ffi/gusset`, which lives in this repository; `tessl` and `ojas-metal` live in the external `github.com/bharathvbcr/tessl` repository). Labels: a claim with a path:line was read at that line; "(inferred)" means read from code but not run; "(unverified)" means not checked. No test was run for this page (no cargo, no GPU), so "pinned by" means "a test of that name exists and asserts it", not "it passed today". Passing runs are recorded in [test-runs.json](../data/test-runs.json).
 
 ## Contract index
 
@@ -209,11 +209,11 @@ A trainer checkpoint directory is written to a staging sibling and swapped in wh
 
 ## 9. IO ownership
 
-**Normative statement.** ojas owns safetensors, JSON and NPY IO and checkpoints. `ojas_io::safetensors`, `ojas_io::json` and `ojas_io::npy` are the canonical implementations; tessl re-exports them (`pub use ojas_io::npy;` at `extensions/tessl/src/lib.rs:272`, `pub use ojas_io::safetensors;` at `extensions/tessl/src/lib.rs:285`) and keeps no duplicate parser. Three differences are deliberate and live in tessl, not ojas-io: a `None` payload limit is unbounded in ojas-io but means physical memory in tessl; ojas-io supports the sub-byte float dtypes on a checked path and tessl refuses them at open; ojas-io budgets the JSON tree as it builds it (8 tree bytes per input byte plus a 64 KiB floor, `ojas-io/src/json.rs:43,46`), which is stricter than tessl's old reader and stays. Files are opened once, without following a final symlink, and re-checked against the identity the path named (`ojas-io/src/open.rs`, `posread.rs`; `ojas-capi/README.md` "Security invariants" 1-3). `ojas-io` is `#![forbid(unsafe_code)]` (`ojas-io/src/lib.rs:30`).
+**Normative statement.** ojas owns safetensors, JSON and NPY IO and checkpoints. `ojas_io::safetensors`, `ojas_io::json` and `ojas_io::npy` are the canonical implementations; tessl (`github.com/bharathvbcr/tessl`) re-exports them (`pub use ojas_io::npy;` and `pub use ojas_io::safetensors;` in `tessl`'s `src/lib.rs`) and keeps no duplicate parser. Three differences are deliberate and live in tessl, not ojas-io: a `None` payload limit is unbounded in ojas-io but means physical memory in tessl; ojas-io supports the sub-byte float dtypes on a checked path and tessl refuses them at open; ojas-io budgets the JSON tree as it builds it (8 tree bytes per input byte plus a 64 KiB floor, `ojas-io/src/json.rs:43,46`), which is stricter than tessl's old reader and stays. Files are opened once, without following a final symlink, and re-checked against the identity the path named (`ojas-io/src/open.rs`, `posread.rs`; `ojas-capi/README.md` "Security invariants" 1-3). `ojas-io` is `#![forbid(unsafe_code)]` (`ojas-io/src/lib.rs:30`).
 
 **Enforced by:** `ojas-io/tests/tessl_rejection_corpus.rs` (tessl's rejection corpus against the shared reader), `header_amplification.rs`, `stream_writer.rs`, `replace_dir*.rs`, `safetensors_chunks_adversarial.rs`.
 
-**Canonical doc:** [io-ownership.md](../io-ownership.md) and the tessl side `extensions/tessl/docs/io-ownership.md` (not read for this page).
+**Canonical doc:** [io-ownership.md](../io-ownership.md) and the tessl side `docs/io-ownership.md` in `github.com/bharathvbcr/tessl` (not read for this page).
 
 ---
 
@@ -275,7 +275,7 @@ A trainer checkpoint directory is written to a staging sibling and swapped in wh
 | `ojas-gusset-engine` | no lint; contains `unsafe` (the C ABI and the `GlobalAlloc` wrapper, each with a `// SAFETY:` comment) | `ojas-gusset-engine/src/lib.rs:68-99,108-113` |
 | `ojas-qwen35` | no lint, and no `unsafe` token in `src/` (`rg -c` returned no match) | `ojas-qwen35/src` |
 
-Both profiles set `panic = "unwind"`, and the release profile also sets `overflow-checks = true` (`Cargo.toml:40-45`), so size arithmetic should be checked and refuse, not panic. The sanctioned `unsafe` in `tessl` is `SharedBuf` (`extensions/tessl/src/shared_buf.rs`, an audited `unsafe impl Send + Sync` over a shared Metal buffer; described in `AGENTS.md`). `ojas-core` and `ojas-metal` must not add their own `unsafe impl Send` or `Sync` for a device buffer.
+Both profiles set `panic = "unwind"`, and the release profile also sets `overflow-checks = true` (`Cargo.toml:40-45`), so size arithmetic should be checked and refuse, not panic. The sanctioned `unsafe` in `tessl` (`github.com/bharathvbcr/tessl`) is `SharedBuf` (`src/shared_buf.rs` in the `tessl` repository, an audited `unsafe impl Send + Sync` over a shared Metal buffer; described in `AGENTS.md`). `ojas-core` and `ojas-metal` must not add their own `unsafe impl Send` or `Sync` for a device buffer.
 
 **Enforced by:** the compiler (the lint lines). There is no CI check that a new crate sets a lint (inferred: no such step in `.github/workflows/test.yml` was found by reading its step names).
 
@@ -287,7 +287,7 @@ Both profiles set `panic = "unwind"`, and the release profile also sets `overflo
 
 **Normative statement.** The MSRV is `rust-version = "1.100"` in the workspace `Cargo.toml` (`Cargo.toml:35`; set by the owner on 2026-11-12, was 1.97). Do not lower it below gusset's floor; tessl path-depends on `ojas-core` and `ojas-io`, so its floor must not sit below this one. All members inherit `rust-version.workspace`; the workspace edition is 2021 (`Cargo.toml:28`). CI's `msrv` job reads the field with `sed` and installs exactly that toolchain, then builds every target (`.github/workflows/test.yml:270-299`); `ci_local.sh` reads it the same way (`msrv_gate`, `scripts/ci_local.sh:197-216`) and a missing MSRV, nightly or gotip toolchain ends the run `ci:local INCOMPLETE` (exit 3), not pass. Other CI jobs use `rustup toolchain install stable`. Go: `go/go.mod` says `go 1.27`; CI sets `GO_VERSION: "1.27.x"` (`.github/workflows/test.yml:42`). Rust 1.100 changed Cargo's build-dir layout (no `deps/`); find test binaries with `--message-format=json`, never a `deps/` glob (AGENTS.md).
 
-Dependency policy: `cargo deny check` against `deny.toml` (yanked and advisories denied; allowed licenses Apache-2.0, BSD-2-Clause, ISC, MIT, Unicode-3.0, Zlib; duplicates warn; all features on). Format with `./scripts/fmt_check.sh` (`--fix` to apply) to format all workspace members consistently. Because `extensions/tessl` and `ffi/gusset` live inside this monorepo with intra-workspace relative paths and one `Cargo.lock`, a single `git clone` and linked `git worktree` checkouts build and test natively without external sibling checkouts (`AGENTS.md:41-45`).
+Dependency policy: `cargo deny check` against `deny.toml` (yanked and advisories denied; allowed licenses Apache-2.0, BSD-2-Clause, ISC, MIT, Unicode-3.0, Zlib; duplicates warn; all features on). Format with `./scripts/fmt_check.sh` (`--fix` to apply) to format all workspace members consistently. Because `ffi/gusset` lives inside this repository with intra-workspace relative paths and one `Cargo.lock` while `tessl` (`github.com/bharathvbcr/tessl`) depends one-way on `ojas`, a single `git clone` and linked `git worktree` checkouts build and test natively without external sibling checkouts (`AGENTS.md:39-43`).
 
 **Enforced by:** `.github/workflows/test.yml` `msrv` job; `scripts/ci_local.sh`; `scripts/fmt_check.sh`; `deny.toml`.
 
@@ -311,7 +311,7 @@ Dependency policy: `cargo deny check` against `deny.toml` (yanked and advisories
 ## Not verified
 
 - Test results: no test was run. "Pinned by" means the named test exists and asserts it.
-- The `extensions/tessl` internals (`SharedBuf`, tessl-side `io-ownership.md`) and external `sparsl` were not read.
+- The external `tessl` (`github.com/bharathvbcr/tessl`) internals (`SharedBuf`, tessl-side `io-ownership.md`) and external `sparsl` were not read.
 - That every Go opcode constant equals its Rust twin (no comparing test found).
 - Image sampler determinism (data-formats.md) and the contents of the `ojas-data` and `ojas-cpu` budget tests named by file only.
 - The `qd-train-checkpoint-v2` directory format of the LoRA trainer (`ojas-train/src/lappi/trainer.rs`).

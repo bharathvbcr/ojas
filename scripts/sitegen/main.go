@@ -213,6 +213,11 @@ func run(check bool) error {
 			}
 			text = string(src)
 		}
+		if d.Cat == "handbook" {
+			if err := checkHandbookStalePaths(d.Src, text); err != nil {
+				return err
+			}
+		}
 		r := &renderer{tracked: tracked, doc: d, bySrc: bySrc, ids: map[string]int{}}
 		lines := splitLines(text)
 		r.scanRaw(lines)
@@ -1631,10 +1636,17 @@ type backendImplCaps struct {
 	TraitDefaults    []string `json:"trait_defaults"`
 }
 
+type externalBackendCaps struct {
+	Crate      string `json:"crate"`
+	Repo       string `json:"repo"`
+	StatusNote string `json:"status_note"`
+}
+
 type backendsCaps struct {
-	Implementations       map[string]backendImplCaps `json:"implementations"`
-	RefusingTraitDefaults []string                   `json:"refusing_trait_defaults"`
-	TotalMethods          int                        `json:"total_methods"`
+	External              map[string]externalBackendCaps `json:"external"`
+	Implementations       map[string]backendImplCaps     `json:"implementations"`
+	RefusingTraitDefaults []string                       `json:"refusing_trait_defaults"`
+	TotalMethods          int                            `json:"total_methods"`
 }
 
 type extensionCaps struct {
@@ -1677,14 +1689,20 @@ var requiredBackends = []string{"cpu", "wgpu"}
 // implCapPrefix is the path of one entry under backends.implementations.
 const implCapPrefix = "backends.implementations."
 
+// externalCapPrefix is the path of one entry under backends.external.
+const externalCapPrefix = "backends.external."
+
 // requiredImplKeys are the keys every present implementation entry carries.
 var requiredImplKeys = []string{"crate", "implemented", "refusing_defaults", "trait_defaults"}
+
+// requiredExternalKeys are the keys every present external backend entry carries.
+var requiredExternalKeys = []string{"crate", "repo", "status_note"}
 
 var requiredCapKeys = map[string][]string{
 	"":                         {"attention", "autocast_mode", "backends", "dtype", "extensions", "schema_version", "siblings"},
 	"attention":                {"gqa_training_supported", "metal_causal_max_head_dim", "metal_general_max_head_dim", "wgpu_max_head_dim"},
 	"autocast_mode":            {"non_exhaustive", "variants"},
-	"backends":                 {"implementations", "refusing_trait_defaults", "total_methods"},
+	"backends":                 {"external", "implementations", "refusing_trait_defaults", "total_methods"},
 	"backends.implementations": requiredBackends,
 	"dtype":                    {"non_exhaustive", "variants"},
 	"extensions[]":             {"checkout_path", "declared_by", "name", "repo", "wired_in_workspace"},
@@ -1692,14 +1710,17 @@ var requiredCapKeys = map[string][]string{
 }
 
 // requiredKeysFor returns the keys an object at path must carry. Every
-// backends.implementations.<name> entry shares requiredImplKeys, whatever
-// the name.
+// backends.implementations.<name> entry shares requiredImplKeys, and every
+// backends.external.<name> entry shares requiredExternalKeys.
 func requiredKeysFor(path string) []string {
 	if keys, ok := requiredCapKeys[path]; ok {
 		return keys
 	}
 	if name, ok := strings.CutPrefix(path, implCapPrefix); ok && name != "" && !strings.ContainsAny(name, ".[") {
 		return requiredImplKeys
+	}
+	if name, ok := strings.CutPrefix(path, externalCapPrefix); ok && name != "" && !strings.ContainsAny(name, ".[") {
+		return requiredExternalKeys
 	}
 	return nil
 }
@@ -1819,6 +1840,20 @@ func parseCapabilities(b []byte, name string) (*capabilitiesData, error) {
 				name, bname, impl.Implemented, len(impl.TraitDefaults), c.Backends.TotalMethods)
 		}
 	}
+	enames := make([]string, 0, len(c.Backends.External))
+	for ename := range c.Backends.External {
+		enames = append(enames, ename)
+	}
+	sort.Strings(enames)
+	for _, ename := range enames {
+		ext := c.Backends.External[ename]
+		if ext.Crate == "" || ext.Repo == "" || ext.StatusNote == "" {
+			return nil, fmt.Errorf("%s: external backend %q has empty crate, repo, or status_note", name, ename)
+		}
+		if _, dup := c.Backends.Implementations[ename]; dup {
+			return nil, fmt.Errorf("%s: backend %q cannot appear in both backends.implementations and backends.external", name, ename)
+		}
+	}
 	if c.Attention.MetalCausalMaxHeadDim <= 0 || c.Attention.MetalGeneralMaxHeadDim <= 0 || c.Attention.WgpuMaxHeadDim <= 0 {
 		return nil, fmt.Errorf("%s: attention max head dims must be positive", name)
 	}
@@ -1879,46 +1914,96 @@ func (c *capabilitiesData) orderedRequiredSiblings() []siblingCaps {
 	return req
 }
 
+func (c *capabilitiesData) requireImpl(key, name string) (backendImplCaps, error) {
+	impl, ok := c.Backends.Implementations[name]
+	if !ok {
+		return backendImplCaps{}, fmt.Errorf("cap key %q: backend %q not present in backends.implementations of %s", key, name, capabilitiesPath)
+	}
+	return impl, nil
+}
+
+func (c *capabilitiesData) requireExternal(key, name string) (externalBackendCaps, error) {
+	ext, ok := c.Backends.External[name]
+	if !ok {
+		return externalBackendCaps{}, fmt.Errorf("cap key %q: backend %q not present in backends.external of %s", key, name, capabilitiesPath)
+	}
+	return ext, nil
+}
+
 func (c *capabilitiesData) value(key string) (string, error) {
-	cpu := c.Backends.Implementations["cpu"]
-	metal := c.Backends.Implementations["metal"]
-	wgpu := c.Backends.Implementations["wgpu"]
-	switch key {
-	case "backend.total":
+	if key == "backend.total" {
 		return fmt.Sprint(c.Backends.TotalMethods), nil
-	case "backend.cpu.implemented":
-		return fmt.Sprint(cpu.Implemented), nil
-	case "backend.cpu.defaults":
-		return fmt.Sprint(len(cpu.TraitDefaults)), nil
-	case "backend.metal.implemented":
-		return fmt.Sprint(metal.Implemented), nil
-	case "backend.metal.defaults":
-		return fmt.Sprint(len(metal.TraitDefaults)), nil
-	case "backend.metal.refusing_count":
-		return fmt.Sprint(len(metal.RefusingDefaults)), nil
-	case "backend.metal.refusing_list":
-		if len(metal.RefusingDefaults) == 0 {
-			return "none", nil
+	}
+	if rest, ok := strings.CutPrefix(key, "backend."); ok {
+		if name, field, hasDot := strings.Cut(rest, "."); hasDot && name != "" {
+			switch field {
+			case "external_note":
+				ext, err := c.requireExternal(key, name)
+				if err != nil {
+					return "", err
+				}
+				return ext.StatusNote, nil
+			case "implemented":
+				impl, err := c.requireImpl(key, name)
+				if err != nil {
+					return "", err
+				}
+				return fmt.Sprint(impl.Implemented), nil
+			case "defaults":
+				impl, err := c.requireImpl(key, name)
+				if err != nil {
+					return "", err
+				}
+				return fmt.Sprint(len(impl.TraitDefaults)), nil
+			case "refusing_count":
+				impl, err := c.requireImpl(key, name)
+				if err != nil {
+					return "", err
+				}
+				return fmt.Sprint(len(impl.RefusingDefaults)), nil
+			case "refusing_list":
+				impl, err := c.requireImpl(key, name)
+				if err != nil {
+					return "", err
+				}
+				if len(impl.RefusingDefaults) == 0 {
+					return "none", nil
+				}
+				return strings.Join(impl.RefusingDefaults, ", "), nil
+			case "refusing_code_list":
+				impl, err := c.requireImpl(key, name)
+				if err != nil {
+					return "", err
+				}
+				return formatCodeList(impl.RefusingDefaults), nil
+			case "defaults_list":
+				impl, err := c.requireImpl(key, name)
+				if err != nil {
+					return "", err
+				}
+				if len(impl.TraitDefaults) == 0 {
+					return "none", nil
+				}
+				return strings.Join(impl.TraitDefaults, ", "), nil
+			case "defaults_code_list":
+				impl, err := c.requireImpl(key, name)
+				if err != nil {
+					return "", err
+				}
+				return formatCodeList(impl.TraitDefaults), nil
+			case "relu_backward_status":
+				impl, err := c.requireImpl(key, name)
+				if err != nil {
+					return "", err
+				}
+				if containsString(impl.RefusingDefaults, "relu_backward") {
+					return "ReLU runs forward on CPU and Metal and backward on CPU only (Metal refuses)", nil
+				}
+				return "ReLU runs forward and backward on CPU and Metal", nil
+			}
 		}
-		return strings.Join(metal.RefusingDefaults, ", "), nil
-	case "backend.metal.refusing_code_list":
-		return formatCodeList(metal.RefusingDefaults), nil
-	case "backend.metal.defaults_list":
-		if len(metal.TraitDefaults) == 0 {
-			return "none", nil
-		}
-		return strings.Join(metal.TraitDefaults, ", "), nil
-	case "backend.metal.defaults_code_list":
-		return formatCodeList(metal.TraitDefaults), nil
-	case "backend.metal.relu_backward_status":
-		if containsString(metal.RefusingDefaults, "relu_backward") {
-			return "ReLU runs forward on CPU and Metal and backward on CPU only (Metal refuses)", nil
-		}
-		return "ReLU runs forward and backward on CPU and Metal", nil
-	case "backend.wgpu.implemented":
-		return fmt.Sprint(wgpu.Implemented), nil
-	case "backend.wgpu.defaults":
-		return fmt.Sprint(len(wgpu.TraitDefaults)), nil
+	}
+	switch key {
 	case "attention.metal_causal_max_head_dim":
 		return fmt.Sprint(c.Attention.MetalCausalMaxHeadDim), nil
 	case "attention.metal_general_max_head_dim":
@@ -2052,6 +2137,18 @@ func containsString(items []string, target string) bool {
 		}
 	}
 	return false
+}
+
+// checkHandbookStalePaths rejects removed in-tree workspace path claims in
+// docs/handbook/*.md (such as extensions/tessl, which moved to the external
+// github.com/bharathvbcr/tessl repository).
+func checkHandbookStalePaths(src, text string) error {
+	for i, line := range strings.Split(text, "\n") {
+		if strings.Contains(line, "extensions/tessl") {
+			return fmt.Errorf("%s:%d: stale workspace path \"extensions/tessl\"; tessl and ojas-metal live in the external github.com/bharathvbcr/tessl repository", src, i+1)
+		}
+	}
+	return nil
 }
 
 // ---------------------------------------------------------------- crate docs

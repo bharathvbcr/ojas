@@ -4,7 +4,7 @@ _Read at ojas d405669 plus the uncommitted working tree, 2026-11-22. Claims carr
 
 This page is for an AI coding agent that has been asked to change ojas, and for the person briefing it. It does not replace [`AGENTS.md`](../../AGENTS.md), which is the binding rule file: read that first, and read it again when it changes. This page adds the working detail that file leaves out (which seams a change must touch, which gates run in what order, which mistakes recur) and corrects the places where `AGENTS.md` has fallen behind the code. For the product, start with the [guide index](README.md) and [why ojas](why-ojas.md); the contracts are in [specifications](specifications.md) and the open problems in [limitations and known issues](limitations-and-known-issues.md).
 
-Extensions and companion repositories are covered in a short section near the end: `tessl` (`extensions/tessl`, in this monorepo) and `sparsl` (`../sparsl`, optional external repo, always spelled "sparsl").
+Extensions and companion repositories are covered in a short section near the end: `tessl` (`github.com/bharathvbcr/tessl`, external repo, home of `ojas-metal`, `ojas-cluster-metal`, and `ojas-qwen35-metal`) and `sparsl` (`github.com/bharathvbcr/sparsl`, optional external repo, always spelled "sparsl").
 
 ## 1. Ground rules in one screen
 
@@ -31,7 +31,7 @@ ojas is a Cargo workspace plus a Go module in `go/`. `Cargo.toml:3` lists 20 mem
 | `ojas-cpu` | CPU reference backend; the `Numerics::Exact` contract | The oracle every other backend is compared with |
 | `ojas-simd` | Fast-tier f32 GEMM micro-kernels | Contains audited `unsafe` |
 | `ojas-autograd` | The reverse-mode `Tape` (`ojas-autograd/src/tape.rs:596`), `central_diff` (`src/lib.rs:22`) and `gradients_match` (`src/lib.rs:55`) | |
-| `ojas-metal` | Adapter from `Backend` ops to tessl's runtime and kernels (macOS only; a stub elsewhere) | Own `.metal` files in `ojas-metal/kernels/`; `ojas-metal/build.rs:46` reads `DEP_TESSL_KERNELS` |
+| `ojas-metal` (external, in `github.com/bharathvbcr/tessl`) | Adapter from `Backend` ops to tessl's runtime and kernels (macOS only; target-gated stub elsewhere) | Lives in the external `tessl` repository (not a member of `ojas`'s `Cargo.toml`); includes tessl's shared headers via `DEP_TESSL_KERNELS` |
 | `ojas-wgpu` | Portable GPU backend (WGSL) | Kernel text and grid geometry come from `ojas-kernels` |
 | `ojas-hip` | A copy probe, not a `Backend` | Device feature off by default. CUDA is out of tree (section 10) |
 | `ojas-device` | Explicit device selection, never a silent CPU fallback | |
@@ -174,7 +174,7 @@ First decide whose kernel it is. `AGENTS.md:63-73`: ojas does not add a `.metal`
 
 | Target | Where the kernel goes | Evidence |
 |---|---|---|
-| Metal (Mac) | tessl first. Look in `extensions/tessl/kernels/`. ojas-metal compiles only its own overlay (`ojas-metal/build.rs` lists seven sources in `SOURCES`, `:13-21`) and includes tessl's shared headers through `DEP_TESSL_KERNELS` (`ojas-metal/kernels/ojas_backend.metal:30-31`) | tessl owns GEMM, RMSNorm, AdamW and residual add (`ojas-metal/build.rs:3`) |
+| Metal (Mac) | tessl first (external repo `github.com/bharathvbcr/tessl`). Look in `kernels/` in `tessl`; `ojas-metal` lives in `tessl`, compiles only its own overlay, and includes tessl's shared headers through `DEP_TESSL_KERNELS` | tessl owns GEMM, RMSNorm, AdamW and residual add (`docs/modular-extensions.md`) |
 | wgpu | WGSL text and grid geometry in `ojas-kernels` (`ojas-kernels/README.md`), dispatched from `ojas-wgpu` | |
 | CUDA | Out of tree (section 10) | |
 | Sparse or scan | sparsl, not ojas | `AGENTS.md:29-34` |

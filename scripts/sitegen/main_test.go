@@ -216,6 +216,7 @@ const fixtureCaps = `{
     "variants": ["Off", "Bf16", "F16", "Fp8"]
   },
   "backends": {
+    "external": {},
     "implementations": {
       "cpu": {
         "crate": "ojas-cpu",
@@ -1033,6 +1034,104 @@ func TestCapabilitiesValidatesEveryPresentBackend(t *testing.T) {
 	metalNoCrate := strings.Replace(fixtureCaps, `"crate": "ojas-metal"`, `"crate": ""`, 1)
 	if _, err := parseCapabilities([]byte(metalNoCrate), "metal-no-crate"); err == nil {
 		t.Errorf("expected error for a present metal entry with an empty crate")
+	}
+
+	// Numeric/implementation spans for a backend absent from implementations
+	// must fail closed instead of silently rendering zero values.
+	for _, key := range []string{
+		"backend.metal.implemented",
+		"backend.metal.defaults",
+		"backend.metal.refusing_count",
+		"backend.metal.refusing_list",
+		"backend.metal.refusing_code_list",
+		"backend.metal.defaults_list",
+		"backend.metal.defaults_code_list",
+		"backend.metal.relu_backward_status",
+		"backend.cuda.implemented",
+	} {
+		if got, err := caps.value(key); err == nil {
+			t.Errorf("no-metal caps.value(%q) = %q, nil; want fail-closed error", key, got)
+		}
+	}
+}
+
+func TestCapabilitiesExternalBackendsValidationAndSpan(t *testing.T) {
+	const metalBlock = `      "metal": {
+        "crate": "ojas-metal",
+        "implemented": 118,
+        "refusing_defaults": ["group_norm_backward"],
+        "trait_defaults": ["autocast_region", "group_norm_backward"]
+      },
+`
+	noMetal := strings.Replace(fixtureCaps, metalBlock, "", 1)
+	withExtMetal := strings.Replace(noMetal, `"external": {},`, `"external": {
+      "metal": {
+        "crate": "ojas-metal",
+        "repo": "github.com/bharathvbcr/tessl",
+        "status_note": "external backend (ojas-metal in github.com/bharathvbcr/tessl); op coverage is maintained in the tessl repository"
+      }
+    },`, 1)
+
+	caps, err := parseCapabilities([]byte(withExtMetal), "with-ext-metal")
+	if err != nil {
+		t.Fatalf("valid external metal backend failed to parse: %v", err)
+	}
+	got, err := caps.value("backend.metal.external_note")
+	if err != nil {
+		t.Fatalf("backend.metal.external_note: %v", err)
+	}
+	want := "external backend (ojas-metal in github.com/bharathvbcr/tessl); op coverage is maintained in the tessl repository"
+	if got != want {
+		t.Fatalf("backend.metal.external_note = %q, want %q", got, want)
+	}
+	if _, err := caps.value("backend.metal.implemented"); err == nil {
+		t.Errorf("expected backend.metal.implemented to fail closed when metal is only in backends.external")
+	}
+	if _, err := caps.value("backend.cuda.external_note"); err == nil {
+		t.Errorf("expected missing external backend key to fail closed")
+	}
+
+	// Missing backends.external object must fail.
+	missingExt := strings.Replace(noMetal, `"external": {},`, "", 1)
+	if _, err := parseCapabilities([]byte(missingExt), "missing-external"); err == nil || !strings.Contains(err.Error(), `missing required key "external"`) {
+		t.Errorf("missing backends.external: err = %v, want missing-key error", err)
+	}
+
+	// External entry missing required key must fail.
+	missingNote := strings.Replace(withExtMetal, `"status_note": "external backend (ojas-metal in github.com/bharathvbcr/tessl); op coverage is maintained in the tessl repository"`, "", 1)
+	missingNote = strings.Replace(missingNote, `"repo": "github.com/bharathvbcr/tessl",`, `"repo": "github.com/bharathvbcr/tessl"`, 1)
+	if _, err := parseCapabilities([]byte(missingNote), "missing-status-note"); err == nil || !strings.Contains(err.Error(), `missing required key "status_note" in "backends.external.metal"`) {
+		t.Errorf("missing status_note: err = %v, want missing-key error", err)
+	}
+
+	// Empty field in external entry must fail.
+	emptyRepo := strings.Replace(withExtMetal, `"repo": "github.com/bharathvbcr/tessl"`, `"repo": ""`, 1)
+	if _, err := parseCapabilities([]byte(emptyRepo), "empty-repo"); err == nil {
+		t.Errorf("expected error for external backend with empty repo")
+	}
+
+	// Overlap between implementations and external must fail.
+	overlap := strings.Replace(fixtureCaps, `"external": {},`, `"external": {
+      "metal": {
+        "crate": "ojas-metal",
+        "repo": "github.com/bharathvbcr/tessl",
+        "status_note": "external"
+      }
+    },`, 1)
+	if _, err := parseCapabilities([]byte(overlap), "overlap"); err == nil || !strings.Contains(err.Error(), "both backends.implementations and backends.external") {
+		t.Errorf("overlap between implementations and external: err = %v, want overlap error", err)
+	}
+}
+
+func TestRunRejectsStaleExtensionsTesslInHandbook(t *testing.T) {
+	files := baseFiles()
+	files["docs/handbook/getting-started.md"] = "# Getting started\n\n`extensions/tessl` lives in this monorepo.\n"
+	scratchRepo(t, files)
+	for _, check := range []bool{true, false} {
+		err := run(check)
+		if err == nil || !strings.Contains(err.Error(), "extensions/tessl") {
+			t.Errorf("check=%v: err = %v, want error mentioning extensions/tessl", check, err)
+		}
 	}
 }
 

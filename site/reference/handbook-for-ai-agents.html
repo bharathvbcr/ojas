@@ -180,7 +180,7 @@
 <h1 id="field-guide-for-ai-coding-agents">Field guide for AI coding agents <a class="anchor" href="#field-guide-for-ai-coding-agents" aria-label="Link to this section">#</a></h1>
 <p>_Read at ojas d405669 plus the uncommitted working tree, 2026-11-22. Claims carry file:line evidence; where code and this page disagree, the code wins._</p>
 <p>This page is for an AI coding agent that has been asked to change ojas, and for the person briefing it. It does not replace <a href="https://github.com/bharathvbcr/ojas/blob/main/AGENTS.md" rel="noopener"><code>AGENTS.md</code></a>, which is the binding rule file: read that first, and read it again when it changes. This page adds the working detail that file leaves out (which seams a change must touch, which gates run in what order, which mistakes recur) and corrects the places where <code>AGENTS.md</code> has fallen behind the code. For the product, start with the <a href="handbook.html">guide index</a> and <a href="handbook-why-ojas.html">why ojas</a>; the contracts are in <a href="handbook-specifications.html">specifications</a> and the open problems in <a href="handbook-limitations-and-known-issues.html">limitations and known issues</a>.</p>
-<p>Extensions and companion repositories are covered in a short section near the end: <code>tessl</code> (<code>extensions/tessl</code>, in this monorepo) and <code>sparsl</code> (<code>../sparsl</code>, optional external repo, always spelled &#34;sparsl&#34;).</p>
+<p>Extensions and companion repositories are covered in a short section near the end: <code>tessl</code> (<code>github.com/bharathvbcr/tessl</code>, external repo, home of <code>ojas-metal</code>, <code>ojas-cluster-metal</code>, and <code>ojas-qwen35-metal</code>) and <code>sparsl</code> (<code>github.com/bharathvbcr/sparsl</code>, optional external repo, always spelled &#34;sparsl&#34;).</p>
 <h2 id="1-ground-rules-in-one-screen">1. Ground rules in one screen <a class="anchor" href="#1-ground-rules-in-one-screen" aria-label="Link to this section">#</a></h2>
 <div class="table-wrap"><table>
 <thead><tr><th>Rule</th><th>Where it is binding</th></tr></thead>
@@ -204,7 +204,7 @@
 <tr><td><code>ojas-cpu</code></td><td>CPU reference backend; the <code>Numerics::Exact</code> contract</td><td>The oracle every other backend is compared with</td></tr>
 <tr><td><code>ojas-simd</code></td><td>Fast-tier f32 GEMM micro-kernels</td><td>Contains audited <code>unsafe</code></td></tr>
 <tr><td><code>ojas-autograd</code></td><td>The reverse-mode <code>Tape</code> (<code>ojas-autograd/src/tape.rs:596</code>), <code>central_diff</code> (<code>src/lib.rs:22</code>) and <code>gradients_match</code> (<code>src/lib.rs:55</code>)</td><td></td></tr>
-<tr><td><code>ojas-metal</code></td><td>Adapter from <code>Backend</code> ops to tessl&#39;s runtime and kernels (macOS only; a stub elsewhere)</td><td>Own <code>.metal</code> files in <code>ojas-metal/kernels/</code>; <code>ojas-metal/build.rs:46</code> reads <code>DEP_TESSL_KERNELS</code></td></tr>
+<tr><td><code>ojas-metal</code> (external, in <code>github.com/bharathvbcr/tessl</code>)</td><td>Adapter from <code>Backend</code> ops to tessl&#39;s runtime and kernels (macOS only; target-gated stub elsewhere)</td><td>Lives in the external <code>tessl</code> repository (not a member of <code>ojas</code>&#39;s <code>Cargo.toml</code>); includes tessl&#39;s shared headers via <code>DEP_TESSL_KERNELS</code></td></tr>
 <tr><td><code>ojas-wgpu</code></td><td>Portable GPU backend (WGSL)</td><td>Kernel text and grid geometry come from <code>ojas-kernels</code></td></tr>
 <tr><td><code>ojas-hip</code></td><td>A copy probe, not a <code>Backend</code></td><td>Device feature off by default. CUDA is out of tree (section 10)</td></tr>
 <tr><td><code>ojas-device</code></td><td>Explicit device selection, never a silent CPU fallback</td><td></td></tr>
@@ -355,7 +355,7 @@ devmap --root &#34;$PWD&#34; doc-drift docs/handbook</code></pre></div>
 <div class="table-wrap"><table>
 <thead><tr><th>Target</th><th>Where the kernel goes</th><th>Evidence</th></tr></thead>
 <tbody>
-<tr><td>Metal (Mac)</td><td>tessl first. Look in <code>extensions/tessl/kernels/</code>. ojas-metal compiles only its own overlay (<code>ojas-metal/build.rs</code> lists seven sources in <code>SOURCES</code>, <code>:13-21</code>) and includes tessl&#39;s shared headers through <code>DEP_TESSL_KERNELS</code> (<code>ojas-metal/kernels/ojas_backend.metal:30-31</code>)</td><td>tessl owns GEMM, RMSNorm, AdamW and residual add (<code>ojas-metal/build.rs:3</code>)</td></tr>
+<tr><td>Metal (Mac)</td><td>tessl first (external repo <code>github.com/bharathvbcr/tessl</code>). Look in <code>kernels/</code> in <code>tessl</code>; <code>ojas-metal</code> lives in <code>tessl</code>, compiles only its own overlay, and includes tessl&#39;s shared headers through <code>DEP_TESSL_KERNELS</code></td><td>tessl owns GEMM, RMSNorm, AdamW and residual add (<code>docs/modular-extensions.md</code>)</td></tr>
 <tr><td>wgpu</td><td>WGSL text and grid geometry in <code>ojas-kernels</code> (<code>ojas-kernels/README.md</code>), dispatched from <code>ojas-wgpu</code></td><td></td></tr>
 <tr><td>CUDA</td><td>Out of tree (section 10)</td><td></td></tr>
 <tr><td>Sparse or scan</td><td>sparsl, not ojas</td><td><code>AGENTS.md:29-34</code></td></tr>
