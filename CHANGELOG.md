@@ -84,6 +84,25 @@ and this workspace follows [Semantic Versioning](https://semver.org/spec/v2.0.0.
   including `ojas-nn`, and added `capabilities` and `adamw_step_batch` to
   `docs/op-coverage.md`.
 
+### Fixed
+
+- **CPU Fast attention on targets with a fused multiply-add** (`ojas-cpu/src/exp.rs`,
+  `ojas-cpu/src/attn/flash.rs`). The softmax formed each exponent as
+  `fma(x, log2 e, -(max * log2 e))`, which keeps the rounding error of the second
+  product. A row's largest score did not map to exactly 1, and scores near `1e38`
+  overflowed, so finite inputs were refused with `OjasError::NonFinite`. It now
+  computes `(x - max) * log2 e`. x86-64 builds without FMA were not affected.
+- **wgpu `Numerics::Exact` on Metal** (`ojas-kernels/src/wgsl/exact.wgsl`). The kernels
+  relied on writing a multiply and an add as two statements, which WGSL lets an
+  implementation fuse anyway, and Apple GPUs did. Every f32 operation now goes through
+  an `ex_*` helper; division and square root run in the shader's integer binary64
+  arithmetic. `ojas-wgpu/tests/exact_shader_arithmetic.rs` refuses a raw f32 operation.
+- **The wgpu bf16 training curve has its own late tolerance, 3e-3**
+  (`ojas-model/tests/oracle_parity.rs`). GitHub's hosted macOS GPU measures 2.08e-3
+  against torch. Every other curve keeps 2e-3.
+- **The macOS CI job installs `llvm-tools`**, which gusset's `exports_match` test needs
+  to read the release archive.
+
 ## [0.1.0] — 2026-12-13
 
 Initial versioned release baseline for the `ojas` workspace (24 crates moving in

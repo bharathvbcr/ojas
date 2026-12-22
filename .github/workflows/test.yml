@@ -136,7 +136,7 @@ jobs:
           xcrun --sdk macosx --show-sdk-version
       - name: Rust toolchain
         run: |
-          rustup toolchain install stable --profile minimal --component clippy
+          rustup toolchain install stable --profile minimal --component clippy,llvm-tools
           rustup default stable
       - name: clippy
         run: cargo clippy --workspace --all-targets -- -D warnings

@@ -336,7 +336,7 @@ fn fast_takes_the_blocked_kernel_across_all_sequence_lengths() {
                 NAMES[i]
             );
         }
-        // Blocked GEMM uses exp2_affine + SIMD GEMM, so its bits differ from Exact:
+        // Blocked GEMM uses exp2_sub_scaled + SIMD GEMM, so its bits differ from Exact:
         let same = (0..4).all(|i| bits(&a7[i]) == bits(&b[i]));
         assert!(!same, "T = {time}: expected blocked GEMM to run under Fast");
     }

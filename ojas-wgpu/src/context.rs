@@ -2298,7 +2298,14 @@ impl WgpuContext {
                 bufs.len()
             )));
         }
-        if params > 15 {
+        // The Exact shader reads word 14 as a zero the compiler cannot know
+        // (`ex_opaque`), so no Exact kernel may pass a parameter there.
+        let room = if kernel.module == WgslModule::Exact {
+            14
+        } else {
+            15
+        };
+        if params > room {
             return Err(backend_err(format!(
                 "{}: too many parameters",
                 kernel.entry

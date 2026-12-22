@@ -25,7 +25,7 @@ use ojas_core::{Budget, Numerics, OjasError};
 
 use super::general::{Extras, Geom};
 use super::{fill_parts, scratch_overflow, SdpaGrads};
-use crate::exp::exp2_affine;
+use crate::exp::exp2_sub_scaled;
 use crate::gemm::{fma, gemm, scratch, Mat};
 use crate::pool::{scoped, Exec, Pool};
 use crate::validate::{nonfinite, room_for, shape};
@@ -580,8 +580,7 @@ fn softmax_rows(
         } else {
             max_finite(&row[span.clone()]).ok_or_else(|| nonfinite(op))?
         };
-        let off = -(max * c);
-        let total = exp2_affine(&mut row[span.clone()], c, off);
+        let total = exp2_sub_scaled(&mut row[span.clone()], max, c);
         inv.push(1.0 / total);
         let row_lse = f64::from(max) + f64::from(total).ln();
         lse.push(row_lse as f32);
@@ -662,8 +661,7 @@ fn probs_from_lse(
         } else {
             max_finite(&row[span.clone()]).ok_or_else(|| nonfinite(op))?
         };
-        let off = -(max * c);
-        exp2_affine(&mut row[span.clone()], c, off);
+        exp2_sub_scaled(&mut row[span.clone()], max, c);
         let corr = (f64::from(max) - f64::from(l)).exp() as f32;
         for p in &mut row[span.clone()] {
             *p *= corr;

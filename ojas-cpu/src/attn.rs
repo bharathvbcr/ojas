@@ -5,15 +5,14 @@
 //! `1/sqrt(head_dim)`. Query `t` attends to keys `0..=t` only. This function
 //! does not apply the Metal head-dimension cap.
 //!
-//! Under `Numerics::Exact`, and under `Numerics::Fast` up to 64 positions,
-//! the per-row kernels below run: the forward pass splits query heads and
-//! query-row blocks, and the backward pass splits query heads and query-row
-//! chunks when the work reaches the pool threshold, reducing `grad_k` /
-//! `grad_v` partials in fixed ascending `(query_head_in_group, chunk)` order.
-//! Query head `h` reads KV head `h / (H / Hkv)`. Under `Numerics::Fast` with
-//! more than 64 positions the blocked GEMM kernel in [`flash`] runs instead;
-//! it splits query heads and query blocks in both passes and its bits do not
-//! depend on the thread count (see that module).
+//! Under `Numerics::Exact` the per-row kernels below run: the forward pass
+//! splits query heads and query-row blocks, and the backward pass splits query
+//! heads and query-row chunks when the work reaches the pool threshold,
+//! reducing `grad_k` / `grad_v` partials in fixed ascending
+//! `(query_head_in_group, chunk)` order. Query head `h` reads KV head
+//! `h / (H / Hkv)`. Under `Numerics::Fast` the blocked GEMM kernel in [`flash`]
+//! runs instead, at every length; it splits query heads and query blocks in
+//! both passes and its bits do not depend on the thread count (see that module).
 //!
 //! Both passes write into the output tensors the caller charged: each task
 //! fills its own slice on [`scoped`] threads (on the calling thread when the
