@@ -94,8 +94,8 @@ use std::sync::{Arc, Mutex};
 
 use ojas_core::backend_contract::GDN_CHECKPOINT_TOKENS;
 use ojas_core::backend_contract::{
-    cached_attention_partial_elems, clip_scale, refuse_bf16_pointwise, refuse_bf16_table,
-    require_ns5, sdpa_scale, MUON_NS5_A, MUON_NS5_B, MUON_NS5_C, MUON_NS_EPS,
+    cached_attention_partial_elems, clip_scale, refuse_bf16_pointwise, require_ns5, sdpa_scale,
+    MUON_NS5_A, MUON_NS5_B, MUON_NS5_C, MUON_NS_EPS,
 };
 use ojas_core::shapes::{
     accumulate_grad_dims, adamw_step_batch_dims, adamw_step_dims, argmax_rows_dims,
@@ -813,6 +813,90 @@ const MUON_LINCOMB_BF16: Kernel = k(Optim, "muon_lincomb_bf16", &[R(2), R(3), W(
 const MUON_APPLY: Kernel = k(Optim, "muon_apply", &[R(2), R(3), W(5)]);
 const MUON_COMMIT: Kernel = k(Optim, "muon_commit", &[R(2), R(3), W(5), W(6), R(9)]);
 
+// Native packed-BF16 Transformer kernels (`WgslModule::Bf16Transformer`).
+const PERMUTE_BF16_K: Kernel = k(Layout, "permute_bf16", &[R(2), R(3), W(4)]);
+const SILU_FWD_BF16: Kernel = k(WgslModule::Bf16Transformer, "silu_fwd_bf16", &[R(2), W(8)]);
+const SILU_BWD_BF16: Kernel = k(
+    WgslModule::Bf16Transformer,
+    "silu_bwd_bf16",
+    &[R(2), R(3), W(8)],
+);
+const SWIGLU_FWD_BF16: Kernel = k(
+    WgslModule::Bf16Transformer,
+    "swiglu_fwd_bf16",
+    &[R(2), R(3), W(8)],
+);
+const SWIGLU_BWD_BF16: Kernel = k(
+    WgslModule::Bf16Transformer,
+    "swiglu_bwd_bf16",
+    &[R(2), R(3), R(4), W(8), W(9)],
+);
+const ROPE_HALF_SPLIT_BF16: Kernel = k(
+    WgslModule::Bf16Transformer,
+    "rope_half_split_bf16",
+    &[R(2), R(6), R(7), W(8)],
+);
+const ROPE_PARTIAL_BF16: Kernel = k(
+    WgslModule::Bf16Transformer,
+    "rope_partial_bf16",
+    &[R(2), R(6), R(7), W(8)],
+);
+const ROPE_INTERLEAVED_BF16: Kernel = k(
+    WgslModule::Bf16Transformer,
+    "rope_interleaved_bf16",
+    &[R(2), R(6), R(7), W(8)],
+);
+const EMBED_FWD_BF16: Kernel = k(
+    WgslModule::Bf16Transformer,
+    "embed_fwd_bf16",
+    &[R(2), R(3), W(10)],
+);
+const RMS_FWD_BF16: Kernel = k(
+    WgslModule::Bf16Transformer,
+    "rms_fwd_bf16",
+    &[R(2), R(3), W(10)],
+);
+const RMS_BWD_BF16: Kernel = k(
+    WgslModule::Bf16Transformer,
+    "rms_bwd_bf16",
+    &[R(2), R(3), R(4), W(10), W(11)],
+);
+const RMS_COL_PARTIAL_BF16: Kernel = k(
+    WgslModule::Bf16Transformer,
+    "rms_col_partial_bf16",
+    &[R(2), R(3), R(6), W(10)],
+);
+const GATED_RMS_FWD_BF16: Kernel = k(
+    WgslModule::Bf16Transformer,
+    "gated_rms_fwd_bf16",
+    &[R(2), R(3), R(4), W(10)],
+);
+const GATED_RMS_BWD_BF16: Kernel = k(
+    WgslModule::Bf16Transformer,
+    "gated_rms_bwd_bf16",
+    &[R(2), R(3), R(4), R(5), W(10), W(11), W(12)],
+);
+const GATED_DW_TERM_BF16: Kernel = k(
+    WgslModule::Bf16Transformer,
+    "gated_dw_term_bf16",
+    &[R(2), R(3), R(4), R(6), W(10)],
+);
+const LAYER_NORM_FWD_BF16: Kernel = k(
+    WgslModule::Bf16Transformer,
+    "layer_norm_fwd_bf16",
+    &[R(2), R(3), R(4), W(10)],
+);
+const LAYER_NORM_BWD_ROWS_BF16: Kernel = k(
+    WgslModule::Bf16Transformer,
+    "layer_norm_bwd_rows_bf16",
+    &[R(2), R(3), R(4), W(10), W(11)],
+);
+const LN_COL_PARTIAL_BF16: Kernel = k(
+    WgslModule::Bf16Transformer,
+    "ln_col_partial_bf16",
+    &[R(2), R(3), R(6), W(10), W(11)],
+);
+
 fn attn_kernel(module: WgslModule, entry: &'static str) -> Kernel {
     let slots: &'static [Slot] = match entry {
         "attn_fwd" | "attn_fwd_bf16" => &[R(2), R(3), R(4), W(7), W(8)],
@@ -1205,6 +1289,16 @@ impl WgpuBackend {
             return Err(OjasError::Unsupported {
                 op,
                 detail: format!("{op} does not have a Numerics::Exact kernel on WgpuBackend"),
+            });
+        }
+        Ok(())
+    }
+
+    fn refuse_bf16_exact(&self, op: &'static str) -> Result<(), OjasError> {
+        if self.numerics == Numerics::Exact {
+            return Err(OjasError::Unsupported {
+                op,
+                detail: format!("{op} does not have a BF16 Numerics::Exact kernel on WgpuBackend"),
             });
         }
         Ok(())
@@ -1838,8 +1932,38 @@ impl WgpuBackend {
         mnk: (usize, usize, usize),
         strides: [usize; 4],
     ) -> Result<(), OjasError> {
-        if !a.bf16 && !b.bf16 {
-            return self.gemm(op, job, kind, &a.view, &b.view, c, mnk, strides);
+        self.gemm_bf16_at(
+            op,
+            job,
+            kind,
+            &a.view,
+            (a.bf16, a.first),
+            &b.view,
+            (b.bf16, b.first),
+            c,
+            mnk,
+            strides,
+            Place::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gemm_bf16_at(
+        &self,
+        op: Op,
+        job: &mut Job<'_>,
+        kind: Mm,
+        a: &dyn Binding,
+        (a_bf16, a_first): (bool, u32),
+        b: &dyn Binding,
+        (b_bf16, b_first): (bool, u32),
+        c: &dyn Binding,
+        mnk: (usize, usize, usize),
+        strides: [usize; 4],
+        place: Place,
+    ) -> Result<(), OjasError> {
+        if !a_bf16 && !b_bf16 {
+            return self.gemm_at(op, job, kind, a, b, c, mnk, strides, place);
         }
         let (m, n, kk) = mnk;
         let max = self.ctx.limits().max_compute_workgroups_per_dimension;
@@ -1853,7 +1977,13 @@ impl WgpuBackend {
             (Mm::Nn, true) => &GEMM_NN_BIG_BF16,
             (Mm::Tn, true) => &GEMM_TN_BIG_BF16,
         };
-        let flags = u32::from(a.bf16) | (u32::from(b.bf16) << 1);
+        let flags = u32::from(a_bf16) | (u32::from(b_bf16) << 1);
+        let a_off = (a_first as usize)
+            .checked_add(place.offsets[0])
+            .ok_or_else(|| overflow(op, "gemm a offset"))?;
+        let b_off = (b_first as usize)
+            .checked_add(place.offsets[1])
+            .ok_or_else(|| overflow(op, "gemm b offset"))?;
         let words = [
             u(op, m)?,
             u(op, n)?,
@@ -1862,13 +1992,30 @@ impl WgpuBackend {
             u(op, strides[1])?,
             u(op, strides[2])?,
             u(op, strides[3])?,
-            a.first,
-            b.first,
-            0,
-            0,
+            u(op, a_off)?,
+            u(op, b_off)?,
+            u(op, place.offsets[2])?,
+            u32::from(place.accumulate),
             flags,
         ];
-        job.dispatch(kernel, &words, &[&a.view, &b.view, c], (gx, gy, 1))
+        job.dispatch(kernel, &words, &[a, b, c], (gx, gy, 1))
+    }
+
+    fn narrow_bf16_checked(
+        &self,
+        op: Op,
+        job: &mut Job<'_>,
+        src: &dyn Binding,
+        dst: &dyn Binding,
+        n: usize,
+    ) -> Result<(), OjasError> {
+        let words = n.div_ceil(2);
+        job.dispatch(
+            &NARROW_BF16,
+            &[u(op, n)?, 1],
+            &[src, dst],
+            self.lanes(words)?,
+        )
     }
 
     /// `C[m, n] = A(m, k) B(k, n)` with element strides `[a_rs, a_cs, b_rs, b_cs]`.
@@ -2394,11 +2541,19 @@ impl WgpuBackend {
         w: &'t Tensor,
     ) -> Result<RmsFwd<'t>, OjasError> {
         let op = RMS_F;
+        if x.dtype() == DType::Bf16 {
+            self.refuse_bf16_exact(op.name())?;
+        }
         let xv = self.placed(op, x)?;
         let wv = self.placed(op, w)?;
         let RmsDims { rows, dim } = d;
         self.rms_grid(rows, dim)?;
-        let (y, yb) = self.out(op, xv.shape())?;
+        let (y, yb) = if x.dtype() == DType::Bf16 {
+            self.fits(op, product(op, &[rows, dim])?)?;
+            self.out_bf16(op, xv.shape())?
+        } else {
+            self.out(op, xv.shape())?
+        };
         Ok(RmsFwd {
             xv,
             wv,
@@ -2411,6 +2566,26 @@ impl WgpuBackend {
 
     fn rms_fwd_record(&self, job: &mut Job<'_>, p: &RmsFwd<'_>, eps: f32) -> Result<(), OjasError> {
         let op = RMS_F;
+        if p.xv.t.dtype() == DType::Bf16 {
+            let n = product(op, &[p.rows, p.dim])?;
+            let (xb, x_off) = bf16_words(op, job, &p.xv)?;
+            let (wb, w_off) = bf16_words(op, job, &p.wv)?;
+            let y_f32 = job.scratch((n as u64) * 4)?;
+            job.dispatch(
+                &RMS_FWD_BF16,
+                &[
+                    u(op, p.rows)?,
+                    u(op, p.dim)?,
+                    eps.to_bits(),
+                    u(op, rms_width(p.dim))?,
+                    x_off,
+                    w_off,
+                ],
+                &[&xb, &wb, &y_f32],
+                self.rms_grid(p.rows, p.dim)?,
+            )?;
+            return self.narrow_bf16_checked(op, job, &y_f32, &p.yb, n);
+        }
         let xb = bind(op, job, &p.xv)?;
         let wb = bind(op, job, &p.wv)?;
         if self.numerics == Numerics::Exact {
@@ -2445,14 +2620,25 @@ impl WgpuBackend {
         g: &'t Tensor,
     ) -> Result<RmsBwd<'t>, OjasError> {
         let op = RMS_B;
+        if x.dtype() == DType::Bf16 {
+            self.refuse_bf16_exact(op.name())?;
+        }
         let xv = self.placed(op, x)?;
         let wv = self.placed(op, w)?;
         let gv = self.placed(op, g)?;
         let RmsDims { rows, dim } = d;
         self.rms_grid(rows, dim)?;
         self.fits(op, rows)?;
-        let (gx, gxb) = self.out(op, xv.shape())?;
-        let (gw, gwb) = self.out(op, wv.shape())?;
+        let (gx, gxb, gw, gwb) = if x.dtype() == DType::Bf16 {
+            self.fits(op, product(op, &[rows, dim])?)?;
+            let (gx, gxb) = self.out_bf16(op, xv.shape())?;
+            let (gw, gwb) = self.out_bf16(op, wv.shape())?;
+            (gx, gxb, gw, gwb)
+        } else {
+            let (gx, gxb) = self.out(op, xv.shape())?;
+            let (gw, gwb) = self.out(op, wv.shape())?;
+            (gx, gxb, gw, gwb)
+        };
         Ok(RmsBwd {
             xv,
             wv,
@@ -2468,10 +2654,57 @@ impl WgpuBackend {
 
     fn rms_bwd_record(&self, job: &mut Job<'_>, p: &RmsBwd<'_>, eps: f32) -> Result<(), OjasError> {
         let op = RMS_B;
+        let rstd = job.scratch((p.rows as u64) * 4)?;
+        if p.xv.t.dtype() == DType::Bf16 {
+            let n = product(op, &[p.rows, p.dim])?;
+            let (xb, x_off) = bf16_words(op, job, &p.xv)?;
+            let (wb, w_off) = bf16_words(op, job, &p.wv)?;
+            let (gb, gy_off) = bf16_words(op, job, &p.gv)?;
+            let gx_f32 = job.scratch((n as u64) * 4)?;
+            let gw_f32 = job.scratch((p.dim as u64) * 4)?;
+            job.dispatch(
+                &RMS_BWD_BF16,
+                &[
+                    u(op, p.rows)?,
+                    u(op, p.dim)?,
+                    eps.to_bits(),
+                    u(op, rms_width(p.dim))?,
+                    x_off,
+                    w_off,
+                    gy_off,
+                ],
+                &[&xb, &wb, &gb, &gx_f32, &rstd],
+                self.rms_grid(p.rows, p.dim)?,
+            )?;
+            let per = p.rows.div_ceil(1024).max(64);
+            let chunks = p.rows.div_ceil(per);
+            let col_groups = p.dim.div_ceil(256);
+            let total_groups = col_groups
+                .checked_mul(chunks)
+                .ok_or_else(|| overflow(op, "column sum grid overflows"))?;
+            let grid = self.groups(total_groups)?;
+            let partial_len = chunks
+                .checked_mul(p.dim)
+                .ok_or_else(|| overflow(op, "column partials overflow"))?;
+            let partial = job.scratch((partial_len as u64) * 4)?;
+            job.dispatch(
+                &RMS_COL_PARTIAL_BF16,
+                &[u(op, p.rows)?, u(op, p.dim)?, u(op, per)?, gy_off, x_off],
+                &[&gb, &xb, &rstd, &partial],
+                grid,
+            )?;
+            job.dispatch(
+                &COL_FINISH,
+                &[u(op, chunks)?, u(op, p.dim)?],
+                &[&partial, &gw_f32],
+                self.lanes(p.dim)?,
+            )?;
+            self.narrow_bf16_checked(op, job, &gx_f32, &p.gxb, n)?;
+            return self.narrow_bf16_checked(op, job, &gw_f32, &p.gwb, p.dim);
+        }
         let xb = bind(op, job, &p.xv)?;
         let wb = bind(op, job, &p.wv)?;
         let gb = bind(op, job, &p.gv)?;
-        let rstd = job.scratch((p.rows as u64) * 4)?;
         if self.numerics == Numerics::Exact {
             let row_grid = self.lanes(p.rows)?;
             let col_grid = self.lanes(p.dim)?;
@@ -3114,6 +3347,31 @@ impl WgpuBackend {
         let cv = self.placed(op, cos)?;
         let sv = self.placed(op, sin)?;
         let n = product(op, &[d.rows, d.dim])?;
+        if x.dtype() == DType::Bf16 {
+            let words = n.div_ceil(2);
+            let grid = self.lanes(words)?;
+            let (y, yb) = self.out_bf16(op, xv.shape())?;
+            let mut job = self.job(op);
+            let (xb, x_off) = bf16_words(op, &mut job, &xv)?;
+            let cb = bind(op, &mut job, &cv)?;
+            let sb = bind(op, &mut job, &sv)?;
+            job.dispatch(
+                &ROPE_PARTIAL_BF16,
+                &[
+                    u(op, n)?,
+                    u(op, d.dim)?,
+                    u(op, d.rotary)?,
+                    u(op, d.heads)?,
+                    u(op, d.time)?,
+                    direction,
+                    x_off,
+                ],
+                &[&xb, &cb, &sb, &yb],
+                grid,
+            )?;
+            job.commit()?;
+            return Ok(y);
+        }
         let grid = self.lanes(n)?;
         let (y, yb) = self.out(op, xv.shape())?;
         let mut job = self.job(op);
@@ -3160,6 +3418,32 @@ impl WgpuBackend {
             RopeLayout::TimeDim { time, heads } => (1, heads, time),
             RopeLayout::BatchTimeDim { time, heads, .. } => (2, heads, time),
         };
+        if x.dtype() == DType::Bf16 {
+            let n = product(op, &[rows, dim])?;
+            let words = n.div_ceil(2);
+            let grid = self.lanes(words)?;
+            let (y, yb) = self.out_bf16(op, xv.shape())?;
+            let mut job = self.job(op);
+            let (xb, x_off) = bf16_words(op, &mut job, &xv)?;
+            let cb = bind(op, &mut job, &cv)?;
+            let sb = bind(op, &mut job, &sv)?;
+            job.dispatch(
+                &ROPE_HALF_SPLIT_BF16,
+                &[
+                    u(op, n)?,
+                    u(op, dim)?,
+                    layout,
+                    u(op, heads)?,
+                    u(op, time)?,
+                    direction,
+                    x_off,
+                ],
+                &[&xb, &cb, &sb, &yb],
+                grid,
+            )?;
+            job.commit()?;
+            return Ok(y);
+        }
         let half_lanes = rows
             .checked_mul(dim / 2)
             .ok_or_else(|| overflow(op, "rope lanes overflow"))?;
@@ -3849,14 +4133,11 @@ impl BackendCore for WgpuBackend {
         self.execute_ir_with_op(EXECUTE_IR, op, graph, inputs)
     }
 
-    /// For GEMM (`linear_forward`, `linear_backward`) and SDPA
-    /// (`sdpa_forward`, `sdpa_backward`), a `Bf16` operand is bound directly as
-    /// packed `u32` words and unpacked inline inside the shader with no
-    /// widening dispatch or F32 scratch allocation (`WgpuBackend::operand_raw`).
-    /// Other ops widen `Bf16` operands into charged job scratch
-    /// (`WgpuBackend::operand`). The tied-table lane is not built here: a
-    /// `Bf16` embedding table or fused cross-entropy weight is
-    /// [`OjasError::Dtype`] ([`refuse_bf16_table`]).
+    /// For GEMM (`linear_forward`, `linear_backward`, `linear_cross_entropy_mean`),
+    /// SDPA (`sdpa_forward`, `sdpa_backward`), and Transformer kernels (RMSNorm,
+    /// gated RMSNorm, LayerNorm, RoPE, SwiGLU, SiLU, embeddings), `Bf16` operands
+    /// are bound directly as packed `u32` words and unpacked inline inside the
+    /// shader with F32 internal compute and IEEE RNE rounding on BF16 store.
     fn bf16_operands(&self) -> bool {
         true
     }
@@ -4144,8 +4425,38 @@ impl BackendFloat for WgpuBackend {
         let op = PERMUTE;
         // dtype, zero axis and axes, before placement or contiguity (D17).
         let out_shape = permute_dims(input, dims)?;
-        refuse_bf16_pointwise(op.name(), &[input])?;
         let x = self.placed(op, input)?;
+        if input.dtype() == DType::Bf16 {
+            let rank = x.shape().len();
+            let n = product(op, x.shape())?;
+            let grid = self.lanes(n.div_ceil(2))?;
+            let mut strides = vec![1usize; rank];
+            for a in (0..rank.saturating_sub(1)).rev() {
+                strides[a] = strides[a + 1] * x.shape()[a + 1];
+            }
+            let mut geom = Vec::with_capacity(2 * rank + 1);
+            for &axis in dims {
+                geom.push(u(op, x.shape()[axis])?);
+            }
+            for &axis in dims {
+                geom.push(u(op, strides[axis])?);
+            }
+            if geom.is_empty() {
+                geom.push(0);
+            }
+            let (y, yb) = self.out_bf16(op, &out_shape)?;
+            let mut job = self.job(op);
+            let (xb, src_off) = bf16_words(op, &mut job, &x)?;
+            let geom = job.upload_u32(&geom)?;
+            job.dispatch(
+                &PERMUTE_BF16_K,
+                &[u(op, n)?, u(op, rank)?, src_off],
+                &[&xb, &geom, &yb],
+                grid,
+            )?;
+            job.commit()?;
+            return Ok(y);
+        }
         let (y, yb) = self.out(op, &out_shape)?;
         let mut job = self.job(op);
         let xb = bind(op, &mut job, &x)?;
@@ -4157,7 +4468,18 @@ impl BackendFloat for WgpuBackend {
     fn silu_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
         let op = SILU_F;
         silu_forward_dims(input)?;
-        refuse_bf16_pointwise(op.name(), &[input])?;
+        if input.dtype() == DType::Bf16 && input.is_contiguous()? {
+            self.refuse_bf16_exact(op.name())?;
+            let x = self.placed(op, input)?;
+            let n = x.elems;
+            let grid = self.lanes(n.div_ceil(2))?;
+            let (y, yb) = self.out_bf16(op, x.shape())?;
+            let mut job = self.job(op);
+            let (xb, x_off) = bf16_words(op, &mut job, &x)?;
+            job.dispatch(&SILU_FWD_BF16, &[u(op, n)?, x_off], &[&xb, &yb], grid)?;
+            job.commit()?;
+            return Ok(y);
+        }
         if input.dtype() == DType::F32 && input.is_contiguous()? {
             let x = self.placed(op, input)?;
             let kernel = if self.numerics == Numerics::Exact {
@@ -4176,7 +4498,25 @@ impl BackendFloat for WgpuBackend {
     fn silu_backward(&self, input: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
         let op = SILU_B;
         silu_backward_dims(input, grad_output)?;
-        refuse_bf16_pointwise(op.name(), &[input, grad_output])?;
+        if input.dtype() == DType::Bf16 {
+            self.refuse_bf16_exact(op.name())?;
+            let x = self.placed(op, input)?;
+            let gy = self.placed(op, grad_output)?;
+            let n = x.elems;
+            let grid = self.lanes(n.div_ceil(2))?;
+            let (gx, gxb) = self.out_bf16(op, x.shape())?;
+            let mut job = self.job(op);
+            let (xb, x_off) = bf16_words(op, &mut job, &x)?;
+            let (gb, gy_off) = bf16_words(op, &mut job, &gy)?;
+            job.dispatch(
+                &SILU_BWD_BF16,
+                &[u(op, n)?, x_off, gy_off],
+                &[&xb, &gb, &gxb],
+                grid,
+            )?;
+            job.commit()?;
+            return Ok(gx);
+        }
         let x = self.placed(op, input)?;
         let gy = self.placed(op, grad_output)?;
         let kernel = if self.numerics == Numerics::Exact {
@@ -4802,9 +5142,6 @@ impl BackendModule for WgpuBackend {
         self.require_exact("embedding_forward")?;
         let op = EMBED_F;
         let d = embedding_forward_dims(table, token_ids)?;
-        // No bf16 table lane here: a Bf16 table is refused before its
-        // 2-byte elements could be bound as f32.
-        refuse_bf16_table(op.name(), table)?;
         let tv = self.placed(op, table)?;
         let iv = self.placed(op, token_ids)?;
         self.check_ids_in(op, &iv, d.vocab)?;
@@ -4813,15 +5150,26 @@ impl BackendModule for WgpuBackend {
         let grid = self.lanes(n)?;
         let (y, yb) = self.out(op, &d.out_shape)?;
         let mut job = self.job(op);
-        let tb = bind(op, &mut job, &tv)?;
         let ib = bind(op, &mut job, &iv)?;
-        self.check_finite(op, &mut job, &tb, tv.elems)?;
-        job.dispatch(
-            &EMBED_FWD,
-            &[u(op, n)?, u(op, dim)?],
-            &[&tb, &ib, &yb],
-            grid,
-        )?;
+        if table.dtype() == DType::Bf16 {
+            self.check_finite_operand(op, &mut job, &tv)?;
+            let (tb, t_off) = bf16_words(op, &mut job, &tv)?;
+            job.dispatch(
+                &EMBED_FWD_BF16,
+                &[u(op, n)?, u(op, dim)?, t_off],
+                &[&tb, &ib, &yb],
+                grid,
+            )?;
+        } else {
+            let tb = bind(op, &mut job, &tv)?;
+            self.check_finite(op, &mut job, &tb, tv.elems)?;
+            job.dispatch(
+                &EMBED_FWD,
+                &[u(op, n)?, u(op, dim)?],
+                &[&tb, &ib, &yb],
+                grid,
+            )?;
+        }
         job.commit()?;
         Ok(y)
     }
@@ -4835,7 +5183,6 @@ impl BackendModule for WgpuBackend {
         self.require_exact("embedding_backward")?;
         let op = EMBED_B;
         let d = embedding_backward_dims(table, token_ids, grad_output)?;
-        refuse_bf16_table(op.name(), table)?;
         let (vocab, dim) = (d.vocab, d.dim);
         let tv = self.placed(op, table)?;
         let iv = self.placed(op, token_ids)?;
@@ -4860,8 +5207,7 @@ impl BackendModule for WgpuBackend {
         let (y, yb) = self.out(op, &[vocab, dim])?;
         let mut job = self.job(op);
         let gb = bind(op, &mut job, &gv)?;
-        let tb = bind(op, &mut job, &tv)?;
-        self.check_finite(op, &mut job, &tb, tv.elems)?;
+        self.check_finite_operand(op, &mut job, &tv)?;
         let perm = job.upload_u32(&order)?;
         let seg = job.upload_u32(&starts)?;
         let ub = job.upload_u32(&uniq)?;
@@ -5041,7 +5387,6 @@ impl BackendModule for WgpuBackend {
     ) -> Result<Tensor, OjasError> {
         self.require_exact("rope_half_split_forward")?;
         let d = rope_half_split_forward_dims(x, cos, sin)?;
-        refuse_bf16_pointwise(ROPE_F.name(), &[x])?;
         self.rope(ROPE_F, d, x, cos, sin, 0)
     }
 
@@ -5053,7 +5398,6 @@ impl BackendModule for WgpuBackend {
     ) -> Result<Tensor, OjasError> {
         self.require_exact("rope_half_split_backward")?;
         let d = rope_half_split_backward_dims(grad_output, cos, sin)?;
-        refuse_bf16_pointwise(ROPE_B.name(), &[grad_output])?;
         self.rope(ROPE_B, d, grad_output, cos, sin, 1)
     }
 
@@ -5061,9 +5405,24 @@ impl BackendModule for WgpuBackend {
         let op = SWIGLU_F;
         self.require_exact(op.name())?;
         swiglu_forward_dims(gate, up)?;
-        refuse_bf16_pointwise(op.name(), &[gate, up])?;
         let gv = self.placed(op, gate)?;
         let uv = self.placed(op, up)?;
+        if gate.dtype() == DType::Bf16 {
+            let n = gv.elems;
+            let grid = self.lanes(n.div_ceil(2))?;
+            let (y, yb) = self.out_bf16(op, gv.shape())?;
+            let mut job = self.job(op);
+            let (gb, g_off) = bf16_words(op, &mut job, &gv)?;
+            let (ub, u_off) = bf16_words(op, &mut job, &uv)?;
+            job.dispatch(
+                &SWIGLU_FWD_BF16,
+                &[u(op, n)?, g_off, u_off],
+                &[&gb, &ub, &yb],
+                grid,
+            )?;
+            job.commit()?;
+            return Ok(y);
+        }
         let mut out = self.pointwise(op, &SWIGLU_FWD, &[&gv, &uv], 1, &[])?;
         out.pop().ok_or_else(|| shape(op, "no output"))
     }
@@ -5077,10 +5436,27 @@ impl BackendModule for WgpuBackend {
         let op = SWIGLU_B;
         self.require_exact(op.name())?;
         swiglu_backward_dims(gate, up, grad_output)?;
-        refuse_bf16_pointwise(op.name(), &[gate, up, grad_output])?;
         let gv = self.placed(op, gate)?;
         let uv = self.placed(op, up)?;
         let gov = self.placed(op, grad_output)?;
+        if gate.dtype() == DType::Bf16 {
+            let n = gv.elems;
+            let grid = self.lanes(n.div_ceil(2))?;
+            let (gg, ggb) = self.out_bf16(op, gv.shape())?;
+            let (gu, gub) = self.out_bf16(op, uv.shape())?;
+            let mut job = self.job(op);
+            let (gb, g_off) = bf16_words(op, &mut job, &gv)?;
+            let (ub, u_off) = bf16_words(op, &mut job, &uv)?;
+            let (gob, gy_off) = bf16_words(op, &mut job, &gov)?;
+            job.dispatch(
+                &SWIGLU_BWD_BF16,
+                &[u(op, n)?, g_off, u_off, gy_off],
+                &[&gb, &ub, &gob, &ggb, &gub],
+                grid,
+            )?;
+            job.commit()?;
+            return Ok((gg, gu));
+        }
         let mut out = self.pointwise(op, &SWIGLU_BWD, &[&gv, &uv, &gov], 2, &[])?;
         let gu = out.pop().ok_or_else(|| shape(op, "no output"))?;
         let gg = out.pop().ok_or_else(|| shape(op, "no output"))?;
@@ -5483,6 +5859,32 @@ impl BackendModule for WgpuBackend {
         let zv = self.placed(op, gate)?;
         let wv = self.placed(op, weight)?;
         let grid = self.groups(d.rows)?;
+        if input.dtype() == DType::Bf16 {
+            let n = product(op, &[d.rows, d.dim])?;
+            self.fits(op, n)?;
+            let (y, yb) = self.out_bf16(op, xv.shape())?;
+            let mut job = self.job(op);
+            let (xb, x_off) = bf16_words(op, &mut job, &xv)?;
+            let (zb, z_off) = bf16_words(op, &mut job, &zv)?;
+            let (wb, w_off) = bf16_words(op, &mut job, &wv)?;
+            let y_f32 = job.scratch((n as u64) * 4)?;
+            job.dispatch(
+                &GATED_RMS_FWD_BF16,
+                &[
+                    u(op, d.rows)?,
+                    u(op, d.dim)?,
+                    eps.to_bits(),
+                    x_off,
+                    z_off,
+                    w_off,
+                ],
+                &[&xb, &zb, &wb, &y_f32],
+                grid,
+            )?;
+            self.narrow_bf16_checked(op, &mut job, &y_f32, &yb, n)?;
+            job.commit()?;
+            return Ok(y);
+        }
         let (y, yb) = self.out(op, xv.shape())?;
         let mut job = self.job(op);
         let xb = bind(op, &mut job, &xv)?;
@@ -5519,6 +5921,51 @@ impl BackendModule for WgpuBackend {
         let n = product(op, &[d.rows, d.dim])?;
         self.fits(op, n)?;
         let (rows_grid, term_grid) = (self.groups(d.rows)?, self.lanes(n)?);
+        if input.dtype() == DType::Bf16 {
+            let (gx, gxb) = self.out_bf16(op, xv.shape())?;
+            let (gz, gzb) = self.out_bf16(op, zv.shape())?;
+            let (gw, gwb) = self.out_bf16(op, wv.shape())?;
+            let mut job = self.job(op);
+            let (xb, x_off) = bf16_words(op, &mut job, &xv)?;
+            let (zb, z_off) = bf16_words(op, &mut job, &zv)?;
+            let (wb, w_off) = bf16_words(op, &mut job, &wv)?;
+            let (gb, gy_off) = bf16_words(op, &mut job, &gv)?;
+            let gx_f32 = job.scratch((n as u64) * 4)?;
+            let gz_f32 = job.scratch((n as u64) * 4)?;
+            let gw_f32 = job.scratch((d.dim as u64) * 4)?;
+            let rstd = job.scratch((d.rows as u64) * 4)?;
+            let term = job.scratch((n as u64) * 4)?;
+            job.dispatch(
+                &GATED_RMS_BWD_BF16,
+                &[
+                    u(op, d.rows)?,
+                    u(op, d.dim)?,
+                    eps.to_bits(),
+                    x_off,
+                    z_off,
+                    w_off,
+                    gy_off,
+                ],
+                &[&xb, &zb, &wb, &gb, &gx_f32, &gz_f32, &rstd],
+                rows_grid,
+            )?;
+            job.dispatch(
+                &GATED_DW_TERM_BF16,
+                &[u(op, n)?, u(op, d.dim)?, gy_off, z_off, x_off],
+                &[&gb, &zb, &xb, &rstd, &term],
+                term_grid,
+            )?;
+            self.col_sum(op, &mut job, &term, None, d.rows, d.dim, &gw_f32)?;
+            self.narrow_bf16_checked(op, &mut job, &gx_f32, &gxb, n)?;
+            self.narrow_bf16_checked(op, &mut job, &gz_f32, &gzb, n)?;
+            self.narrow_bf16_checked(op, &mut job, &gw_f32, &gwb, d.dim)?;
+            job.commit()?;
+            return Ok(GatedRmsGrad {
+                input: gx,
+                gate: gz,
+                weight: gw,
+            });
+        }
         let (gx, gxb) = self.out(op, xv.shape())?;
         let (gz, gzb) = self.out(op, zv.shape())?;
         let (gw, gwb) = self.out(op, wv.shape())?;
@@ -5558,7 +6005,6 @@ impl BackendModule for WgpuBackend {
     ) -> Result<Tensor, OjasError> {
         self.require_exact("rope_partial_forward")?;
         let d = rope_partial_forward_dims(x, cos, sin)?;
-        refuse_bf16_pointwise(ROPEP_F.name(), &[x])?;
         self.rope_partial(ROPEP_F, d, x, cos, sin, 0)
     }
 
@@ -5570,7 +6016,6 @@ impl BackendModule for WgpuBackend {
     ) -> Result<Tensor, OjasError> {
         self.require_exact("rope_partial_backward")?;
         let d = rope_partial_backward_dims(grad_output, cos, sin)?;
-        refuse_bf16_pointwise(ROPEP_B.name(), &[grad_output])?;
         self.rope_partial(ROPEP_B, d, grad_output, cos, sin, 1)
     }
 
@@ -6162,7 +6607,6 @@ impl BackendModule for WgpuBackend {
         self.require_exact("linear_cross_entropy_mean")?;
         let op = LCE;
         let dims = linear_ce_dims(input, weight, targets, chunk)?;
-        refuse_bf16_table(op.name(), weight)?;
         let (n, d, vocab) = (dims.rows, dims.model_dim, dims.vocab);
         let xv = self.placed(op, input)?;
         let wv = self.placed(op, weight)?;
@@ -6187,19 +6631,21 @@ impl BackendModule for WgpuBackend {
             .transpose()?;
         let mut job = self.job(op);
         let xb = bind(op, &mut job, &xv)?;
-        let wb = bind(op, &mut job, &wv)?;
+        let wb = self.operand_raw(op, &mut job, &wv)?;
         let tb = bind(op, &mut job, &tv)?;
         let tile = job.scratch((tile_elems as u64) * 4)?;
         let stats = job.scratch((4 * n as u64) * 4)?;
         let row_loss = job.scratch((n as u64) * 4)?;
         let single = cc == vocab;
         let logits = |job: &mut Job<'_>, r0: usize, rr: usize, c0: usize, cw: usize| {
-            self.gemm_at(
+            self.gemm_bf16_at(
                 op,
                 job,
                 Mm::Nt,
                 &xb,
-                &wb,
+                (false, 0),
+                &wb.view,
+                (wb.bf16, wb.first),
                 &tile,
                 (rr, cw, d),
                 [d, 1, 1, d],
@@ -6255,12 +6701,14 @@ impl BackendModule for WgpuBackend {
                     self.lanes(elems)?,
                 )?;
                 if let Some((_, gxb)) = &gx {
-                    self.gemm_at(
+                    self.gemm_bf16_at(
                         op,
                         &mut job,
                         Mm::Nn,
                         &tile,
-                        &wb,
+                        (false, 0),
+                        &wb.view,
+                        (wb.bf16, wb.first),
                         gxb,
                         (rr, d, cw),
                         [cw, 1, d, 1],

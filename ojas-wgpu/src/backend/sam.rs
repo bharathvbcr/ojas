@@ -19,9 +19,10 @@ use ojas_core::{f32_to_bf16, AffineGrad, DType, OjasError, Tensor};
 use ojas_kernels::WgslModule;
 
 use super::{
-    bind, k, overflow, product, rms_width, u, Job, Kernel, Mm, Op, WgpuBackend, BCAST_ADD_B,
-    BCAST_ADD_F, BCAST_MUL_B, BCAST_MUL_F, COL_FINISH, CONCAT_OP, FILL_OP, GELU_ERF_B, GELU_ERF_F,
-    GELU_TANH_B, GELU_TANH_F, L2_NORM_B, L2_NORM_F, LINEAR_BIAS_B, LINEAR_BIAS_F, LN_B, LN_F,
+    bf16_words, bind, k, overflow, product, rms_width, u, Job, Kernel, Mm, Op, WgpuBackend,
+    BCAST_ADD_B, BCAST_ADD_F, BCAST_MUL_B, BCAST_MUL_F, COL_FINISH, CONCAT_OP, FILL_OP, GELU_ERF_B,
+    GELU_ERF_F, GELU_TANH_B, GELU_TANH_F, L2_NORM_B, L2_NORM_F, LAYER_NORM_BWD_ROWS_BF16,
+    LAYER_NORM_FWD_BF16, LINEAR_BIAS_B, LINEAR_BIAS_F, LN_B, LN_COL_PARTIAL_BF16, LN_F,
     REDUCE_MEAN, REDUCE_MEAN_B, REDUCE_SUM, REDUCE_SUM_B, RELU_B, RELU_F, SCALE_F, SCALE_K,
     SEQ_MEAN_B, SEQ_MEAN_F, SLICE_B, SLICE_OP, SOFTMAX_B, SOFTMAX_F, TANH_B, TANH_F,
 };
@@ -944,6 +945,33 @@ impl WgpuBackend {
         let bv = self.placed(op, bias)?;
         let grid = self.rms_grid(rows, dim)?;
         let width = rms_width(dim) as u32;
+        if input.dtype() == ojas_core::DType::Bf16 {
+            let n = product(op, &[rows, dim])?;
+            self.fits(op, n)?;
+            let (y, yb) = self.out_bf16(op, xv.shape())?;
+            let mut job = self.job(op);
+            let (xb, x_off) = bf16_words(op, &mut job, &xv)?;
+            let (wb, w_off) = bf16_words(op, &mut job, &wv)?;
+            let (bb, b_off) = bf16_words(op, &mut job, &bv)?;
+            let y_f32 = job.scratch((n as u64) * 4)?;
+            job.dispatch(
+                &LAYER_NORM_FWD_BF16,
+                &[
+                    u(op, rows)?,
+                    u(op, dim)?,
+                    eps.to_bits(),
+                    width,
+                    x_off,
+                    w_off,
+                    b_off,
+                ],
+                &[&xb, &wb, &bb, &y_f32],
+                grid,
+            )?;
+            self.narrow_bf16_checked(op, &mut job, &y_f32, &yb, n)?;
+            job.commit()?;
+            return Ok(y);
+        }
         let (y, yb) = self.out(op, xv.shape())?;
         let mut job = self.job(op);
         let xb = bind(op, &mut job, &xv)?;
@@ -994,6 +1022,66 @@ impl WgpuBackend {
         let stats_len = product(op, &[rows, 2])?;
         self.fits(op, stats_len)?;
         self.fits(op, partial_len)?;
+        let fin_grid = self.lanes(dim)?;
+        if input.dtype() == ojas_core::DType::Bf16 {
+            let n = product(op, &[rows, dim])?;
+            self.fits(op, n)?;
+            let (gx, gxb) = self.out_bf16(op, xv.shape())?;
+            let (gw, gwb) = self.out_bf16(op, wv.shape())?;
+            let (gb, gbb) = self.out_bf16(op, bv.shape())?;
+            let mut job = self.job(op);
+            let (xb, x_off) = bf16_words(op, &mut job, &xv)?;
+            let (wb, w_off) = bf16_words(op, &mut job, &wv)?;
+            let (dy, gy_off) = bf16_words(op, &mut job, &gv)?;
+            self.check_finite_operand(op, &mut job, &bv)?;
+            let gx_f32 = job.scratch((n as u64) * 4)?;
+            let gw_f32 = job.scratch((dim as u64) * 4)?;
+            let gb_f32 = job.scratch((dim as u64) * 4)?;
+            let stats_buf = job.scratch((stats_len as u64) * 4)?;
+            job.dispatch(
+                &LAYER_NORM_BWD_ROWS_BF16,
+                &[
+                    u(op, rows)?,
+                    u(op, dim)?,
+                    eps.to_bits(),
+                    width,
+                    x_off,
+                    w_off,
+                    gy_off,
+                ],
+                &[&xb, &wb, &dy, &gx_f32, &stats_buf],
+                grid,
+            )?;
+            let part_dw = job.scratch((partial_len as u64) * 4)?;
+            let part_db = job.scratch((partial_len as u64) * 4)?;
+            job.dispatch(
+                &LN_COL_PARTIAL_BF16,
+                &[u(op, rows)?, u(op, dim)?, u(op, per)?, gy_off, x_off],
+                &[&dy, &xb, &stats_buf, &part_dw, &part_db],
+                (gx_col, gy_col, 1),
+            )?;
+            job.dispatch(
+                &COL_FINISH,
+                &[u(op, chunks)?, u(op, dim)?],
+                &[&part_dw, &gw_f32],
+                fin_grid,
+            )?;
+            job.dispatch(
+                &COL_FINISH,
+                &[u(op, chunks)?, u(op, dim)?],
+                &[&part_db, &gb_f32],
+                fin_grid,
+            )?;
+            self.narrow_bf16_checked(op, &mut job, &gx_f32, &gxb, n)?;
+            self.narrow_bf16_checked(op, &mut job, &gw_f32, &gwb, dim)?;
+            self.narrow_bf16_checked(op, &mut job, &gb_f32, &gbb, dim)?;
+            job.commit()?;
+            return Ok(AffineGrad {
+                input: gx,
+                weight: gw,
+                bias: gb,
+            });
+        }
         let (gx, gxb) = self.out(op, xv.shape())?;
         let (gw, gwb) = self.out(op, wv.shape())?;
         let (gb, gbb) = self.out(op, bv.shape())?;
@@ -1018,7 +1106,6 @@ impl WgpuBackend {
             &[&dy, &xb, &stats_buf, &part_dw, &part_db],
             (gx_col, gy_col, 1),
         )?;
-        let fin_grid = self.lanes(dim)?;
         job.dispatch(
             &COL_FINISH,
             &[u(op, chunks)?, u(op, dim)?],
