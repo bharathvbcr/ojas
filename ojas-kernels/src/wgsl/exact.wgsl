@@ -1,9 +1,11 @@
 // Fixed-order, non-FMA Numerics::Exact kernels for ojas-wgpu.
 //
 // Every reduction walks ascending from index 0 in a single lane (no parallel
-// tree reductions, no split-K, no atomics on float accumulators), and every
-// multiply-add is written as separate statements (`let p = a * b; acc = acc + p;`)
-// to avoid FMA contraction. Transcendentals (`exp_exact_f32`, `ln_exact_f32`,
+// tree reductions, no split-K, no atomics on float accumulators), and every f32
+// operation goes through `ex_add`, `ex_sub`, `ex_mul`, `ex_div` or `ex_sqrt`
+// below. Separate statements are not enough: WGSL (15.7.5) lets an
+// implementation fuse and reassociate however the source is laid out, and wgpu
+// compiles Metal shaders with fast math, which does. Transcendentals (`exp_exact_f32`, `ln_exact_f32`,
 // `log1p_exact_f32`, `log_sum_exp_exact_f32`) use 48-bit double-float
 // (`vec2<f32>`) arithmetic so they match `ojas_core`'s pure-Rust f64 helpers
 // bit-for-bit after the single final rounding to f32.
@@ -367,6 +369,25 @@ fn f64_sqrt(a: F64) -> F64 {
     return f64_pack_round(0u, exp, sig, round_bit, sticky);
 }
 
+// --- f32 operations no compiler may merge ---
+//
+// `ex_opaque` returns `x` unchanged: it XORs the bits with parameter word 14,
+// which the host always leaves 0 for this module and the compiler cannot know.
+// Its input must therefore be materialised as one rounded f32, so an operation
+// on either side cannot be fused or reassociated across it.
+//
+// `+`, `-` and `*` are correctly rounded in WGSL (15.7.4.1). The direction is
+// not specified, so the parity tests are what hold an adapter to nearest-even.
+// `/` is only good to 2.5 ULP and `sqrt` is derived from it, so those two run
+// in the binary64 arithmetic above: 53 bits is enough for the second rounding
+// to f32 to give the correctly rounded f32 result.
+fn ex_opaque(x: f32) -> f32 { return bitcast<f32>(bitcast<u32>(x) ^ pw(14u)); }
+fn ex_add(a: f32, b: f32) -> f32 { return ex_opaque(a + b); }
+fn ex_sub(a: f32, b: f32) -> f32 { return ex_opaque(a - b); }
+fn ex_mul(a: f32, b: f32) -> f32 { return ex_opaque(a * b); }
+fn ex_div(a: f32, b: f32) -> f32 { return f64_to_f32(f64_div(f64_from_f32(a), f64_from_f32(b))); }
+fn ex_sqrt(a: f32) -> f32 { return f64_to_f32(f64_sqrt(f64_from_f32(a))); }
+
 fn exp2_j16(j: u32) -> F64 {
     switch (j) {
         case 0u: { return F64(0x3ff00000u, 0x00000000u); }
@@ -431,7 +452,7 @@ fn ln_wide_f64(x: f32) -> F64 {
     var e = i32((bits >> 23u) & 0xffu) - 127;
     var m = bitcast<f32>((bits & 0x007fffffu) | (127u << 23u));
     if (m > bitcast<f32>(0x3fb504f3u)) {
-        m = m * 0.5;
+        m = ex_mul(m, 0.5);
         e = e + 1;
     }
     let md = f64_from_f32(m);
@@ -485,10 +506,10 @@ fn log1p_exact_f32(x: f32) -> f32 {
 
 fn exact_sigmoid(x: f32) -> f32 {
     if (x >= 0.0) {
-        return 1.0 / (1.0 + exp_exact_f32(-x));
+        return ex_div(1.0, ex_add(1.0, exp_exact_f32(-x)));
     }
     let e = exp_exact_f32(x);
-    return e / (1.0 + e);
+    return ex_div(e, ex_add(1.0, e));
 }
 
 fn exact_lane(wg: vec3<u32>, nwg: vec3<u32>, lid: vec3<u32>) -> u32 {
@@ -521,8 +542,7 @@ fn exact_gemm(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg
     for (var k = 0u; k < k_len; k = k + 1u) {
         let a = x0[a_base + k * a_cs];
         let b = x1[b_base + k * b_rs];
-        let prod = a * b;
-        acc = acc + prod;
+        acc = ex_add(acc, ex_mul(a, b));
     }
     report(acc);
     y0[c_idx] = acc;
@@ -540,17 +560,15 @@ fn exact_rms_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) 
     var sum_sq = 0.0;
     for (var c = 0u; c < dim; c = c + 1u) {
         let v = x0[base + c];
-        let sq = v * v;
-        sum_sq = sum_sq + sq;
+        sum_sq = ex_add(sum_sq, ex_mul(v, v));
     }
-    let denom = sum_sq / f32(dim) + eps;
+    let denom = ex_add(ex_div(sum_sq, f32(dim)), eps);
     if (nonfinite(denom) || !(denom > 0.0)) {
         raise();
     }
-    let rstd = 1.0 / sqrt(denom);
+    let rstd = ex_div(1.0, ex_sqrt(denom));
     for (var c = 0u; c < dim; c = c + 1u) {
-        let tmp = x0[base + c] * rstd;
-        let out_v = tmp * x1[c];
+        let out_v = ex_mul(ex_mul(x0[base + c], rstd), x1[c]);
         report(out_v);
         y0[base + c] = out_v;
     }
@@ -568,29 +586,25 @@ fn exact_rms_bwd_dx(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroup
     var sum_sq = 0.0;
     for (var c = 0u; c < dim; c = c + 1u) {
         let v = x0[base + c];
-        let sq = v * v;
-        sum_sq = sum_sq + sq;
+        sum_sq = ex_add(sum_sq, ex_mul(v, v));
     }
-    let denom = sum_sq / f32(dim) + eps;
+    let denom = ex_add(ex_div(sum_sq, f32(dim)), eps);
     if (nonfinite(denom) || !(denom > 0.0)) {
         raise();
     }
-    let rstd = 1.0 / sqrt(denom);
+    let rstd = ex_div(1.0, ex_sqrt(denom));
     y1[row] = rstd;
     var dot = 0.0;
     for (var c = 0u; c < dim; c = c + 1u) {
-        let dxhat = x2[base + c] * x1[c];
-        let xhat = x0[base + c] * rstd;
-        let prod = dxhat * xhat;
-        dot = dot + prod;
+        let dxhat = ex_mul(x2[base + c], x1[c]);
+        let xhat = ex_mul(x0[base + c], rstd);
+        dot = ex_add(dot, ex_mul(dxhat, xhat));
     }
-    let inv_dim = 1.0 / f32(dim);
-    let mean = dot * inv_dim;
+    let mean = ex_mul(dot, ex_div(1.0, f32(dim)));
     for (var c = 0u; c < dim; c = c + 1u) {
-        let dxhat = x2[base + c] * x1[c];
-        let xhat = x0[base + c] * rstd;
-        let sub = dxhat - xhat * mean;
-        let out_v = sub * rstd;
+        let dxhat = ex_mul(x2[base + c], x1[c]);
+        let xhat = ex_mul(x0[base + c], rstd);
+        let out_v = ex_mul(ex_sub(dxhat, ex_mul(xhat, mean)), rstd);
         report(out_v);
         y0[base + c] = out_v;
     }
@@ -606,9 +620,8 @@ fn exact_rms_bwd_dw(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroup
     let rows = pw(0u);
     var acc = 0.0;
     for (var r = 0u; r < rows; r = r + 1u) {
-        let xhat = x0[r * dim + col] * x1[r];
-        let prod = x2[r * dim + col] * xhat;
-        acc = acc + prod;
+        let xhat = ex_mul(x0[r * dim + col], x1[r]);
+        acc = ex_add(acc, ex_mul(x2[r * dim + col], xhat));
     }
     report(acc);
     y0[col] = acc;
@@ -631,12 +644,11 @@ fn exact_softmax_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgrou
     }
     var sum = 0.0;
     for (var c = 0u; c < dim; c = c + 1u) {
-        let e = exp_exact_f32(x0[base + c] - mx);
-        sum = sum + e;
+        sum = ex_add(sum, exp_exact_f32(ex_sub(x0[base + c], mx)));
     }
     report(sum);
     for (var c = 0u; c < dim; c = c + 1u) {
-        let p = exp_exact_f32(x0[base + c] - mx) / sum;
+        let p = ex_div(exp_exact_f32(ex_sub(x0[base + c], mx)), sum);
         report(p);
         y0[base + c] = p;
     }
@@ -675,10 +687,9 @@ fn exact_softmax_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgrou
 fn sdpa_score(q_off: u32, k_off: u32, dim: u32, scale: f32) -> f32 {
     var dot = 0.0;
     for (var d = 0u; d < dim; d = d + 1u) {
-        let prod = x0[q_off + d] * x1[k_off + d];
-        dot = dot + prod;
+        dot = ex_add(dot, ex_mul(x0[q_off + d], x1[k_off + d]));
     }
-    let sc = dot * scale;
+    let sc = ex_mul(dot, scale);
     report(sc);
     return sc;
 }
@@ -716,7 +727,7 @@ fn exact_sdpa_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups)
     var sum = 0.0;
     for (var j = k_start; j <= t; j = j + 1u) {
         let sc = sdpa_score(q_off, kv_head_off + j * dim, dim, scale);
-        sum = sum + exp_exact_f32(sc - mx);
+        sum = ex_add(sum, exp_exact_f32(ex_sub(sc, mx)));
     }
     let lse = log_sum_exp_exact_f32(mx, sum);
     report(lse);
@@ -726,9 +737,8 @@ fn exact_sdpa_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups)
         var acc = 0.0;
         for (var j = k_start; j <= t; j = j + 1u) {
             let sc = sdpa_score(q_off, kv_head_off + j * dim, dim, scale);
-            let p = exp_exact_f32(sc - mx) / sum;
-            let prod = p * x2[kv_head_off + j * dim + d];
-            acc = acc + prod;
+            let p = ex_div(exp_exact_f32(ex_sub(sc, mx)), sum);
+            acc = ex_add(acc, ex_mul(p, x2[kv_head_off + j * dim + d]));
         }
         report(acc);
         y0[q_off + d] = acc;
@@ -747,8 +757,7 @@ fn exact_sdpa_bwd_delta(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workg
     let base = idx * dim;
     var acc = 0.0;
     for (var d = 0u; d < dim; d = d + 1u) {
-        let prod = x0[base + d] * x1[base + d];
-        acc = acc + prod;
+        acc = ex_add(acc, ex_mul(x0[base + d], x1[base + d]));
     }
     report(acc);
     y0[idx] = acc;
@@ -788,18 +797,14 @@ fn exact_sdpa_bwd_dq(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgrou
         for (var j = k_start; j <= t; j = j + 1u) {
             let k_off = kv_head_off + j * dim;
             let sc = sdpa_score(q_off, k_off, dim, scale);
-            let p = exp_exact_f32(sc - row_lse);
+            let p = exp_exact_f32(ex_sub(sc, row_lse));
             report(p);
             var dp = 0.0;
             for (var c = 0u; c < dim; c = c + 1u) {
-                let prod_v = x3[q_off + c] * x2[k_off + c];
-                dp = dp + prod_v;
+                dp = ex_add(dp, ex_mul(x3[q_off + c], x2[k_off + c]));
             }
-            let diff = dp - expected;
-            let p_diff = p * diff;
-            let coef = scale * p_diff;
-            let prod = coef * x1[k_off + d];
-            acc = acc + prod;
+            let coef = ex_mul(scale, ex_mul(p, ex_sub(dp, expected)));
+            acc = ex_add(acc, ex_mul(coef, x1[k_off + d]));
         }
         report(acc);
         y0[q_off + d] = acc;
@@ -838,18 +843,14 @@ fn exact_sdpa_bwd_dk(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgrou
                 let row_idx = q_head_off + t;
                 let q_off = row_idx * dim;
                 let sc = sdpa_score(q_off, k_off, dim, scale);
-                let p = exp_exact_f32(sc - x4[row_idx]);
+                let p = exp_exact_f32(ex_sub(sc, x4[row_idx]));
                 report(p);
                 var dp = 0.0;
                 for (var c = 0u; c < dim; c = c + 1u) {
-                    let prod_v = x3[q_off + c] * x2[k_off + c];
-                    dp = dp + prod_v;
+                    dp = ex_add(dp, ex_mul(x3[q_off + c], x2[k_off + c]));
                 }
-                let diff = dp - x5[row_idx];
-                let p_diff = p * diff;
-                let coef = scale * p_diff;
-                let prod = coef * x0[q_off + d];
-                acc = acc + prod;
+                let coef = ex_mul(scale, ex_mul(p, ex_sub(dp, x5[row_idx])));
+                acc = ex_add(acc, ex_mul(coef, x0[q_off + d]));
             }
         }
         report(acc);
@@ -889,10 +890,9 @@ fn exact_sdpa_bwd_dv(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgrou
                 let row_idx = q_head_off + t;
                 let q_off = row_idx * dim;
                 let sc = sdpa_score(q_off, k_off, dim, scale);
-                let p = exp_exact_f32(sc - x4[row_idx]);
+                let p = exp_exact_f32(ex_sub(sc, x4[row_idx]));
                 report(p);
-                let prod = p * x3[q_off + d];
-                acc = acc + prod;
+                acc = ex_add(acc, ex_mul(p, x3[q_off + d]));
             }
         }
         report(acc);
@@ -926,23 +926,23 @@ fn exact_ce_fwd_rows(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgrou
     let picked = x0[base + tgt];
     var sum = 0.0;
     for (var c = 0u; c < vocab; c = c + 1u) {
-        sum = sum + exp_exact_f32(x0[base + c] - mx);
+        sum = ex_add(sum, exp_exact_f32(ex_sub(x0[base + c], mx)));
     }
     var loss = 0.0;
     if (picked == mx && sum == 1.0) {
         var other = 0.0;
         for (var c = 0u; c < vocab; c = c + 1u) {
             if (c != tgt) {
-                other = other + exp_exact_f32(x0[base + c] - mx);
+                other = ex_add(other, exp_exact_f32(ex_sub(x0[base + c], mx)));
             }
         }
         if (other > 0.0) {
             loss = log1p_exact_f32(other);
         } else {
-            loss = (mx + ln_exact_f32(sum)) - picked;
+            loss = ex_sub(ex_add(mx, ln_exact_f32(sum)), picked);
         }
     } else {
-        loss = (mx + ln_exact_f32(sum)) - picked;
+        loss = ex_sub(ex_add(mx, ln_exact_f32(sum)), picked);
     }
     report(loss);
     y0[row] = loss;
@@ -956,9 +956,9 @@ fn exact_ce_fwd_mean(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgrou
     let denom = pf(1u);
     var total = 0.0;
     for (var r = 0u; r < rows; r = r + 1u) {
-        total = total + x0[r];
+        total = ex_add(total, x0[r]);
     }
-    let mean = total / denom;
+    let mean = ex_div(total, denom);
     report(mean);
     y0[0] = mean;
 }
@@ -992,34 +992,34 @@ fn exact_ce_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) n
     let picked = x0[base + tgt];
     var sum = 0.0;
     for (var c = 0u; c < vocab; c = c + 1u) {
-        sum = sum + exp_exact_f32(x0[base + c] - mx);
+        sum = ex_add(sum, exp_exact_f32(ex_sub(x0[base + c], mx)));
     }
     var other = 0.0;
     if (picked == mx && sum == 1.0) {
         for (var c = 0u; c < vocab; c = c + 1u) {
             if (c != tgt) {
-                other = other + exp_exact_f32(x0[base + c] - mx);
+                other = ex_add(other, exp_exact_f32(ex_sub(x0[base + c], mx)));
             }
         }
     }
     if (other > 0.0) {
-        let d = 1.0 + other;
+        let d = ex_add(1.0, other);
         for (var c = 0u; c < vocab; c = c + 1u) {
             var g = 0.0;
             if (c == tgt) {
-                g = -(other / d) / denom;
+                g = ex_div(-ex_div(other, d), denom);
             } else {
-                g = (exp_exact_f32(x0[base + c] - mx) / d) / denom;
+                g = ex_div(ex_div(exp_exact_f32(ex_sub(x0[base + c], mx)), d), denom);
             }
             report(g);
             y0[base + c] = g;
         }
     } else {
         for (var c = 0u; c < vocab; c = c + 1u) {
-            let p = exp_exact_f32(x0[base + c] - mx) / sum;
-            var g = p / denom;
+            let p = ex_div(exp_exact_f32(ex_sub(x0[base + c], mx)), sum);
+            var g = ex_div(p, denom);
             if (c == tgt) {
-                g = g - (1.0 / denom);
+                g = ex_sub(g, ex_div(1.0, denom));
             }
             report(g);
             y0[base + c] = g;
@@ -1034,7 +1034,7 @@ fn exact_silu_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups)
     if (i >= pw(0u)) { return; }
     let v = x0[i];
     report(v);
-    let out_v = v * exact_sigmoid(v);
+    let out_v = ex_mul(v, exact_sigmoid(v));
     report(out_v);
     y0[i] = out_v;
 }
@@ -1048,8 +1048,8 @@ fn exact_silu_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups)
     report(v);
     report(gy);
     let s = exact_sigmoid(v);
-    let inner = 1.0 + v * (1.0 - s);
-    let out_v = (gy * s) * inner;
+    let inner = ex_add(1.0, ex_mul(v, ex_sub(1.0, s)));
+    let out_v = ex_mul(ex_mul(gy, s), inner);
     report(out_v);
     y0[i] = out_v;
 }
@@ -1073,7 +1073,7 @@ fn exact_sigmoid_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgrou
     let gy = x1[i];
     report(v);
     report(gy);
-    let out_v = (gy * exact_sigmoid(v)) * exact_sigmoid(-v);
+    let out_v = ex_mul(ex_mul(gy, exact_sigmoid(v)), exact_sigmoid(-v));
     report(out_v);
     y0[i] = out_v;
 }
@@ -1146,13 +1146,13 @@ fn exact_strided_unary(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgr
     if (mode == 0u) {
         out_v = select(0.0, v, v > 0.0);
     } else if (mode == 1u) {
-        out_v = v * exact_sigmoid(v);
+        out_v = ex_mul(v, exact_sigmoid(v));
     } else if (mode == 2u) {
         out_v = exact_sigmoid(v);
     } else if (mode == 6u) {
         let sc = pf(5u);
         report(sc);
-        out_v = v * sc;
+        out_v = ex_mul(v, sc);
     } else {
         raise();
         out_v = bitcast<f32>(0x7fc00000u);
@@ -1188,9 +1188,9 @@ fn exact_strided_binary(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workg
     let mode = pw(2u);
     var out_v = 0.0;
     if (mode == 0u) {
-        out_v = va + vb;
+        out_v = ex_add(va, vb);
     } else if (mode == 1u) {
-        out_v = va * vb;
+        out_v = ex_mul(va, vb);
     } else {
         raise();
         out_v = bitcast<f32>(0x7fc00000u);
