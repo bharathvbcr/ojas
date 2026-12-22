@@ -1,32 +1,48 @@
-//! Native `DType::Bf16` pointwise, residual, RoPE, and data-movement ops on CPU.
+//! Native `DType::Bf16` and `DType::F16` pointwise, residual, RoPE, and
+//! data-movement ops on CPU.
 //!
-//! Arithmetic ops widen each bf16 element to `f32` in registers (`bf16_to_f32`),
-//! evaluate the exact `f32` formula, check finiteness (including bf16 rounding
-//! overflow), and round outputs to 2-byte `DType::Bf16` via `f32_to_bf16` into
-//! a `Scratch<u16>`. Data-movement ops (`permute`, `concat`, `slice`,
-//! `slice_backward`, `residual_add_backward`) copy `u16` elements directly
-//! after validating layout and finiteness.
+//! Arithmetic ops widen each half-precision element to `f32` in registers
+//! (`bf16_to_f32` / `f16_to_f32`), evaluate the exact `f32` formula, check
+//! finiteness (including half-precision rounding overflow), and round outputs
+//! to 2-byte `DType::Bf16` or `DType::F16` into a `Scratch<u16>`. Data-movement
+//! ops (`permute`, `concat`, `slice`, `slice_backward`, `residual_add_backward`)
+//! copy `u16` elements directly after validating layout and finiteness.
 
 use ojas_core::shapes::{ConcatDims, PartialRopeDims, RopeDims, SliceDims};
 use ojas_core::spatial::InterleavedRopeDims;
 use ojas_core::{
-    bf16_to_f32, f32_to_bf16, gelu_erf_backward_exact, gelu_erf_exact, gelu_tanh_backward_exact,
-    gelu_tanh_exact, Budget, DType, OjasError, RopeLayout, Scratch, Tensor,
+    bf16_to_f32, f16_to_f32, f32_to_bf16, f32_to_f16, gelu_erf_backward_exact, gelu_erf_exact,
+    gelu_tanh_backward_exact, gelu_tanh_exact, Budget, DType, OjasError, RopeLayout, Scratch,
+    Tensor,
 };
 
 use crate::pointwise::sigmoid;
 use crate::pool::Exec;
-use crate::validate::{bf16_operands, check_bf16s, f32_operands, nonfinite, product};
+use crate::validate::{check_halfs, f32_operands, half_operands, nonfinite, product};
 
 const BF16_EXP_MASK: u16 = 0x7f80;
+const F16_EXP_MASK: u16 = 0x7c00;
 
 #[inline]
-fn round_checked(op: &'static str, v: f32) -> Result<u16, OjasError> {
+fn half_to_f32(dtype: DType, bits: u16) -> f32 {
+    match dtype {
+        DType::Bf16 => bf16_to_f32(bits),
+        DType::F16 => f16_to_f32(bits),
+        _ => unreachable!("half_to_f32 called for non-half dtype"),
+    }
+}
+
+#[inline]
+fn round_checked(op: &'static str, dtype: DType, v: f32) -> Result<u16, OjasError> {
     if !v.is_finite() {
         return Err(nonfinite(op));
     }
-    let b = f32_to_bf16(v);
-    if b & BF16_EXP_MASK == BF16_EXP_MASK {
+    let (b, mask) = match dtype {
+        DType::Bf16 => (f32_to_bf16(v), BF16_EXP_MASK),
+        DType::F16 => (f32_to_f16(v), F16_EXP_MASK),
+        _ => unreachable!("round_checked called for non-half dtype"),
+    };
+    if b & mask == mask {
         return Err(nonfinite(op));
     }
     Ok(b)
@@ -39,12 +55,13 @@ fn unary_bf16(
     input: &Tensor,
     f: impl Fn(f32) -> f32,
 ) -> Result<Tensor, OjasError> {
-    let [x] = bf16_operands(op, exec, [input])?;
+    let dtype = input.dtype();
+    let [x] = half_operands(op, exec, dtype, [input])?;
     let mut out = Scratch::<u16>::try_alloc(x.len(), budget)?;
     for (dst, &bits) in out.as_mut_slice().iter_mut().zip(x) {
-        *dst = round_checked(op, f(bf16_to_f32(bits)))?;
+        *dst = round_checked(op, dtype, f(half_to_f32(dtype, bits)))?;
     }
-    Tensor::from_half_scratch(out, DType::Bf16, input.shape())
+    Tensor::from_half_scratch(out, dtype, input.shape())
 }
 
 fn binary_bf16(
@@ -55,12 +72,13 @@ fn binary_bf16(
     b: &Tensor,
     f: impl Fn(f32, f32) -> f32,
 ) -> Result<Tensor, OjasError> {
-    let [av, bv] = bf16_operands(op, exec, [a, b])?;
+    let dtype = a.dtype();
+    let [av, bv] = half_operands(op, exec, dtype, [a, b])?;
     let mut out = Scratch::<u16>::try_alloc(av.len(), budget)?;
     for (dst, (&ab, &bb)) in out.as_mut_slice().iter_mut().zip(av.iter().zip(bv)) {
-        *dst = round_checked(op, f(bf16_to_f32(ab), bf16_to_f32(bb)))?;
+        *dst = round_checked(op, dtype, f(half_to_f32(dtype, ab), half_to_f32(dtype, bb)))?;
     }
-    Tensor::from_half_scratch(out, DType::Bf16, a.shape())
+    Tensor::from_half_scratch(out, dtype, a.shape())
 }
 
 pub(crate) fn silu_forward_bf16(
@@ -103,7 +121,8 @@ pub(crate) fn swiglu_backward_bf16(
     up: &Tensor,
     grad_output: &Tensor,
 ) -> Result<(Tensor, Tensor), OjasError> {
-    let [gv, uv, dv] = bf16_operands(op, exec, [gate, up, grad_output])?;
+    let dtype = gate.dtype();
+    let [gv, uv, dv] = half_operands(op, exec, dtype, [gate, up, grad_output])?;
     let mut dg = Scratch::<u16>::try_alloc(gv.len(), budget)?;
     let mut du = Scratch::<u16>::try_alloc(uv.len(), budget)?;
     for ((og, ou), ((&gb, &ub), &db)) in dg
@@ -112,18 +131,18 @@ pub(crate) fn swiglu_backward_bf16(
         .zip(du.as_mut_slice().iter_mut())
         .zip(gv.iter().zip(uv).zip(dv))
     {
-        let g = bf16_to_f32(gb);
-        let u = bf16_to_f32(ub);
-        let dy = bf16_to_f32(db);
+        let g = half_to_f32(dtype, gb);
+        let u = half_to_f32(dtype, ub);
+        let dy = half_to_f32(dtype, db);
         let s = sigmoid(g);
         let silu_g = g * s;
         let silu_grad = s * (1.0 + g * (1.0 - s));
-        *og = round_checked(op, (dy * u) * silu_grad)?;
-        *ou = round_checked(op, dy * silu_g)?;
+        *og = round_checked(op, dtype, (dy * u) * silu_grad)?;
+        *ou = round_checked(op, dtype, dy * silu_g)?;
     }
     Ok((
-        Tensor::from_half_scratch(dg, DType::Bf16, gate.shape())?,
-        Tensor::from_half_scratch(du, DType::Bf16, up.shape())?,
+        Tensor::from_half_scratch(dg, dtype, gate.shape())?,
+        Tensor::from_half_scratch(du, dtype, up.shape())?,
     ))
 }
 
@@ -222,7 +241,8 @@ pub(crate) fn mul_backward_bf16(
     b: &Tensor,
     grad_output: &Tensor,
 ) -> Result<(Tensor, Tensor), OjasError> {
-    let [av, bv, gv] = bf16_operands(op, exec, [a, b, grad_output])?;
+    let dtype = a.dtype();
+    let [av, bv, gv] = half_operands(op, exec, dtype, [a, b, grad_output])?;
     let mut ga = Scratch::<u16>::try_alloc(av.len(), budget)?;
     let mut gb = Scratch::<u16>::try_alloc(bv.len(), budget)?;
     for ((da, db), ((&ab, &bb), &g)) in ga
@@ -231,15 +251,15 @@ pub(crate) fn mul_backward_bf16(
         .zip(gb.as_mut_slice().iter_mut())
         .zip(av.iter().zip(bv).zip(gv))
     {
-        let af = bf16_to_f32(ab);
-        let bf = bf16_to_f32(bb);
-        let gf = bf16_to_f32(g);
-        *da = round_checked(op, gf * bf)?;
-        *db = round_checked(op, gf * af)?;
+        let af = half_to_f32(dtype, ab);
+        let bf = half_to_f32(dtype, bb);
+        let gf = half_to_f32(dtype, g);
+        *da = round_checked(op, dtype, gf * bf)?;
+        *db = round_checked(op, dtype, gf * af)?;
     }
     Ok((
-        Tensor::from_half_scratch(ga, DType::Bf16, a.shape())?,
-        Tensor::from_half_scratch(gb, DType::Bf16, b.shape())?,
+        Tensor::from_half_scratch(ga, dtype, a.shape())?,
+        Tensor::from_half_scratch(gb, dtype, b.shape())?,
     ))
 }
 
@@ -261,14 +281,15 @@ pub(crate) fn add_backward_bf16(
     y: &Tensor,
     grad_output: &Tensor,
 ) -> Result<(Tensor, Tensor), OjasError> {
-    let [_, _, gv] = bf16_operands(op, exec, [x, y, grad_output])?;
+    let dtype = x.dtype();
+    let [_, _, gv] = half_operands(op, exec, dtype, [x, y, grad_output])?;
     let mut gx = Scratch::<u16>::try_alloc(gv.len(), budget)?;
     let mut gy = Scratch::<u16>::try_alloc(gv.len(), budget)?;
     gx.as_mut_slice().copy_from_slice(gv);
     gy.as_mut_slice().copy_from_slice(gv);
     Ok((
-        Tensor::from_half_scratch(gx, DType::Bf16, x.shape())?,
-        Tensor::from_half_scratch(gy, DType::Bf16, y.shape())?,
+        Tensor::from_half_scratch(gx, dtype, x.shape())?,
+        Tensor::from_half_scratch(gy, dtype, y.shape())?,
     ))
 }
 
@@ -280,7 +301,8 @@ pub(crate) fn rope_half_split_bf16(
     dims: RopeDims,
     inverse: bool,
 ) -> Result<Tensor, OjasError> {
-    let [xv] = bf16_operands(op, exec, [x])?;
+    let dtype = x.dtype();
+    let [xv] = half_operands(op, exec, dtype, [x])?;
     let [cv, sv] = f32_operands(op, exec, [cos, sin])?;
     let RopeDims { rows, dim, layout } = dims;
     let half = dim / 2;
@@ -298,18 +320,18 @@ pub(crate) fn rope_half_split_bf16(
         let s = &sv[cs_row * dim..(cs_row + 1) * dim];
         let out_row = &mut dst[row * dim..(row + 1) * dim];
         for i in 0..half {
-            let a = bf16_to_f32(src[i]);
-            let b = bf16_to_f32(src[i + half]);
+            let a = half_to_f32(dtype, src[i]);
+            let b = half_to_f32(dtype, src[i + half]);
             let (lo, hi) = if inverse {
                 (a * c[i] + b * s[i + half], (-a) * s[i] + b * c[i + half])
             } else {
                 (a * c[i] + (-b) * s[i], b * c[i + half] + a * s[i + half])
             };
-            out_row[i] = round_checked(op, lo)?;
-            out_row[i + half] = round_checked(op, hi)?;
+            out_row[i] = round_checked(op, dtype, lo)?;
+            out_row[i + half] = round_checked(op, dtype, hi)?;
         }
     }
-    Tensor::from_half_scratch(out, DType::Bf16, x.shape())
+    Tensor::from_half_scratch(out, dtype, x.shape())
 }
 
 pub(crate) fn rope_partial_bf16(
@@ -320,7 +342,8 @@ pub(crate) fn rope_partial_bf16(
     dims: PartialRopeDims,
     inverse: bool,
 ) -> Result<Tensor, OjasError> {
-    let [xv] = bf16_operands(op, exec, [x])?;
+    let dtype = x.dtype();
+    let [xv] = half_operands(op, exec, dtype, [x])?;
     let [cv, sv] = f32_operands(op, exec, [cos, sin])?;
     let PartialRopeDims {
         rows,
@@ -340,21 +363,21 @@ pub(crate) fn rope_partial_bf16(
         let s = &sv[t * rotary..(t + 1) * rotary];
         let out_row = &mut dst[row * dim..(row + 1) * dim];
         for i in 0..half {
-            let a = bf16_to_f32(src[i]);
-            let b = bf16_to_f32(src[i + half]);
+            let a = half_to_f32(dtype, src[i]);
+            let b = half_to_f32(dtype, src[i + half]);
             let (lo, hi) = if inverse {
                 (a * c[i] + b * s[i + half], (-a) * s[i] + b * c[i + half])
             } else {
                 (a * c[i] + (-b) * s[i], b * c[i + half] + a * s[i + half])
             };
-            out_row[i] = round_checked(op, lo)?;
-            out_row[i + half] = round_checked(op, hi)?;
+            out_row[i] = round_checked(op, dtype, lo)?;
+            out_row[i + half] = round_checked(op, dtype, hi)?;
         }
         if rotary < dim {
             out_row[rotary..dim].copy_from_slice(&src[rotary..dim]);
         }
     }
-    Tensor::from_half_scratch(out, DType::Bf16, x.shape())
+    Tensor::from_half_scratch(out, dtype, x.shape())
 }
 
 pub(crate) fn rope_interleaved_bf16(
@@ -365,7 +388,8 @@ pub(crate) fn rope_interleaved_bf16(
     dims: InterleavedRopeDims,
     inverse: bool,
 ) -> Result<Tensor, OjasError> {
-    let [xv] = bf16_operands(op, exec, [x])?;
+    let dtype = x.dtype();
+    let [xv] = half_operands(op, exec, dtype, [x])?;
     let [cv, sv] = f32_operands(op, exec, [cos, sin])?;
     let InterleavedRopeDims {
         rows,
@@ -385,16 +409,16 @@ pub(crate) fn rope_interleaved_bf16(
         let s = &sv[t * half..(t + 1) * half];
         let out_row = &mut dst[row * dim..(row + 1) * dim];
         for i in 0..half {
-            let x0 = bf16_to_f32(src[2 * i]);
-            let x1 = bf16_to_f32(src[2 * i + 1]);
+            let x0 = half_to_f32(dtype, src[2 * i]);
+            let x1 = half_to_f32(dtype, src[2 * i + 1]);
             let sn = sign * s[i];
             let y0 = x0 * c[i] - x1 * sn;
             let y1 = x0 * sn + x1 * c[i];
-            out_row[2 * i] = round_checked(op, y0)?;
-            out_row[2 * i + 1] = round_checked(op, y1)?;
+            out_row[2 * i] = round_checked(op, dtype, y0)?;
+            out_row[2 * i + 1] = round_checked(op, dtype, y1)?;
         }
     }
-    Tensor::from_half_scratch(out, DType::Bf16, x.shape())
+    Tensor::from_half_scratch(out, dtype, x.shape())
 }
 
 pub(crate) fn permute_bf16(
@@ -405,7 +429,8 @@ pub(crate) fn permute_bf16(
     dims: &[usize],
     out_shape: &[usize],
 ) -> Result<Tensor, OjasError> {
-    let [src] = bf16_operands(op, exec, [input])?;
+    let dtype = input.dtype();
+    let [src] = half_operands(op, exec, dtype, [input])?;
     let rank = input.shape().len();
     let mut in_strides = vec![1usize; rank];
     for a in (0..rank.saturating_sub(1)).rev() {
@@ -425,7 +450,7 @@ pub(crate) fn permute_bf16(
         }
         *slot = src[src_idx];
     }
-    Tensor::from_half_scratch(out, DType::Bf16, out_shape)
+    Tensor::from_half_scratch(out, dtype, out_shape)
 }
 
 pub(crate) fn concat_bf16(
@@ -435,7 +460,8 @@ pub(crate) fn concat_bf16(
     inputs: &[&Tensor],
     dims: ConcatDims,
 ) -> Result<Tensor, OjasError> {
-    let srcs = check_bf16s(op, exec, inputs)?;
+    let dtype = inputs[0].dtype();
+    let srcs = check_halfs(op, exec, dtype, inputs)?;
     let total_elems = product(op, &dims.out_shape)?;
     let mut out = Scratch::<u16>::try_alloc(total_elems, budget)?;
     let dst = out.as_mut_slice();
@@ -452,7 +478,7 @@ pub(crate) fn concat_bf16(
         }
         axis_off += axis_len;
     }
-    Tensor::from_half_scratch(out, DType::Bf16, &dims.out_shape)
+    Tensor::from_half_scratch(out, dtype, &dims.out_shape)
 }
 
 pub(crate) fn slice_bf16(
@@ -462,7 +488,8 @@ pub(crate) fn slice_bf16(
     input: &Tensor,
     dims: SliceDims,
 ) -> Result<Tensor, OjasError> {
-    let [src] = bf16_operands(op, exec, [input])?;
+    let dtype = input.dtype();
+    let [src] = half_operands(op, exec, dtype, [input])?;
     let total_elems = product(op, &dims.out_shape)?;
     let mut out = Scratch::<u16>::try_alloc(total_elems, budget)?;
     let dst = out.as_mut_slice();
@@ -475,7 +502,7 @@ pub(crate) fn slice_bf16(
         dst[d_start..d_start + dst_row_stride]
             .copy_from_slice(&src[s_start..s_start + dst_row_stride]);
     }
-    Tensor::from_half_scratch(out, DType::Bf16, &dims.out_shape)
+    Tensor::from_half_scratch(out, dtype, &dims.out_shape)
 }
 
 pub(crate) fn slice_backward_bf16(
@@ -485,7 +512,8 @@ pub(crate) fn slice_backward_bf16(
     grad_output: &Tensor,
     dims: SliceDims,
 ) -> Result<Tensor, OjasError> {
-    let [src] = bf16_operands(op, exec, [grad_output])?;
+    let dtype = grad_output.dtype();
+    let [src] = half_operands(op, exec, dtype, [grad_output])?;
     let total_elems = product(op, &dims.out_shape)?;
     let mut out = Scratch::<u16>::try_alloc(total_elems, budget)?;
     let dst = out.as_mut_slice();
@@ -498,7 +526,7 @@ pub(crate) fn slice_backward_bf16(
         dst[d_start..d_start + src_row_stride]
             .copy_from_slice(&src[s_start..s_start + src_row_stride]);
     }
-    Tensor::from_half_scratch(out, DType::Bf16, &dims.out_shape)
+    Tensor::from_half_scratch(out, dtype, &dims.out_shape)
 }
 
 #[cfg(test)]
