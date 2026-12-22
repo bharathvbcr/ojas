@@ -527,7 +527,19 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
         "linear_quant_fwd",
         GridKind::Folded("idx >= word 0 * word 1 (M * rows)"),
     ),
-    // paged_kv.wgsl
+    // paged_kv_block.wgsl
+    (
+        "paged_kv_slot_prep",
+        GridKind::Folded("idx >= word 0 (pad_n)"),
+    ),
+    (
+        "paged_kv_bitonic_step",
+        GridKind::Folded("idx >= word 0 (pad_n / 2)"),
+    ),
+    (
+        "paged_kv_slot_mask",
+        GridKind::Folded("idx >= word 0 (num_tokens)"),
+    ),
     (
         "paged_kv_write_f32",
         GridKind::Folded("idx >= word 0 (N * Hkv * D)"),
