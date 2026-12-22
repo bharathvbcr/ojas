@@ -275,3 +275,166 @@ fn paged_kv_write_and_attention_match_cpu_all_page_dtypes() {
         );
     }
 }
+
+#[test]
+fn linear_quant_forward_matches_cpu_for_decode_and_prefill_shapes() {
+    let g = gpu();
+    let c = cpu();
+    let hb = host_budget();
+
+    let rows = 64usize;
+    let cols = 256usize;
+    let hw = host(401, &[rows, cols]);
+    let bf_bits: Vec<u16> = hw
+        .f32_slice()
+        .unwrap()
+        .iter()
+        .map(|&v| ojas_core::f32_to_bf16(v))
+        .collect();
+    let hw_bf16 = Tensor::from_bf16_bits(&bf_bits, &[rows, cols], hb).unwrap();
+
+    for m in [1usize, 64] {
+        let hx = host(410 + m as u64, &[m, cols]);
+        let dx = up(&hx);
+        for scheme in [
+            QuantScheme::Affine(AffineSpec::new(4, 64).unwrap()),
+            QuantScheme::Affine(AffineSpec::new(4, 128).unwrap()),
+            QuantScheme::GgufQ4K,
+            QuantScheme::GgufQ6K,
+            QuantScheme::Int8PerChannel,
+        ] {
+            let src_w = match scheme {
+                QuantScheme::Affine(_) => &hw_bf16,
+                _ => &hw,
+            };
+            let qw = QuantizedWeight::quantize(src_w, scheme, hb).unwrap();
+            let cpu_y = c
+                .linear_quant_forward(
+                    &hx,
+                    qw.packed(),
+                    qw.scales(),
+                    qw.biases(),
+                    scheme,
+                    rows,
+                    cols,
+                )
+                .unwrap();
+            let dp = up(qw.packed());
+            let ds = qw.scales().map(up);
+            let db = qw.biases().map(up);
+            let gpu_y = g
+                .linear_quant_forward(&dx, &dp, ds.as_ref(), db.as_ref(), scheme, rows, cols)
+                .unwrap();
+            assert_close(
+                &format!("linear_quant_forward(m={m}, {scheme:?})"),
+                &gpu_y,
+                &cpu_y,
+                1e-3,
+            );
+        }
+    }
+}
+
+#[test]
+fn paged_kv_attention_decode_and_window_match_cpu() {
+    let g = gpu();
+    let c = cpu();
+    let hb = host_budget();
+
+    let batch = 2usize;
+    let n_head = 4usize;
+    let n_kv_head = 2usize;
+    let head_dim = 128usize;
+    let block_size = 16usize;
+    let num_blocks = 8usize;
+    let q_len = 1usize;
+
+    let hq = host(501, &[batch, q_len, n_head, head_dim]);
+    let hk0 = host(502, &[20, n_kv_head, head_dim]);
+    let hv0 = host(503, &[20, n_kv_head, head_dim]);
+    let hk1 = host(504, &[33, n_kv_head, head_dim]);
+    let hv1 = host(505, &[33, n_kv_head, head_dim]);
+
+    let mut t0 = BlockTable::new(block_size).unwrap();
+    t0.push_block(3);
+    t0.push_block(0);
+    t0.advance(20).unwrap();
+
+    let mut t1 = BlockTable::new(block_size).unwrap();
+    t1.push_block(7);
+    t1.push_block(2);
+    t1.push_block(5);
+    t1.advance(33).unwrap();
+
+    let (h_bt, h_ctx) = BlockTable::pack_batch(&[&t0, &t1], hb).unwrap();
+    let s0: Vec<u32> = (0..20).map(|p| t0.physical_slot(p).unwrap()).collect();
+    let s1: Vec<u32> = (0..33).map(|p| t1.physical_slot(p).unwrap()).collect();
+    let hs0 = Tensor::from_u32(&s0, &[20], hb).unwrap();
+    let hs1 = Tensor::from_u32(&s1, &[33], hb).unwrap();
+
+    for page_dtype in [KvPageDType::F32, KvPageDType::Bf16, KvPageDType::Q8] {
+        let mut c_pool = KvBlockPool::new(
+            &c, 1, num_blocks, block_size, n_kv_head, head_dim, page_dtype,
+        )
+        .unwrap();
+        let mut g_pool = KvBlockPool::new(
+            g, 1, num_blocks, block_size, n_kv_head, head_dim, page_dtype,
+        )
+        .unwrap();
+        {
+            let (ck, cv) = c_pool.layer_mut(0).unwrap();
+            c.paged_kv_write(ck, &hk0, &hs0, block_size, page_dtype)
+                .unwrap();
+            c.paged_kv_write(cv, &hv0, &hs0, block_size, page_dtype)
+                .unwrap();
+            c.paged_kv_write(ck, &hk1, &hs1, block_size, page_dtype)
+                .unwrap();
+            c.paged_kv_write(cv, &hv1, &hs1, block_size, page_dtype)
+                .unwrap();
+        }
+        {
+            let (gk, gv) = g_pool.layer_mut(0).unwrap();
+            g.paged_kv_write(gk, &up(&hk0), &up(&hs0), block_size, page_dtype)
+                .unwrap();
+            g.paged_kv_write(gv, &up(&hv0), &up(&hs0), block_size, page_dtype)
+                .unwrap();
+            g.paged_kv_write(gk, &up(&hk1), &up(&hs1), block_size, page_dtype)
+                .unwrap();
+            g.paged_kv_write(gv, &up(&hv1), &up(&hs1), block_size, page_dtype)
+                .unwrap();
+        }
+
+        let (ck, cv) = c_pool.layer(0).unwrap();
+        let (gk, gv) = g_pool.layer(0).unwrap();
+        for window in [None, Some(12usize)] {
+            let cpu_out = c
+                .paged_kv_attention_forward(
+                    &hq, ck, cv, &h_bt, &h_ctx, block_size, page_dtype, window,
+                )
+                .unwrap();
+            let gpu_out = g
+                .paged_kv_attention_forward(
+                    &up(&hq),
+                    gk,
+                    gv,
+                    &up(&h_bt),
+                    &up(&h_ctx),
+                    block_size,
+                    page_dtype,
+                    window,
+                )
+                .unwrap();
+            let tol = match page_dtype {
+                KvPageDType::F32 => 1e-4,
+                KvPageDType::Bf16 => 2e-3,
+                KvPageDType::Q8 => 3e-2,
+            };
+            assert_close(
+                &format!("paged_kv_decode({page_dtype:?}, window={window:?})"),
+                &gpu_out,
+                &cpu_out,
+                tol,
+            );
+        }
+    }
+}
