@@ -267,6 +267,11 @@ const EXACT: &[(&str, u64)] = &[
 /// `fast_softmax_matches_exact_within_tolerance` here, and
 /// `softmax_bits_do_not_depend_on_the_thread_count` in `encoder_ops.rs` for the
 /// thread-count half.
+///
+/// The `attention` and `causal_sdpa` rows were re-recorded on 2026-12-21 (Apple
+/// M5 Pro). Until 05a0bf6f Fast ran the per-row kernel at these lengths and
+/// they equalled `Exact`'s; it now runs the blocked GEMM kernel at every
+/// length, held to `Exact` by the tolerances in `attention_fast.rs`.
 #[cfg(target_arch = "aarch64")]
 const FAST: &[(&str, u64)] = &[
     ("softmax dim=1 amp=1", 0x616b7bfc18e4b415),
@@ -308,12 +313,12 @@ const FAST: &[(&str, u64)] = &[
     ("softmax dim=4099 amp=1", 0x0f3da79cae004a3d),
     ("softmax dim=4099 amp=40", 0xa5d92078494c16d4),
     ("softmax dim=4099 amp=300000", 0xaf65a832ebb998e6),
-    ("attention case 0", 0x1d372bc64a5f026c),
-    ("attention case 1", 0x5f213cdf1c9e935d),
-    ("causal_sdpa case 1", 0x5f213cdf1c9e935d),
-    ("attention case 2", 0x5f60921deac29a46),
-    ("attention case 3", 0x2c1bbffb774678a6),
-    ("attention case 4", 0x20a22c0c765a836a),
+    ("attention case 0", 0xb6f0f8ea5322098f),
+    ("attention case 1", 0x3228ca8176db3ea1),
+    ("causal_sdpa case 1", 0x3228ca8176db3ea1),
+    ("attention case 2", 0x27d1addca2c6c806),
+    ("attention case 3", 0x52cefddfe36f8799),
+    ("attention case 4", 0xd5b07784297b7319),
     ("cached_attention case 0", 0x99115a722d05f72d),
     ("cached_attention case 1", 0x95f322394cd2abbb),
     ("cached_attention case 2", 0xf1032bc2b967d861),

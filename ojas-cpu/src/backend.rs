@@ -112,7 +112,7 @@ use ojas_core::Scratch;
 /// never split a reduction.
 ///
 /// [`Numerics::Fast`] is the default: `mul_add`, larger GEMM blocks, blocked
-/// attention above 256 positions, and on macOS a GEMM of at least
+/// attention at every length, and on macOS a GEMM of at least
 /// [`crate::FAST_WHOLE_CALL_MACS`] multiply-adds (2¹³) is one Accelerate call that ignores the pool and threads on
 /// its own, as PyTorch's CPU `linear` does. Those Accelerate bits are whatever
 /// Apple's unspecified order gives on this machine and OS build. Every other

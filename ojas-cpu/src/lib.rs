@@ -13,8 +13,8 @@
 //! norms, RoPE, cross-entropy and the optimizers split rows or elements.
 //! Small ops stay on the calling thread. [`ojas_core::Numerics::Fast`] (the
 //! default) uses `mul_add` where the target has FMA (aarch64, or
-//! `target_feature = "fma"`; otherwise `a * b + c`, see `gemm.rs`), larger GEMM blocks, blocked attention above 256
-//! positions, the vector exponential of `exp.rs` with fixed lane sums for
+//! `target_feature = "fma"`; otherwise `a * b + c`, see `gemm.rs`), larger GEMM blocks, blocked attention at every
+//! length, the vector exponential of `exp.rs` with fixed lane sums for
 //! SiLU backward and cross-entropy, Accelerate `vvexpf` for macOS Fast SiLU
 //! forward and the per-head gate sigmoid (`e^{-|x|}`, then the same sigmoid
 //! pair), and fixed-block `f64` partial sums for the clip
@@ -46,8 +46,7 @@
 //! | Permute | bit-equal (moves bits) | `pointwise_parallel.rs` |
 //! | Clip scale pass, given the norm | bit-equal (one multiply) | `heavy_ops.rs` |
 //! | Clip norm | 1e-7 of the `f64` sum; Exact is that sum rounded | `heavy_ops.rs` |
-//! | Causal SDPA, T ≤ 256 | bit-equal (tested at T = 256) | `attention_fast.rs` |
-//! | Causal SDPA, T > 256 (blocked) | 2e-6 | `numerics.rs`, `attention_fast.rs` |
+//! | Causal SDPA (blocked at every T) | 2e-6 up to T = 520 | `numerics.rs`, `attention_fast.rs` |
 //! | Linear, matmul | 2e-6 | `numerics.rs` |
 //! | Muon parameter | 1e-6 | `numerics.rs` |
 //! | AdamW parameter and both moments | 1e-6 (1.2e-7 measured); Fast does the element arithmetic in f32 and is bit-equal to an f32 scalar reference at every thread count | `numerics.rs`, `heavy_ops.rs` |

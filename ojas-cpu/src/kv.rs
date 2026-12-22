@@ -15,8 +15,7 @@
 //! adds keys from 0. With `kv_len == Tq` and `H == Hkv` the result is
 //! therefore `causal_sdpa_forward`'s (under the same window) whenever that
 //! op runs its per-row kernel, which is always under `Numerics::Exact`
-//! (Fast switches to a blocked kernel above 256 positions; this op does
-//! not).
+//! (Fast runs a blocked kernel at every length there; this op does not).
 
 use std::ops::Range;
 use std::sync::Arc;

@@ -1,5 +1,5 @@
 //! Branch-free exponentials for [`ojas_core::Numerics::Fast`]: `2^x` for the
-//! attention softmax ([`exp2_affine`]), `e^x` for SiLU ([`exp`]; macOS Fast
+//! attention softmax ([`exp2_sub_scaled`]), `e^x` for SiLU ([`exp`]; macOS Fast
 //! forward calls Accelerate `vvexpf` instead) and
 //! cross-entropy ([`exp_sub_sum`], [`exp_sub_store`]). One polynomial and one
 //! scaling step serve all of them; `f32::exp` is a libm call per element and
@@ -64,28 +64,33 @@ const COEFFS: [f32; 8] = [
 /// step, which it vectorized across chunks with lane gathers instead).
 const LANES: usize = 16;
 
-/// `xs[i] = 2^(xs[i]·mul + add)`, returning the sum of the results in a
+/// `xs[i] = 2^((xs[i] - shift)·mul)`, returning the sum of the results in a
 /// fixed order: [`LANES`] lane sums over consecutive elements, combined in
 /// lane order, then the tail in index order.
-pub(crate) fn exp2_affine(xs: &mut [f32], mul: f32, add: f32) -> f32 {
+///
+/// The subtraction comes first, so an element equal to `shift` gives exactly
+/// `1.0` at any magnitude. `fma(x, mul, -(shift·mul))` does not: it keeps the
+/// rounding error of `shift·mul`, which is an ulp or two for small scores and
+/// overflows the exponential for scores near `1e38`.
+pub(crate) fn exp2_sub_scaled(xs: &mut [f32], shift: f32, mul: f32) -> f32 {
     let (chunks, rest) = xs.as_chunks_mut::<LANES>();
     let mut acc = [0.0f32; LANES];
     for chunk in chunks {
         for (a, x) in acc.iter_mut().zip(chunk.iter_mut()) {
-            *x = exp2(fma(*x, mul, add));
+            *x = exp2((*x - shift) * mul);
             *a += *x;
         }
     }
     let mut total = fold(&acc);
     for x in rest {
-        *x = exp2(fma(*x, mul, add));
+        *x = exp2((*x - shift) * mul);
         total += *x;
     }
     total
 }
 
 /// `sum_i e^(x_i - shift)` over `row`, in the fixed order
-/// of [`exp2_affine`]. `x_i - shift` is one f32 subtraction, as the scalar
+/// of [`exp2_sub_scaled`]. `x_i - shift` is one f32 subtraction, as the scalar
 /// path forms it. Nothing is stored.
 pub(crate) fn exp_sub_sum(row: &[f32], shift: f32) -> f32 {
     let (chunks, rest) = row.as_chunks::<LANES>();
@@ -350,6 +355,44 @@ mod tests {
         println!("exp worst {} ulp at {:e}", worst.0, worst.1);
     }
 
+    /// An element equal to `shift` is exactly `1.0` and nothing overflows, in
+    /// a whole chunk and in the tail, from tiny shifts to near `f32::MAX`.
+    /// A masked `-inf` element is exactly `0.0`.
+    #[test]
+    fn exp2_sub_scaled_is_exactly_one_at_the_shift() {
+        let mut rng = 0x9e37_79b9u32;
+        let mut shifts = vec![
+            0.0f32,
+            -0.0,
+            0.1,
+            -0.3,
+            16_777_217.0,
+            1e38,
+            -1e38,
+            3e38,
+            -3e38,
+        ];
+        for _ in 0..4096 {
+            rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let v = f32::from_bits(rng);
+            if v.is_finite() {
+                shifts.push(v);
+            }
+        }
+        for shift in shifts {
+            for len in [1usize, LANES, LANES + 3] {
+                let mut xs = vec![shift; len];
+                let total = exp2_sub_scaled(&mut xs, shift, LOG2_E);
+                assert!(xs.iter().all(|&x| x == 1.0), "shift {shift:e}: {xs:?}");
+                assert_eq!(total, len as f32, "shift {shift:e}");
+            }
+            let mut xs = [shift, f32::NEG_INFINITY, f32::MIN];
+            let total = exp2_sub_scaled(&mut xs, shift, LOG2_E);
+            assert_eq!((xs[0], xs[1]), (1.0, 0.0), "shift {shift:e}");
+            assert!((1.0..=2.0).contains(&total), "shift {shift:e}: {total}");
+        }
+    }
+
     /// The slice kernels are the scalar functions lane by lane, and their
     /// sums are the documented fixed order.
     #[test]
@@ -368,10 +411,10 @@ mod tests {
         for len in [0usize, 1, 7, 8, 9, 15, 16, 17, 63, 64, 1000] {
             let base: Vec<f32> = (0..len).map(|i| ((i * 37) % 101) as f32 * -0.37).collect();
             let mut xs = base.clone();
-            let total = exp2_affine(&mut xs, 0.18, -0.25);
-            let want: Vec<f32> = base.iter().map(|&x| exp2(fma(x, 0.18, -0.25))).collect();
+            let total = exp2_sub_scaled(&mut xs, 1.25, 0.18);
+            let want: Vec<f32> = base.iter().map(|&x| exp2((x - 1.25) * 0.18)).collect();
             let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
-            assert_eq!(bits(&xs), bits(&want), "exp2_affine len {len}");
+            assert_eq!(bits(&xs), bits(&want), "exp2_sub_scaled len {len}");
             assert_eq!(total.to_bits(), order(&want).to_bits(), "len {len}");
 
             let shift = -3.5f32;
