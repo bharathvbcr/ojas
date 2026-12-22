@@ -1,7 +1,6 @@
 //! Spatial (2D vision + interleaved RoPE) ops on `WgpuBackend`.
 //! Every backward pass is gather-only (zero float atomics).
 
-use ojas_core::backend_contract::refuse_bf16_pointwise;
 use ojas_core::spatial::{
     avg_pool2d_backward_dims, avg_pool2d_forward_dims, conv2d_backward_dims, conv2d_forward_dims,
     conv_transpose2d_backward_dims, conv_transpose2d_forward_dims,
@@ -10,7 +9,7 @@ use ojas_core::spatial::{
     rope_interleaved_forward_dims, BilinearDims, Conv2dDims, ConvTranspose2dDims,
     InterleavedRopeDims, MaxPool2dDims,
 };
-use ojas_core::{Conv2dParams, ConvGrad, ConvTranspose2dParams, OjasError, Tensor};
+use ojas_core::{Conv2dParams, ConvGrad, ConvTranspose2dParams, DType, OjasError, Tensor};
 use ojas_kernels::WgslModule;
 
 use super::{
@@ -872,14 +871,21 @@ impl WgpuBackend {
         let xv = self.placed(op, x)?;
         let cv = self.placed(op, cos)?;
         let sv = self.placed(op, sin)?;
+        let bf16 = x.dtype() == DType::Bf16;
         let half = d.dim / 2;
         let pairs = product(op, &[d.rows, half])?;
         let grid = self.lanes(pairs)?;
-        let (y, yb) = self.out(op, xv.shape())?;
+        let (y, yb) = self.out_typed(op, xv.shape(), x.dtype())?;
         let mut job = self.job(op);
-        let xb = bind(op, &mut job, &xv)?;
+        let xb = self.operand(op, &mut job, &xv)?;
         let cb = bind(op, &mut job, &cv)?;
         let sb = bind(op, &mut job, &sv)?;
+        let y_f32 = if bf16 {
+            Some(job.scratch((xv.elems as u64) * 4)?)
+        } else {
+            None
+        };
+        let y_dst = y_f32.as_ref().unwrap_or(&yb);
         let sign = if inverse { -1.0f32 } else { 1.0f32 };
         job.dispatch(
             &ROPE_INTERLEAVED,
@@ -890,9 +896,12 @@ impl WgpuBackend {
                 u(op, half)?,
                 sign.to_bits(),
             ],
-            &[&xb, &cb, &sb, &yb],
+            &[&xb, &cb, &sb, y_dst],
             grid,
         )?;
+        if let Some(ref src) = y_f32 {
+            self.narrow_bf16(op, &mut job, src, &yb, xv.elems)?;
+        }
         job.commit()?;
         Ok(y)
     }
@@ -904,7 +913,6 @@ impl WgpuBackend {
         sin: &Tensor,
     ) -> Result<Tensor, OjasError> {
         let d = rope_interleaved_forward_dims(x, cos, sin)?;
-        refuse_bf16_pointwise(ROPE_INT_F.name(), &[x])?;
         self.rope_interleaved_impl(ROPE_INT_F, d, x, cos, sin, false)
     }
 
@@ -915,7 +923,6 @@ impl WgpuBackend {
         sin: &Tensor,
     ) -> Result<Tensor, OjasError> {
         let d = rope_interleaved_backward_dims(grad_output, cos, sin)?;
-        refuse_bf16_pointwise(ROPE_INT_B.name(), &[grad_output])?;
         self.rope_interleaved_impl(ROPE_INT_B, d, grad_output, cos, sin, true)
     }
 }
