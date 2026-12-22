@@ -59,7 +59,7 @@ fn serial() -> MutexGuard<'static, ()> {
 /// | bf16 trace loss / parameters     | 2.4e-5 / 2.1e-2 | 7.1e-5 / 2.1e-2 | 7.7e-5 / 2.1e-2 | 1e-4 / 5e-2 |
 /// | 40-step curve, f32: worst step   | 1.2e-6    | 7.2e-7  | 9.5e-7  | 2e-4 / 2e-3 |
 /// | 40-step curve, bf16: steps 1-10  | <= 2e-4   | 3.4e-4  | 2.8e-4  | 5e-4 (CPU 2e-4) |
-/// | 40-step curve, bf16: later steps | 1.3e-3    | 1.4e-3  | 1.2e-3  | 2e-3  |
+/// | 40-step curve, bf16: later steps | 1.3e-3    | 1.4e-3  | 1.2e-3 (hosted 2.1e-3) | 2e-3 (wgpu 3e-3) |
 /// | GQA / window grads, normwise     | 7.3e-7 / 1.8e-6 | 6.9e-7 / 1.4e-6 | 5.8e-7 / 7.4e-7 | 1e-4  |
 ///
 /// The f32 quantities sit two orders under the gates on every backend. The
@@ -74,6 +74,16 @@ fn serial() -> MutexGuard<'static, ()> {
 const GPU_GATES: Gates = Gates {
     curve_early_abs: 5e-4,
     ..Gates::EXACT
+};
+/// The bf16 curve of the wgpu trainer: [`GPU_GATES`] with a late tolerance of
+/// 3e-3 (owner's decision, 2026-12-21). GitHub's hosted macOS GPU lands at
+/// 2.08e-3 (step 28, the same in two runs), past the 2e-3 every other curve
+/// keeps, while its f32 curve stays within 9.6e-7 of torch: the same bf16
+/// rounding flips, on another device. 3e-3 is 1.5x that worst case, rounded
+/// down, the margin the early steps use.
+const WGPU_BF16_CURVE_GATES: Gates = Gates {
+    curve_late_abs: 3e-3,
+    ..GPU_GATES
 };
 /// The pre-clip gradient norm, relative, per step. Observed worst over both
 /// NS5 precisions: Metal 3.8e-5, wgpu 7.4e-5 (bf16, step 5; CPU Exact's own
@@ -661,8 +671,14 @@ fn on_device<B: Backend + 'static>(
 
 /// The full tiny-fixture gate set on one device: forward, both gradient
 /// sets, the 5-step traces and the 40-step curves against torch, each NS5
-/// precision, under `gates`.
-fn device_suite<B: Backend>(name: &str, m: &mut Device<B>, gates: &Gates, grad_norm_rel: f64) {
+/// precision, under `gates`; the bf16 curve is held to `bf16_curve` instead.
+fn device_suite<B: Backend>(
+    name: &str,
+    m: &mut Device<B>,
+    gates: &Gates,
+    bf16_curve: &Gates,
+    grad_norm_rel: f64,
+) {
     let f = parity::forward_parity_with(m, gates).unwrap_or_else(|e| panic!("{name}: {e}"));
     eprintln!(
         "{name} forward: loss rel {:e} (tol {:e}), logits normwise {:e} (tol {:e})",
@@ -679,7 +695,11 @@ fn device_suite<B: Backend>(name: &str, m: &mut Device<B>, gates: &Gates, grad_n
     for ns5 in [Ns5::F32, Ns5::Bf16] {
         let worst = five_step_trace(m, ns5, gates, grad_norm_rel);
         eprintln!("{name} trace {ns5:?}: worst grad-norm rel {worst:e} (tol {grad_norm_rel:e})");
-        let c = parity::curve_parity_ns5_with(m, ns5, gates)
+        let curve_gates = match ns5 {
+            Ns5::F32 => gates,
+            Ns5::Bf16 => bf16_curve,
+        };
+        let c = parity::curve_parity_ns5_with(m, ns5, curve_gates)
             .unwrap_or_else(|e| panic!("{name} curve {ns5:?}: {e}"));
         eprintln!(
             "{name} curve {ns5:?}: worst |dloss| {:e} (tol {:e})",
@@ -691,7 +711,13 @@ fn device_suite<B: Backend>(name: &str, m: &mut Device<B>, gates: &Gates, grad_n
 #[test]
 fn wgpu_trainer_matches_torch_on_the_tiny_fixtures() {
     on_device(Gpu::Wgpu, "WgpuBackend::open", open_wgpu, |m| {
-        device_suite("wgpu", m, &GPU_GATES, GPU_GRAD_NORM_REL);
+        device_suite(
+            "wgpu",
+            m,
+            &GPU_GATES,
+            &WGPU_BF16_CURVE_GATES,
+            GPU_GRAD_NORM_REL,
+        );
     });
 }
 
