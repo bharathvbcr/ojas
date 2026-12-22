@@ -906,11 +906,22 @@ fn matmul_operands(op: &'static str, tensors: &[&Tensor]) -> Result<(), OjasErro
     Ok(())
 }
 
-/// A pointwise, residual, or data-movement operand: `F32` or `Bf16`.
+/// A pointwise or residual operand: `F32` or `Bf16`.
 /// Any other dtype is refused naming `F32`, the default.
 pub(crate) fn pointwise_operand(op: &'static str, tensor: &Tensor) -> Result<usize, OjasError> {
     let dtype = match tensor.dtype() {
         DType::Bf16 => DType::Bf16,
+        _ => DType::F32,
+    };
+    operand(op, tensor, dtype)
+}
+
+/// A data-movement operand: `F32`, `Bf16`, or `F16`.
+/// Any other dtype is refused naming `F32`, the default.
+pub(crate) fn data_movement_operand(op: &'static str, tensor: &Tensor) -> Result<usize, OjasError> {
+    let dtype = match tensor.dtype() {
+        DType::Bf16 => DType::Bf16,
+        DType::F16 => DType::F16,
         _ => DType::F32,
     };
     operand(op, tensor, dtype)
@@ -3118,7 +3129,7 @@ pub fn concat_dims(inputs: &[&Tensor], axis: usize) -> Result<ConcatDims, OjasEr
     let Some((first, rest)) = inputs.split_first() else {
         return Err(refuse(OP, "no inputs"));
     };
-    pointwise_operand(OP, first)?;
+    data_movement_operand(OP, first)?;
     let dtype = first.dtype();
     for t in rest {
         operand(OP, t, dtype)?;
@@ -3290,7 +3301,7 @@ pub fn slice_dims(
     len: usize,
 ) -> Result<SliceDims, OjasError> {
     const OP: &str = SLICE;
-    pointwise_operand(OP, input)?;
+    data_movement_operand(OP, input)?;
     let shape = input.shape();
     if axis >= shape.len() {
         return Err(refuse(
@@ -3332,7 +3343,7 @@ pub fn slice_backward_dims(
     start: usize,
 ) -> Result<SliceDims, OjasError> {
     const OP: &str = SLICE_BACKWARD;
-    pointwise_operand(OP, grad_output)?;
+    data_movement_operand(OP, grad_output)?;
     let g_shape = grad_output.shape();
     if in_shape.is_empty() || axis >= in_shape.len() {
         return Err(refuse(
@@ -3777,7 +3788,7 @@ pub const MAX_PERMUTE_RANK: usize = 8;
 /// element. A zero axis is `"empty tensor"`, as for every other op (D17 in
 /// `docs/shape-contract.md`).
 pub fn permute_dims(input: &Tensor, dims: &[usize]) -> Result<Vec<usize>, OjasError> {
-    pointwise_operand(PERMUTE, input)?;
+    data_movement_operand(PERMUTE, input)?;
     permute_output_shape(PERMUTE, input.shape(), dims)
 }
 
@@ -9417,6 +9428,82 @@ mod tests {
                 resolve_paged_kv_slots(OP, &[0], too_many_slots),
                 Err(OjasError::OutOfRange { op: OP, .. })
             ));
+        }
+    }
+
+    #[test]
+    fn f16_data_movement_validators_accept_f16_while_pointwise_refuses_f16() {
+        let budget = Budget::new(1 << 20);
+        let f16t = |shape: &[usize]| Tensor::zeros(shape, DType::F16, &budget).unwrap();
+        let f32t = |shape: &[usize]| Tensor::zeros(shape, DType::F32, &budget).unwrap();
+
+        let a = f16t(&[2, 3, 4]);
+        let b = f16t(&[2, 3, 4]);
+        let g = f16t(&[2, 3, 4]);
+        let af = f32t(&[2, 3, 4]);
+
+        // All 4 data-movement validators accept homogeneous DType::F16.
+        assert_eq!(permute_dims(&a, &[0, 2, 1]).unwrap(), vec![2, 4, 3]);
+        assert_eq!(concat_dims(&[&a, &b], 1).unwrap().out_shape, vec![2, 6, 4]);
+        assert_eq!(slice_dims(&a, 1, 0, 2).unwrap().out_shape, vec![2, 2, 4]);
+        assert_eq!(
+            slice_backward_dims(&f16t(&[2, 2, 4]), &[2, 3, 4], 1, 0)
+                .unwrap()
+                .out_shape,
+            vec![2, 3, 4]
+        );
+
+        // Mixed F16/F32 concat is refused naming the first operand's dtype.
+        assert!(matches!(
+            concat_dims(&[&a, &af], 1),
+            Err(OjasError::Dtype {
+                op: "concat",
+                expected: DType::F16,
+                got: DType::F32,
+            })
+        ));
+        assert!(matches!(
+            concat_dims(&[&af, &a], 1),
+            Err(OjasError::Dtype {
+                op: "concat",
+                expected: DType::F32,
+                got: DType::F16,
+            })
+        ));
+
+        // The 12 arithmetic validators keep pointwise_operand restricted to F32/Bf16.
+        let x4 = f16t(&[1, 3, 2, 8]);
+        let cos = f32t(&[3, 8]);
+        let sin = f32t(&[3, 8]);
+        let cos_p = f32t(&[3, 4]);
+        let sin_p = f32t(&[3, 4]);
+        let cos_i = f32t(&[3, 4]);
+        let sin_i = f32t(&[3, 4]);
+        for res in [
+            silu_backward_dims(&a, &g).map(|_| ()),
+            swiglu_forward_dims(&a, &b).map(|_| ()),
+            swiglu_backward_dims(&a, &b, &g).map(|_| ()),
+            gelu_erf_backward_dims(&a, &g).map(|_| ()),
+            gelu_tanh_backward_dims(&a, &g).map(|_| ()),
+            relu_backward_dims(&a, &g).map(|_| ()),
+            rope_half_split_forward_dims(&x4, &cos, &sin).map(|_| ()),
+            rope_half_split_backward_dims(&x4, &cos, &sin).map(|_| ()),
+            rope_partial_forward_dims(&x4, &cos_p, &sin_p).map(|_| ()),
+            rope_partial_backward_dims(&x4, &cos_p, &sin_p).map(|_| ()),
+            crate::spatial::rope_interleaved_forward_dims(&x4, &cos_i, &sin_i).map(|_| ()),
+            crate::spatial::rope_interleaved_backward_dims(&x4, &cos_i, &sin_i).map(|_| ()),
+        ] {
+            assert!(
+                matches!(
+                    res,
+                    Err(OjasError::Dtype {
+                        expected: DType::F32,
+                        got: DType::F16,
+                        ..
+                    })
+                ),
+                "expected Dtype(expected: F32, got: F16), got {res:?}"
+            );
         }
     }
 }

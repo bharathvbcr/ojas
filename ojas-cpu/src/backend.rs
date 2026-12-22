@@ -715,9 +715,9 @@ impl BackendCore for CpuBackend {
 
 impl BackendFloat for CpuBackend {
     fn permute(&self, input: &Tensor, dims: &[usize]) -> Result<Tensor, OjasError> {
-        if input.dtype() == DType::Bf16 {
+        if matches!(input.dtype(), DType::Bf16 | DType::F16) {
             let out_shape = ojas_core::shapes::permute_dims(input, dims)?;
-            return crate::bf16_ops::permute_bf16(
+            return crate::bf16_ops::permute_half(
                 "permute",
                 &self.budget,
                 self.exec(),
@@ -1071,8 +1071,11 @@ impl BackendFloat for CpuBackend {
 
     fn concat(&self, inputs: &[&Tensor], axis: usize) -> Result<Tensor, OjasError> {
         let dims = concat_dims(inputs, axis)?;
-        if inputs.first().is_some_and(|t| t.dtype() == DType::Bf16) {
-            return crate::bf16_ops::concat_bf16("concat", &self.budget, self.exec(), inputs, dims);
+        if inputs
+            .first()
+            .is_some_and(|t| matches!(t.dtype(), DType::Bf16 | DType::F16))
+        {
+            return crate::bf16_ops::concat_half("concat", &self.budget, self.exec(), inputs, dims);
         }
         concat("concat", &self.budget, self.exec(), inputs, dims)
     }
@@ -1085,8 +1088,8 @@ impl BackendFloat for CpuBackend {
         len: usize,
     ) -> Result<Tensor, OjasError> {
         let dims = slice_dims(input, axis, start, len)?;
-        if input.dtype() == DType::Bf16 {
-            return crate::bf16_ops::slice_bf16("slice", &self.budget, self.exec(), input, dims);
+        if matches!(input.dtype(), DType::Bf16 | DType::F16) {
+            return crate::bf16_ops::slice_half("slice", &self.budget, self.exec(), input, dims);
         }
         slice("slice", &self.budget, self.exec(), input, dims)
     }
@@ -1100,8 +1103,8 @@ impl BackendFloat for CpuBackend {
     ) -> Result<Tensor, OjasError> {
         const OP: &str = "slice_backward";
         let dims = slice_backward_dims(grad_output, in_shape, axis, start)?;
-        if grad_output.dtype() == DType::Bf16 {
-            return crate::bf16_ops::slice_backward_bf16(
+        if matches!(grad_output.dtype(), DType::Bf16 | DType::F16) {
+            return crate::bf16_ops::slice_backward_half(
                 OP,
                 &self.budget,
                 self.exec(),
