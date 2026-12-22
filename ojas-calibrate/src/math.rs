@@ -6,6 +6,47 @@ use ojas_core::{exp_f64, ln_f64, log1p_f64, Budget, OjasError, Scratch};
 /// Minimum probability clamp used only inside NLL evaluation to prevent `ln(0)`.
 pub(crate) const NLL_PROB_EPS: f64 = 1e-15;
 
+/// Block size for deterministic pairwise summation (`PW_BLOCKSIZE = 128`).
+const PAIRWISE_BLOCK: usize = 128;
+
+/// Deterministic float64 pairwise summation matching NumPy's `DOUBLE_pairwise_sum`
+/// (`PW_BLOCKSIZE = 128`, 8-lane unrolled accumulation).
+///
+/// For slices shorter than 8 elements, accumulates sequentially from `0.0`.
+/// For lengths `8..=128`, accumulates across 8 interleaved lanes combined in a
+/// fixed binary tree followed by any trailing elements. Above 128 elements,
+/// splits at the largest multiple of 8 not exceeding `len / 2` and recurses.
+pub fn pairwise_sum(a: &[f64]) -> f64 {
+    let n = a.len();
+    if n < 8 {
+        let mut res = 0.0;
+        for &x in a {
+            res += x;
+        }
+        res
+    } else if n <= PAIRWISE_BLOCK {
+        let mut r = [a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]];
+        let mut i = 8;
+        let limit = n - (n % 8);
+        while i < limit {
+            for (j, acc) in r.iter_mut().enumerate() {
+                *acc += a[i + j];
+            }
+            i += 8;
+        }
+        let mut res = ((r[0] + r[1]) + (r[2] + r[3])) + ((r[4] + r[5]) + (r[6] + r[7]));
+        while i < n {
+            res += a[i];
+            i += 1;
+        }
+        res
+    } else {
+        let mut n2 = n / 2;
+        n2 -= n2 % 8;
+        pairwise_sum(&a[..n2]) + pairwise_sum(&a[n2..])
+    }
+}
+
 /// Normalize `-0.0` to `+0.0` for canonical ordering and serialization.
 #[inline]
 pub(crate) fn canonical_zero(x: f64) -> f64 {
@@ -179,6 +220,73 @@ pub(crate) fn validate_multiclass_shape(
         }
     }
     Ok(())
+}
+
+/// Validate CSR-laid-out ragged multiclass logits and per-row label bounds,
+/// returning the maximum row width across all rows.
+pub(crate) fn validate_ragged_multiclass_shape(
+    op: &'static str,
+    flat_len: usize,
+    row_offsets: &[usize],
+    labels: &[usize],
+) -> Result<usize, OjasError> {
+    if labels.is_empty() {
+        return Err(OjasError::Shape {
+            op,
+            detail: "labels must be non-empty".to_string(),
+        });
+    }
+    let expected_offsets = labels.len() + 1;
+    if row_offsets.len() != expected_offsets {
+        return Err(OjasError::Shape {
+            op,
+            detail: format!(
+                "row_offsets length ({}) must equal labels.len() + 1 ({expected_offsets})",
+                row_offsets.len()
+            ),
+        });
+    }
+    if row_offsets[0] != 0 {
+        return Err(OjasError::Shape {
+            op,
+            detail: format!("row_offsets[0] must be 0, got {}", row_offsets[0]),
+        });
+    }
+    let mut max_width = 0usize;
+    for (idx, &label) in labels.iter().enumerate() {
+        let start = row_offsets[idx];
+        let end = row_offsets[idx + 1];
+        if end < start {
+            return Err(OjasError::Shape {
+                op,
+                detail: format!("row_offsets is not monotonic at row {idx}: {start} > {end}"),
+            });
+        }
+        let width = end - start;
+        if width < 2 {
+            return Err(OjasError::OutOfRange {
+                op,
+                detail: format!("row {idx} width must be >= 2, got {width}"),
+            });
+        }
+        if label >= width {
+            return Err(OjasError::OutOfRange {
+                op,
+                detail: format!("label[{idx}] = {label} is out of range 0..{width}"),
+            });
+        }
+        if width > max_width {
+            max_width = width;
+        }
+    }
+    let final_offset = row_offsets[labels.len()];
+    if final_offset != flat_len {
+        return Err(OjasError::Shape {
+            op,
+            detail: format!("final row_offset ({final_offset}) != logits length ({flat_len})"),
+        });
+    }
+    Ok(max_width)
 }
 
 /// Allocate a budget-charged `Vec<f64>` output buffer and copy it out.
