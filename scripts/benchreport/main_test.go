@@ -1114,7 +1114,7 @@ func TestCheckDocsRejectsTmpScripts(t *testing.T) {
 
 	// /tmp/ script inside a referenced bench/results summary.
 	dir2 := writeCheckDocsRepo(t, map[string]string{
-		"README.md":                               "See `bench/results/2026-11-02-tmp/summary.md`.\n",
+		"README.md": "See `bench/results/2026-11-02-tmp/summary.md`.\n",
 		"bench/results/2026-11-02-tmp/summary.md": "Command: python3 /tmp/run_bench.py\n",
 	})
 	out.Reset()
@@ -1169,7 +1169,7 @@ func TestCheckDocsRejectsProvenanceImports(t *testing.T) {
 
 func TestCheckDocsRejectsExceeds10Percent(t *testing.T) {
 	dir := writeCheckDocsRepo(t, map[string]string{
-		"docs/status.md":                               "See `bench/results/gemm_panel_walk_m5pro.txt`.\n",
+		"docs/status.md": "See `bench/results/gemm_panel_walk_m5pro.txt`.\n",
 		"docs/bench/results/gemm_panel_walk_m5pro.txt": "walk_nn_lmhead_50304 (self-spread 27.0%)\n  EXCEEDS 10%: ratios below are not comparable\n",
 	})
 	var out, errb bytes.Buffer
@@ -1203,7 +1203,7 @@ func TestCheckDocsRejectsRefusedPairedVerdicts(t *testing.T) {
 func TestCheckDocsSubdirLocalFlatResult(t *testing.T) {
 	// Clean doc-relative flat file passes.
 	dir := writeCheckDocsRepo(t, map[string]string{
-		"docs/status.md":                                        "Raw file: `bench/results/qwen35_prefill_score_h2h_m5pro.txt`.\n",
+		"docs/status.md": "Raw file: `bench/results/qwen35_prefill_score_h2h_m5pro.txt`.\n",
 		"docs/bench/results/qwen35_prefill_score_h2h_m5pro.txt": "git: abcdef (dirty files: 0)\nscore ok\n",
 	})
 	var out, errb bytes.Buffer
@@ -1233,5 +1233,131 @@ func TestCheckDocsSubdirLocalFlatResult(t *testing.T) {
 	}
 	if !strings.Contains(errb.String(), "dirty git tree (dirty files: 3)") {
 		t.Errorf("stderr %q does not mention dirty git tree", errb.String())
+	}
+}
+
+func TestCheckDocsDiscoversSubdirDocsAndRejectsUnverifiedVSpeedup(t *testing.T) {
+	dir := writeCheckDocsRepo(t, map[string]string{
+		"docs/apple-silicon/new_note.md": "### Placement win [V]\nCore ML ViT trunk is 0.80x faster.\n",
+	})
+	var out, errb bytes.Buffer
+	if code := runCheckDocs(dir, &out, &errb); code == 0 {
+		t.Fatalf("exit 0 on unverified [V] speedup in subdir doc; want non-zero")
+	}
+	if !strings.Contains(errb.String(), "docs/apple-silicon/new_note.md:1") || !strings.Contains(errb.String(), "unverified [V]") {
+		t.Errorf("stderr %q does not report unverified [V] in subdir doc", errb.String())
+	}
+}
+
+func TestCheckDocsRejectsSiblingRepoPathsInSubdirDocs(t *testing.T) {
+	for name, content := range map[string]string{
+		"SpikeTrack":  "See `SpikeTrack/bench/results/coreml-trunk/README.md`.\n",
+		"gemma-metal": "See `gemma-metal/bench/results/gemv_fraction_of_peak_20261104/`.\n",
+	} {
+		dir := writeCheckDocsRepo(t, map[string]string{
+			"docs/nested/design.md": content,
+		})
+		var out, errb bytes.Buffer
+		if code := runCheckDocs(dir, &out, &errb); code == 0 {
+			t.Fatalf("%s: exit 0 on sibling-repo path in subdir doc; want non-zero", name)
+		}
+		if !strings.Contains(errb.String(), "sibling-repo path") {
+			t.Errorf("%s: stderr %q does not report sibling-repo path", name, errb.String())
+		}
+	}
+}
+
+func TestCheckDocsRejectsStaleSparslClaims(t *testing.T) {
+	dir := writeCheckDocsRepo(t, map[string]string{
+		"docs/notes/sparse.md": "Uses sparsl st-gate and gradient pruning masks.\n",
+	})
+	var out, errb bytes.Buffer
+	if code := runCheckDocs(dir, &out, &errb); code == 0 {
+		t.Fatalf("exit 0 on stale sparsl claim; want non-zero")
+	}
+	if !strings.Contains(errb.String(), "stale unimplemented sparsl claim") {
+		t.Errorf("stderr %q does not report stale sparsl claim", errb.String())
+	}
+}
+
+func TestCheckDocsClaimsManifestValidation(t *testing.T) {
+	manifest := `{
+  "schema_version": 1,
+  "repo": "ojas",
+  "claims": [
+    {
+      "id": "clean-clip",
+      "status": "verified",
+      "summary": "Clean clip benchmark",
+      "evidence": "bench/results/2026-11-01-clean/summary.md",
+      "docs": ["docs/nested/perf.md"]
+    },
+    {
+      "id": "old-conv",
+      "status": "retracted",
+      "summary": "Noisy conv timing",
+      "evidence": null,
+      "retracted_reason": "Measured on loaded host",
+      "docs": ["docs/nested/perf.md"]
+    }
+  ]
+}`
+
+	// Verified claim with [V] and retracted claim noted as retracted -> passes.
+	dirOK := writeCheckDocsRepo(t, map[string]string{
+		"bench/claims.json":                         manifest,
+		"bench/results/2026-11-01-clean/summary.md": "git: abcdef (dirty files: 0)\n| op | ratio |\n| clip | 1.15x |\n",
+		"docs/nested/perf.md":                       "Clip [V] (`claim:clean-clip`, `bench/results/2026-11-01-clean/summary.md`).\nOld conv (`claim:old-conv`) is retracted.\n",
+	})
+	var out, errb bytes.Buffer
+	if code := runCheckDocs(dirOK, &out, &errb); code != 0 {
+		t.Fatalf("valid manifest failed: exit %d, stderr %q", code, errb.String())
+	}
+
+	// Retracted claim cited with active speedup -> fails.
+	dirRetracted := writeCheckDocsRepo(t, map[string]string{
+		"bench/claims.json":                         manifest,
+		"bench/results/2026-11-01-clean/summary.md": "git: abcdef (dirty files: 0)\n",
+		"docs/nested/perf.md":                       "Conv is 2.0x faster (`claim:old-conv`).\n",
+	})
+	out.Reset()
+	errb.Reset()
+	if code := runCheckDocs(dirRetracted, &out, &errb); code == 0 {
+		t.Fatalf("exit 0 on retracted claim with active speedup; want non-zero")
+	}
+	if !strings.Contains(errb.String(), "retracted claim") {
+		t.Errorf("stderr %q does not mention retracted claim", errb.String())
+	}
+
+	// Unknown claim ID -> fails.
+	dirUnknown := writeCheckDocsRepo(t, map[string]string{
+		"bench/claims.json":                         manifest,
+		"bench/results/2026-11-01-clean/summary.md": "git: abcdef (dirty files: 0)\n",
+		"docs/nested/perf.md":                       "See `claim:does-not-exist`.\n",
+	})
+	out.Reset()
+	errb.Reset()
+	if code := runCheckDocs(dirUnknown, &out, &errb); code == 0 {
+		t.Fatalf("exit 0 on unknown claim id; want non-zero")
+	}
+	if !strings.Contains(errb.String(), "unknown claim reference") {
+		t.Errorf("stderr %q does not mention unknown claim reference", errb.String())
+	}
+}
+
+func TestCheckDocsRealRepoPasses(t *testing.T) {
+	root, err := filepath.Abs("../..")
+	if err != nil {
+		t.Fatalf("abs root: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "bench", "claims.json")); err != nil {
+		t.Fatalf("real repo missing bench/claims.json: %v", err)
+	}
+	var out, errb bytes.Buffer
+	if code := runCheckDocs(root, &out, &errb); code != 0 {
+		t.Fatalf("real repo check-docs failed (exit %d): %s", code, errb.String())
+	}
+	if !strings.Contains(out.String(), "check-docs: ok") {
+		t.Errorf("unexpected stdout: %q", out.String())
 	}
 }

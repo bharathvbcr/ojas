@@ -313,7 +313,6 @@ ojas delegates platform-specialized and domain-specialized execution to dedicate
   - **Role:** Deterministic sparse and scan compute kernels for event-driven simulation, structured sparsity, and sparse neural execution.
   - **Representations & Operations:** Compressed Sparse Row (CSR) and Column (CSC) matrix representations, deterministic Sparse Matrix-Vector multiplication (SpMV), chunked prefix scans over affine maps, and structure-of-arrays column buffers.
   - **Honesty Invariant & Fail-Closed Gates:** Backends cannot silently degrade or substitute CPU execution; every `SparseOp` validates column indices against matrix extents before dispatch.
-  - **Deep Learning Interop:** Provides sparse gradient masks, dynamic sparse recompute maps, and event gating (`st-gate`) for sparse neural architectures.
 
 * **The Modularity Rationale:**
   1. *Decoupled Compile Cycles:* Xcode Metal toolchain builds (`xcrun metal`, `metallib`) and intensive sparse property testing (`proptest`, mutation suites) do not block or slow down core universal framework builds on Linux (CI-built; Windows is planned, not built).

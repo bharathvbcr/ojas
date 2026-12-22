@@ -295,7 +295,7 @@
    (after the MSRV probe)   Timeline implementing ojas-core&#39;s HAL traits, typed AllocError -&gt; OjasError,
                             canonical kernel sources (DEP_TESSL_KERNELS), training kernel launchers,
                             Qwen3.5/EmbeddingGemma 2/BERT inference engines (ICB, q4/q8, KV, decode
-                            graphs), C ABI (python, go), gemma-metal/Lappi qd-metal/BINN consumers</code></pre></div>
+                            graphs), C ABI (python, go), gemma-metal, Lappi qd-metal, and BINN consumers</code></pre></div>
 <p>The arrow is <code>ojas-metal -&gt; tessl -&gt; ojas-core</code>. There is no cycle because <code>ojas-core</code> has no dependencies and no other ojas crate is reached from tessl. <code>tessl -&gt; ojas-io</code> is a second, separately gated step (P8).</p>
 <div class="table-wrap"><table>
 <thead><tr><th>Concern</th><th>Owner</th><th>Notes</th></tr></thead>

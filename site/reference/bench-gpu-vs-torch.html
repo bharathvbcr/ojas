@@ -466,7 +466,7 @@
 </ul>
 <p><strong>Still open:</strong> the other round 5 rows listed above.</p>
 <h3 id="gate-bwd-where-its-time-went-and-the-bias-sum-2026-10-02">gate_bwd: where its time went, and the bias sum (2026-10-02) <a class="anchor" href="#gate-bwd-where-its-time-went-and-the-bias-sum-2026-10-02" aria-label="Link to this section">#</a></h3>
-<p><code>metal_bench &lt;iters&gt; gate</code> times each dispatch <code>MetalBackend</code> records for <code>per_head_sigmoid_gate_backward</code> (<code>fn gate</code> in <code>ojas-metal/src/device.rs</code>) at the row&#39;s shape: 4096 rows, 12 heads of 64, d_model 768. Each row is the GPU span of a command buffer holding that dispatch alone; the last holds all of them. Two runs before the fix, min µs, M5 Pro (<code>bench/results/2026-10-02-gate/gate-probe-{1,2}.md</code>):</p>
+<p><code>metal_bench &lt;iters&gt; gate</code> times each dispatch <code>MetalBackend</code> records for <code>per_head_sigmoid_gate_backward</code> (<code>fn gate</code> in <code>ojas-metal/src/device.rs</code>) at the row&#39;s shape: 4096 rows, 12 heads of 64, d_model 768. Each row is the GPU span of a command buffer holding that dispatch alone; the last holds all of them. Two runs before the fix, min µs, M5 Pro (<code>bench/results/2026-10-02-gate/gate-probe-1.md</code>, <code>bench/results/2026-10-02-gate/gate-probe-2.md</code>):</p>
 <div class="table-wrap"><table>
 <thead><tr><th>Dispatch</th><th style="text-align:right">min µs</th><th style="text-align:right">Share of the whole</th></tr></thead>
 <tbody>
@@ -1318,7 +1318,7 @@
 </ul>
 <p>Treat Metal&#39;s contended ratios as pessimistic (inferred).</p>
 </aside>
-<h2 id="toolchain-and-source-state-verified-benchresults2026-10-01runenvtxt">Toolchain and source state (verified, <code>bench/results/2026-10-01/run*/env.txt</code>) <a class="anchor" href="#toolchain-and-source-state-verified-benchresults2026-10-01runenvtxt" aria-label="Link to this section">#</a></h2>
+<h2 id="toolchain-and-source-state-verified-benchresults2026-10-01runaenvtxt">Toolchain and source state (verified, <code>bench/results/2026-10-01/runA/env.txt</code>) <a class="anchor" href="#toolchain-and-source-state-verified-benchresults2026-10-01runaenvtxt" aria-label="Link to this section">#</a></h2>
 <div class="table-wrap"><table>
 <thead><tr><th>item</th><th>value</th></tr></thead>
 <tbody>
@@ -1630,7 +1630,7 @@ go run scripts/benchreport/main.go aggregate \
 <li class="sub"><a href="#what-the-optimization-rounds-moved-changes-of-2x-or-more">What the optimization rounds moved (changes of 2x or more)</a></li>
 <li class="sub"><a href="#worst-remaining-ojas-vs-torch-rows-slower-in-55-rounds-ranked">Worst remaining ojas-vs-torch rows (slower in 5/5 rounds), ranked</a></li>
 <li><a href="#round-1-2026-10-01-16341723-cdt-kept-for-comparison">Round 1: 2026-10-01, 16:34–17:23 CDT (kept for comparison)</a></li>
-<li><a href="#toolchain-and-source-state-verified-benchresults2026-10-01runenvtxt">Toolchain and source state (verified, bench/results/2026-10-01/run/env.txt)</a></li>
+<li><a href="#toolchain-and-source-state-verified-benchresults2026-10-01runaenvtxt">Toolchain and source state (verified, bench/results/2026-10-01/runA/env.txt)</a></li>
 <li><a href="#runs">Runs</a></li>
 <li><a href="#parity-verified">Parity (verified)</a></li>
 <li><a href="#results-ojas-metalbackend-vs-torch-mps">Results: ojas MetalBackend vs torch MPS</a></li>

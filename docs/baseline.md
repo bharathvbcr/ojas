@@ -120,7 +120,7 @@ flowchart TD
 
 * Command:
   ```bash
-  WANDB=0 python3 -m nanolab.train --preset cpu_smoke --out_dir /tmp/nanolab-baseline-out --device cpu
+  WANDB=0 python3 -m nanolab.train --preset cpu_smoke --out_dir <out-dir> --device cpu
   ```
 * Wall clock: **4.8 s**, Exit 0.
 * Output: `DONE best_val_loss=2.6143 final_val_loss=2.6143 tokens=41.0K time=0m01s`.

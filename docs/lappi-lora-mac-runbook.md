@@ -3,7 +3,7 @@
 > **Dated note (2026-11-16).** This runbook is the 2026-10-17 plan and its section 0 and the `BLOCKED` rows describe that day. Three things it calls missing now exist in the tree: the `ojas-train` crate (shell `ffc6f2e`, 2026-10-17; the imported Lappi modules rewired into ojas by `5815e0c`, 2026-10-18; `ojas-train/src/lappi/` holds `step`, `trainer`, `schedule`, `recipe`, `adamw`, `mock`, `run_control` and `pyjson`), the Qwen3.5 Tape `StepProvider` (`ojas_model::qwen35::TapeStepProvider`; the contract is `ojas-core/src/step.rs`, re-exported as `ojas_train::lappi::step`), and the adapter checkpoint (`docs/adapter-checkpoint.md`). `ojas-qwen35` no longer has a step. The a6 lane states, the pid 30722 queue entry, the load figures, the Lappi card and amendment states, and the 146-commit push count were not re-checked and are as of 2026-10-17. The row command in 1.1 still names an existing test (`ojas-qwen35/tests/gpu_memory_rows.rs:163`, `gpu_memory_row`).
 
 Audience: the owner, who starts the heavy runs. Base: ojas main `04277f8`, Lappi main as read 2026-10-17.
-Labels: **[V]** read from the cited file today; **[I]** inferred. Nothing here was compiled or run.
+Labels: **[checked]** read from the cited file today; **[I]** inferred. Nothing here was compiled or run.
 A step whose driver does not exist is written `BLOCKED on <card/gap>` with no command. No command below is
 invented: each names a script or test that exists today.
 
@@ -15,14 +15,14 @@ Sources (all read): ojas `BUILD_REPORT-a6.md`, `backups/a6-tools/card-ft-{da2c4a
 
 ## 0. Today: three blockers, in order
 
-| # | Blocker | State [V] | What the owner does |
+| # | Blocker | State [checked] | What the owner does |
 |---|---|---|---|
 | 1 | The nine a6 lanes are uncommitted and unverified | No lane has compiled (`BUILD_REPORT-a6.md` headline). Lanes: `gp/a6-train`, `-adapters`, `-valuece`, `-fq8`, `-docsync`, `-stepcost`, `-preflight`, `-adamw100`, `-merge` | Step 2 below runs the commits, the batch and the merges as one script |
 | 2 | `owner-merge.sh` has not run | Commits all lanes, runs `owner-batch.sh`, stops on any red step or fixture drift, merges `--no-ff` into **local** main, regenerates the site, tests main in `target-a6-main`. Pushes nothing (script header) | `! bash backups/a6-tools/owner-merge.sh` from the ojas main checkout |
 | 3 | Load | `mac_heavy.sh` waits while the 1-minute load average exceeds `MAC_HEAVY_MAX_LOAD` (default **12**) or the process count exceeds `MAC_HEAVY_MAX_PROCS` (default 2500); it exits 76 if that does not clear within `MAC_HEAVY_MAX_WAIT_S` (default 4 h) (`Lappi-decision/tools/mac_heavy.sh` header lines 15, 58-64). Load was about 72 at 16:38 [owner's note], far above 12 | Wait for a quiet machine, or raise `MAC_HEAVY_MAX_LOAD` on the launch line for **CPU-only** steps (the merge batch). That is the owner's choice. Never raise it for a GPU run: load 72 means other builds are running and the one-heavy-job rule exists because of the 2026-10-02 kernel panic at load ~350 |
 
 Also queued at the lock: pid 30722, a `saved-mem-torch` mac_heavy wrapper that is not this session's and not tessl's
-(`BUILD_REPORT-a6.md` section 4 item 7, section 5). Leave it. A job started behind it waits [V].
+(`BUILD_REPORT-a6.md` section 4 item 7, section 5). Leave it. A job started behind it waits [checked].
 
 Run order for blocker 2, with the load override only for the CPU batch (the variable is read by `mac_heavy.sh`, which
 the scripts call; whether the script forwards your environment is [I], check `owner-merge.sh` line 81 context):
@@ -36,7 +36,7 @@ the scripts call; whether the script forwards your environment is [I], check `ow
 `qd-train/src/{step,trainer,schedule,recipe,adamw,mock,run_control,pyjson,lib}.rs` (ft-b5e64557 criterion 2; `BUILD_REPORT-a6.md`
 section 5). Until it exists there is no ojas trainer for the Tape, and steps 2, 4, 5 and 6 below cannot start.
 
-Also pending before any training step (Lappi `campaign/lora-2b-preregistered.json` amendment 3 [V]): the v5r shards are
+Also pending before any training step (Lappi `campaign/lora-2b-preregistered.json` amendment 3 [checked]): the v5r shards are
 **withdrawn**. LoRA-2B trains on a shard set rebuilt under the v6 data rules. The new shard paths, hashes and `max_width`
 are `pending_before_step_0`, as are a passing `qd-train-data` containment check and `qd-prereg-bind`. If the width
 distribution changes, N is re-derived by amendment 2's rule. Until that later amendment is committed, "no LoRA-2B run is a
@@ -58,7 +58,7 @@ Measured rates all come from `bench/results/2026-10-17-lora-step/README.md` (che
 | 2B-Base | 9,638 | **13.10 GB** | 14.31 GB | **261.6** |
 | 2B-Base | 9,638, checkpointing off | refused (`CapacityExceeded` at `forward`) | - | - |
 
-Checkpointing must stay **on**: off does not fit 28 GiB at T=9,638 [V].
+Checkpointing must stay **on**: off does not fit 28 GiB at T=9,638 [checked].
 
 ### 1.1 LoRA memory and tokens/s rows: DONE
 
@@ -99,9 +99,9 @@ Do not repeat it unless a row is in doubt: it costs a GPU window and N is alread
 
 | Item | Value |
 |---|---|
-| State [V] | `campaign/lora-2b-preregistered.json` `amendments[1]` (step definition, window rule) and `amendments[2]` (**n = 127**, row id `ojas@4da214b:bench/results/2026-10-17-lora-step/rows.jsonl#L4`, 261.607027 tok/s, warmup `max(1, N//20)` = 6, cosine over N) are committed on Lappi main; both recorded before any LoRA-2B result exists |
-| Reopened by | `amendments[3]`: if the v6 rebuild changes the width distribution, N is **re-derived by amendment 2's rule** in the later data amendment. Otherwise N stays 127 [V] |
-| Owner | Lappi writes the later amendment; the owner approved the amendment path ("merge all", "procced with fable's advice") [V] |
+| State [checked] | `campaign/lora-2b-preregistered.json` `amendments[1]` (step definition, window rule) and `amendments[2]` (**n = 127**, row id `ojas@4da214b:bench/results/2026-10-17-lora-step/rows.jsonl#L4`, 261.607027 tok/s, warmup `max(1, N//20)` = 6, cosine over N) are committed on Lappi main; both recorded before any LoRA-2B result exists |
+| Reopened by | `amendments[3]`: if the v6 rebuild changes the width distribution, N is **re-derived by amendment 2's rule** in the later data amendment. Otherwise N stays 127 [checked] |
+| Owner | Lappi writes the later amendment; the owner approved the amendment path ("merge all", "procced with fable's advice") [checked] |
 | Rule | An amendment made after any LoRA-2B result is read is void (`amendments_rule`). Write it **before step 0 of the smoke**, not after |
 | Wall budget | 127 x 135.33 s = 17,186 s = 4.77 h, inside 17,280 s (80% of 6 h). A run that hits `WallClockCap` with fewer than 127 steps is no longer a registered row [V amendment 2] |
 

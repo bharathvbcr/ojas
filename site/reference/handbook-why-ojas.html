@@ -263,7 +263,7 @@
 </li>
 <li><strong>IO is ojas&#39;s.</strong> tessl re-exports <code>ojas_io::npy</code> and <code>ojas_io::safetensors</code> (<code>extensions/tessl/src/lib.rs:272,285</code>) and deleted its own parsers (<code>docs/io-ownership.md:13-17</code>, the line counts there are a doc claim, unverified here).
 </li>
-<li><strong>sparsl is not linked.</strong> No ojas manifest depends on sparsl (<code>rg -uu</code> over <code>Cargo.toml</code> files, build and backup directories excluded, found no match), and sparsl&#39;s <code>Cargo.toml</code> has no ojas dependency (it names ojas only in its description and keywords, <code>../sparsl/Cargo.toml:6,11</code>). <code>docs/modular-extensions.md:98-101</code> describes sparse recompute masks and gradient pruning against ojas; no code in either repository implements that (inferred from the same search). Treat it as a plan.
+<li><strong>sparsl is not linked.</strong> No ojas manifest depends on sparsl (<code>rg -uu</code> over <code>Cargo.toml</code> files, build and backup directories excluded, found no match), and sparsl&#39;s <code>Cargo.toml</code> has no ojas dependency (it names ojas only in its description and keywords, <code>../sparsl/Cargo.toml:6,11</code>). <code>docs/modular-extensions.md</code> documents the optional sparse compute boundary without wiring <code>sparsl</code> into the workspace.
 </li>
 <li><strong>gusset.</strong> <code>ffi/gusset</code> is a member of the root Cargo workspace (<code>ffi/gusset/crates/gusset</code>); <code>ojas-capi</code> and <code>ojas-gusset-engine</code> depend on it via intra-workspace paths, and <code>go/go.mod</code> points at <code>../ffi/gusset</code> (<code>AGENTS.md:37-45</code>).
 </li>

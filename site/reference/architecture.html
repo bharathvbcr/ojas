@@ -189,7 +189,7 @@
 </li>
 <li><strong><code>tessl</code></strong>: The dedicated <strong>Apple Silicon / Metal 4 acceleration extension and Mac inference engine</strong>. Its hand-tuned paths (Qwen3.5 prefill and decode, ICB decode, quantization, EmbeddingGemma 2 multimodal towers, BERT, KV caches, fused kernels) are its product. It is also the canonical Metal compute substrate for ojas: providing the Metal runtime, unified memory allocator (<code>SharedBuf</code>), and kernels that <code>ojas-metal</code> drives for training and general ops.
 </li>
-<li><strong><code>sparsl</code></strong>: The dedicated <strong>Sparse Computing extension of ojas</strong>. It provides deterministic sparse matrix representations (CSR, CSC), sparse linear algebra (SpMV), chunked prefix scans over affine maps, and event-driven simulation. In neural graph execution, sparsl provides sparse gradient masking, dynamic sparse recompute maps, and event gating (<code>st-gate</code>).
+<li><strong><code>sparsl</code></strong>: The dedicated <strong>Sparse Computing extension of ojas</strong>. It provides deterministic sparse matrix representations (CSR, CSC), sparse linear algebra (SpMV), chunked prefix scans over affine maps, and event-driven simulation.
 </li>
 </ul>
 <h3 id="the-modularity-rationale-why-ojas-tessl-and-sparsl-are-separate-checkouts">The Modularity Rationale: Why ojas, tessl, and sparsl are separate checkouts <a class="anchor" href="#the-modularity-rationale-why-ojas-tessl-and-sparsl-are-separate-checkouts" aria-label="Link to this section">#</a></h3>
