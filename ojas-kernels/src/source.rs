@@ -886,6 +886,25 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn paged_kv_block_wgsl_guards_writes_and_uses_raise_range() {
+        let body = PAGED_KV_BLOCK;
+        // All 6 range checks (3 write kernels + 3 in paged_attn_fwd) use raise_range().
+        assert_eq!(body.matches("raise_range();").count(), 6);
+        // All 3 write kernels skip 0xffffffffu and guard on all 7 mask words of pkv_idx1.
+        assert_eq!(
+            body.matches("if (slot == 0xffffffffu) { return; }").count(),
+            3
+        );
+        assert_eq!(
+            body.matches(
+                "pkv_idx1[0] | pkv_idx1[1] | pkv_idx1[2] | pkv_idx1[3] | pkv_idx1[4] | pkv_idx1[5] | pkv_idx1[6]"
+            )
+            .count(),
+            3
+        );
+    }
 }
 
 #[cfg(test)]
