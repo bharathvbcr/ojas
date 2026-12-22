@@ -952,6 +952,7 @@ mod tests {
             total_backend_methods: 0,
             refusing_trait_defaults: vec![],
             backends: vec![],
+            external_backends: vec![],
             attention: capabilities::AttentionCaps {
                 metal_causal_max_head_dim: 512,
                 metal_general_max_head_dim: 256,

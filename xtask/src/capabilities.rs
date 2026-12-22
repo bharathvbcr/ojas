@@ -48,6 +48,14 @@ pub struct BackendCoverage {
 }
 
 #[derive(Debug, PartialEq, Eq)]
+pub struct ExternalBackendInfo {
+    pub name: String,
+    pub crate_name: String,
+    pub repo: String,
+    pub status_note: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
 pub struct AttentionCaps {
     pub metal_causal_max_head_dim: u32,
     pub metal_general_max_head_dim: u32,
@@ -69,6 +77,7 @@ pub struct Capabilities {
     pub total_backend_methods: usize,
     pub refusing_trait_defaults: Vec<String>,
     pub backends: Vec<BackendCoverage>,
+    pub external_backends: Vec<ExternalBackendInfo>,
     pub attention: AttentionCaps,
     pub dtype: EnumInfo,
     pub autocast_mode: EnumInfo,
@@ -114,13 +123,23 @@ impl Capabilities {
             by_name.push(&b.name, bm);
         }
 
+        let mut external_by_name = JsonObj::new();
+        for ext in &self.external_backends {
+            let em = JsonObj::new()
+                .with("crate", ext.crate_name.clone())
+                .with("repo", ext.repo.clone())
+                .with("status_note", ext.status_note.clone());
+            external_by_name.push(&ext.name, em);
+        }
+
         let backends_obj = JsonObj::new()
             .with("total_methods", self.total_backend_methods)
             .with(
                 "refusing_trait_defaults",
                 self.refusing_trait_defaults.clone(),
             )
-            .with("implementations", by_name);
+            .with("implementations", by_name)
+            .with("external", external_by_name);
 
         let attn = JsonObj::new()
             .with(
@@ -275,6 +294,8 @@ pub fn collect(repo_root: &Path) -> Result<Capabilities, String> {
         .map_err(|e| format!("failed to parse {}: {e}", autocast_path.display()))?;
     let autocast_mode = parse_pub_enum(&autocast_ast, "AutocastMode")?;
 
+    let external_backends = known_external_backends();
+
     Ok(Capabilities {
         schema_version: 1,
         siblings,
@@ -282,6 +303,7 @@ pub fn collect(repo_root: &Path) -> Result<Capabilities, String> {
         total_backend_methods: macro_methods.len(),
         refusing_trait_defaults,
         backends,
+        external_backends,
         attention: AttentionCaps {
             metal_causal_max_head_dim,
             metal_general_max_head_dim,
@@ -291,6 +313,15 @@ pub fn collect(repo_root: &Path) -> Result<Capabilities, String> {
         dtype,
         autocast_mode,
     })
+}
+
+pub fn known_external_backends() -> Vec<ExternalBackendInfo> {
+    vec![ExternalBackendInfo {
+        name: "metal".to_string(),
+        crate_name: "ojas-metal".to_string(),
+        repo: "github.com/bharathvbcr/tessl".to_string(),
+        status_note: "external backend (ojas-metal in github.com/bharathvbcr/tessl); op coverage is maintained in the tessl repository".to_string(),
+    }]
 }
 
 fn run_cargo_metadata(repo_root: &Path) -> Result<String, String> {
@@ -1017,6 +1048,7 @@ mod tests {
             total_backend_methods: 120,
             refusing_trait_defaults: vec!["group_norm_backward".to_string()],
             backends: vec![],
+            external_backends: known_external_backends(),
             attention: AttentionCaps {
                 metal_causal_max_head_dim: 512,
                 metal_general_max_head_dim: 256,
@@ -1048,6 +1080,56 @@ mod tests {
         assert!(dtype_pos < extensions_pos);
         assert!(extensions_pos < schema_pos);
         assert!(schema_pos < siblings_pos);
+    }
+
+    #[test]
+    fn emits_external_backends_metadata_without_numeric_counts() {
+        let caps = Capabilities {
+            schema_version: 1,
+            siblings: vec![],
+            extensions: vec![],
+            total_backend_methods: 216,
+            refusing_trait_defaults: vec![],
+            backends: vec![],
+            external_backends: known_external_backends(),
+            attention: AttentionCaps {
+                metal_causal_max_head_dim: 512,
+                metal_general_max_head_dim: 256,
+                wgpu_max_head_dim: 256,
+                gqa_training_supported: true,
+            },
+            dtype: EnumInfo {
+                non_exhaustive: true,
+                variants: vec!["F32".to_string()],
+            },
+            autocast_mode: EnumInfo {
+                non_exhaustive: false,
+                variants: vec!["Off".to_string()],
+            },
+        };
+        let rendered = caps.to_pretty_json();
+        let parsed = ojas_io::parse_json(&rendered).unwrap();
+        let backends = parsed.get("backends").unwrap();
+        let external = backends.get("external").unwrap();
+        let metal = external.get("metal").unwrap();
+        assert_eq!(metal.get("crate").unwrap().as_str().unwrap(), "ojas-metal");
+        assert_eq!(
+            metal.get("repo").unwrap().as_str().unwrap(),
+            "github.com/bharathvbcr/tessl"
+        );
+        assert!(metal
+            .get("status_note")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .contains("ojas-metal"));
+        assert!(
+            metal.get("implemented").is_none(),
+            "external backends must not emit numeric implemented counts"
+        );
+        let external_pos = rendered.find("\"external\"").unwrap();
+        let impls_pos = rendered.find("\"implementations\"").unwrap();
+        assert!(external_pos < impls_pos);
     }
 
     #[test]
