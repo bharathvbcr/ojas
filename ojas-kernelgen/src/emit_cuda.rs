@@ -79,7 +79,9 @@ pub fn emit_cuda(specs: &[KernelSpec]) -> String {
          }\n\
          \n\
          __device__ __forceinline__ void qd_gen_raise_range(unsigned int* fault, unsigned int code) {\n\
-             qd_check_out_bits(0x7fc00000u, fault, code | 1u);\n\
+             if (fault != nullptr) {\n\
+                 qd_check_out_bits(0x7fc00000u, fault + 1, code);\n\
+             }\n\
          }\n\
          \n\
          __device__ __forceinline__ double qd_gen_bits_to_f64(unsigned long long bits) {\n\
