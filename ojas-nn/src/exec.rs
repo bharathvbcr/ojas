@@ -310,6 +310,24 @@ pub trait Executor {
         causal: bool,
         window: Option<usize>,
     ) -> Result<Self::Value, OjasError>;
+    /// Packed multi-sequence scaled dot-product attention over `[1, H, T_total, D]`
+    /// with strictly increasing segment boundaries `cu_seqlens` (`0..=T_total`).
+    #[allow(clippy::too_many_arguments)]
+    fn attention_packed(
+        &mut self,
+        q: &Self::Value,
+        k: &Self::Value,
+        v: &Self::Value,
+        causal: bool,
+        window: Option<usize>,
+        scale: Option<f32>,
+        cu_seqlens: Vec<u32>,
+    ) -> Result<Self::Value, OjasError>;
+    /// Execute `body` as an activation-checkpointed segment when recording gradients,
+    /// dropping intermediate values during forward and recomputing them during backward.
+    fn checkpoint<F>(&mut self, body: F) -> Result<Vec<Self::Value>, OjasError>
+    where
+        F: FnOnce(&mut Self) -> Result<Vec<Self::Value>, OjasError>;
 
     /// 2D transposed convolution.
     fn conv_transpose2d(
@@ -688,6 +706,26 @@ impl<B: Backend> Executor for Tape<B> {
             causal,
             window,
         )
+    }
+
+    fn attention_packed(
+        &mut self,
+        q: &Var,
+        k: &Var,
+        v: &Var,
+        causal: bool,
+        window: Option<usize>,
+        scale: Option<f32>,
+        cu_seqlens: Vec<u32>,
+    ) -> Result<Var, OjasError> {
+        Tape::attention_packed(self, *q, *k, *v, causal, window, scale, cu_seqlens)
+    }
+
+    fn checkpoint<F>(&mut self, body: F) -> Result<Vec<Var>, OjasError>
+    where
+        F: FnOnce(&mut Self) -> Result<Vec<Var>, OjasError>,
+    {
+        Tape::checkpoint(self, body)
     }
 
     fn conv_transpose2d(
@@ -1117,6 +1155,41 @@ impl<B: Backend> Executor for Eval<B> {
                 allow_neg_inf_bias: false,
             },
         )
+    }
+
+    fn attention_packed(
+        &mut self,
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        causal: bool,
+        window: Option<usize>,
+        scale: Option<f32>,
+        cu_seqlens: Vec<u32>,
+    ) -> Result<Tensor, OjasError> {
+        self.backend.attention_forward(
+            q,
+            k,
+            v,
+            AttentionOpts {
+                causal,
+                window,
+                bias: None,
+                mask: None,
+                key_lens: None,
+                scale,
+                radius: None,
+                cu_seqlens: Some(&cu_seqlens),
+                allow_neg_inf_bias: false,
+            },
+        )
+    }
+
+    fn checkpoint<F>(&mut self, body: F) -> Result<Vec<Tensor>, OjasError>
+    where
+        F: FnOnce(&mut Self) -> Result<Vec<Tensor>, OjasError>,
+    {
+        body(self)
     }
 
     fn conv_transpose2d(
