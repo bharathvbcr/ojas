@@ -184,6 +184,9 @@ func run(check bool) error {
 	if err := checkCrateDocs(tracked, members, sources["README.md"]); err != nil {
 		return err
 	}
+	if err := checkHandbookWorkspacePaths(docs, sources); err != nil {
+		return err
+	}
 	for _, p := range snippetFiles {
 		text, ok := sources[p]
 		if !ok {
@@ -1879,45 +1882,98 @@ func (c *capabilitiesData) orderedRequiredSiblings() []siblingCaps {
 	return req
 }
 
+func (c *capabilitiesData) backendImpl(name, key string) (backendImplCaps, error) {
+	impl, ok := c.Backends.Implementations[name]
+	if !ok {
+		return backendImplCaps{}, fmt.Errorf("cap key %q: backend %q not present in %s", key, name, capabilitiesPath)
+	}
+	return impl, nil
+}
+
 func (c *capabilitiesData) value(key string) (string, error) {
-	cpu := c.Backends.Implementations["cpu"]
-	metal := c.Backends.Implementations["metal"]
-	wgpu := c.Backends.Implementations["wgpu"]
 	switch key {
 	case "backend.total":
 		return fmt.Sprint(c.Backends.TotalMethods), nil
 	case "backend.cpu.implemented":
+		cpu, err := c.backendImpl("cpu", key)
+		if err != nil {
+			return "", err
+		}
 		return fmt.Sprint(cpu.Implemented), nil
 	case "backend.cpu.defaults":
+		cpu, err := c.backendImpl("cpu", key)
+		if err != nil {
+			return "", err
+		}
 		return fmt.Sprint(len(cpu.TraitDefaults)), nil
 	case "backend.metal.implemented":
+		metal, err := c.backendImpl("metal", key)
+		if err != nil {
+			return "", err
+		}
 		return fmt.Sprint(metal.Implemented), nil
 	case "backend.metal.defaults":
+		metal, err := c.backendImpl("metal", key)
+		if err != nil {
+			return "", err
+		}
 		return fmt.Sprint(len(metal.TraitDefaults)), nil
 	case "backend.metal.refusing_count":
+		metal, err := c.backendImpl("metal", key)
+		if err != nil {
+			return "", err
+		}
 		return fmt.Sprint(len(metal.RefusingDefaults)), nil
 	case "backend.metal.refusing_list":
+		metal, err := c.backendImpl("metal", key)
+		if err != nil {
+			return "", err
+		}
 		if len(metal.RefusingDefaults) == 0 {
 			return "none", nil
 		}
 		return strings.Join(metal.RefusingDefaults, ", "), nil
 	case "backend.metal.refusing_code_list":
+		metal, err := c.backendImpl("metal", key)
+		if err != nil {
+			return "", err
+		}
 		return formatCodeList(metal.RefusingDefaults), nil
 	case "backend.metal.defaults_list":
+		metal, err := c.backendImpl("metal", key)
+		if err != nil {
+			return "", err
+		}
 		if len(metal.TraitDefaults) == 0 {
 			return "none", nil
 		}
 		return strings.Join(metal.TraitDefaults, ", "), nil
 	case "backend.metal.defaults_code_list":
+		metal, err := c.backendImpl("metal", key)
+		if err != nil {
+			return "", err
+		}
 		return formatCodeList(metal.TraitDefaults), nil
 	case "backend.metal.relu_backward_status":
+		metal, err := c.backendImpl("metal", key)
+		if err != nil {
+			return "", err
+		}
 		if containsString(metal.RefusingDefaults, "relu_backward") {
 			return "ReLU runs forward on CPU and Metal and backward on CPU only (Metal refuses)", nil
 		}
 		return "ReLU runs forward and backward on CPU and Metal", nil
 	case "backend.wgpu.implemented":
+		wgpu, err := c.backendImpl("wgpu", key)
+		if err != nil {
+			return "", err
+		}
 		return fmt.Sprint(wgpu.Implemented), nil
 	case "backend.wgpu.defaults":
+		wgpu, err := c.backendImpl("wgpu", key)
+		if err != nil {
+			return "", err
+		}
 		return fmt.Sprint(len(wgpu.TraitDefaults)), nil
 	case "attention.metal_causal_max_head_dim":
 		return fmt.Sprint(c.Attention.MetalCausalMaxHeadDim), nil
@@ -2095,6 +2151,35 @@ func checkCrateDocs(tracked trackedSet, members []string, readmeText string) err
 	}
 	if len(errs) > 0 {
 		return fmt.Errorf("crate documentation coverage failed: %s", strings.Join(errs, "; "))
+	}
+	return nil
+}
+
+// checkHandbookWorkspacePaths fails closed if any handbook page under
+// docs/handbook/ cites the removed in-tree extensions/tessl path.
+func checkHandbookWorkspacePaths(docs []*doc, sources map[string]string) error {
+	var hits []string
+	for _, d := range docs {
+		if !strings.HasPrefix(d.Src, "docs/handbook/") {
+			continue
+		}
+		text, ok := sources[d.Src]
+		if !ok {
+			raw, err := os.ReadFile(d.Src)
+			if err != nil {
+				return err
+			}
+			text = string(raw)
+		}
+		for i, line := range strings.Split(text, "\n") {
+			if strings.Contains(line, "extensions/tessl") {
+				hits = append(hits, fmt.Sprintf("%s:%d", d.Src, i+1))
+			}
+		}
+	}
+	if len(hits) > 0 {
+		sort.Strings(hits)
+		return fmt.Errorf("stale in-tree extensions/tessl path in handbook (%s); tessl and ojas-metal live in github.com/bharathvbcr/tessl", strings.Join(hits, ", "))
 	}
 	return nil
 }

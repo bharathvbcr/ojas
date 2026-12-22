@@ -1009,6 +1009,37 @@ func TestCapabilitiesValidatesEveryPresentBackend(t *testing.T) {
 	if got, err := caps.value("backend.cpu.implemented"); err != nil || got != "110" {
 		t.Fatalf("backend.cpu.implemented = %q, %v; want 110", got, err)
 	}
+	metalKeys := []string{
+		"backend.metal.implemented",
+		"backend.metal.defaults",
+		"backend.metal.refusing_count",
+		"backend.metal.refusing_list",
+		"backend.metal.refusing_code_list",
+		"backend.metal.defaults_list",
+		"backend.metal.defaults_code_list",
+		"backend.metal.relu_backward_status",
+	}
+	for _, key := range metalKeys {
+		t.Run("absent metal value "+key, func(t *testing.T) {
+			if got, err := caps.value(key); err == nil {
+				t.Errorf("caps.value(%q) = %q, nil; want error when metal is absent", key, got)
+			} else if !strings.Contains(err.Error(), `backend "metal"`) || !strings.Contains(err.Error(), key) {
+				t.Errorf("caps.value(%q) err = %v; want error naming key and missing backend", key, err)
+			}
+			span := "<!--cap:" + key + "-->0<!--/cap-->"
+			if _, _, err := applyCapsWith(span, caps, func(v string) string { return v }); err == nil {
+				t.Errorf("applyCapsWith(%q) succeeded with metal absent; want error", span)
+			}
+		})
+	}
+	// Defense in depth: even if a capabilitiesData struct lacks cpu or wgpu,
+	// value() must fail closed rather than rendering zero values.
+	emptyCaps := &capabilitiesData{}
+	for _, key := range []string{"backend.cpu.implemented", "backend.cpu.defaults", "backend.wgpu.implemented", "backend.wgpu.defaults"} {
+		if got, err := emptyCaps.value(key); err == nil {
+			t.Errorf("emptyCaps.value(%q) = %q, nil; want error", key, got)
+		}
+	}
 
 	for _, req := range []string{"cpu", "wgpu"} {
 		t.Run("missing "+req, func(t *testing.T) {
@@ -2237,5 +2268,19 @@ func TestMetalReluBackwardCapKey(t *testing.T) {
 	}
 	if !strings.Contains(gotRefusing, "Metal refuses") {
 		t.Fatalf("expected Metal relu_backward refusing status, got %q", gotRefusing)
+	}
+}
+
+func TestHandbookRejectsStaleExtensionsTessl(t *testing.T) {
+	files := baseFiles()
+	files["docs/handbook/getting-started.md"] = "# Getting started\n\n`extensions/tessl` is a root workspace member.\n"
+	scratchRepo(t, files)
+
+	err := run(true)
+	if err == nil {
+		t.Fatal("expected sitegen -check to fail on stale extensions/tessl path in docs/handbook/")
+	}
+	if !strings.Contains(err.Error(), "extensions/tessl") || !strings.Contains(err.Error(), "docs/handbook/getting-started.md:3") {
+		t.Fatalf("unexpected error: %v", err)
 	}
 }
