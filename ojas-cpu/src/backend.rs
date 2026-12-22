@@ -711,6 +711,10 @@ impl BackendCore for CpuBackend {
         }
         Ok(out)
     }
+
+    fn to_fp8_e4m3_scaled(&self, _key: &str, tensor: &Tensor) -> Result<Tensor, OjasError> {
+        self.to_fp8_e4m3(tensor)
+    }
 }
 
 impl BackendFloat for CpuBackend {

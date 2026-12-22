@@ -496,6 +496,7 @@ fn invoke_op<B: Backend + ?Sized>(
         "cast_fp8_e5m2" => b.cast_fp8_e5m2(dev_t).map(|_| ()),
         "to_fp8_e4m3" => b.to_fp8_e4m3(dev_t).map(|_| ()),
         "to_fp8_e5m2" => b.to_fp8_e5m2(dev_t).map(|_| ()),
+        "to_fp8_e4m3_scaled" => b.to_fp8_e4m3_scaled("k", dev_t).map(|_| ()),
         "adam_step_batch" => {
             let mut entries = [ojas_core::AdamBatchEntry {
                 param: &mut m,
