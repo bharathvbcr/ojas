@@ -489,7 +489,7 @@ fn row_maxes(
     maxes: &mut [f32],
 ) -> Result<(), OjasError> {
     let r = maxes.len();
-    scoped::chunks_into(exec, maxes, r, 1, min_rows(width), |rows, part| {
+    scoped::reduce_into(exec, maxes, r, 1, min_rows(width), |rows, part| {
         let tile = &logits[rows.start * width..rows.end * width];
         for (max, row) in part.iter_mut().zip(tile.chunks_exact(width)) {
             for &value in row {
@@ -518,7 +518,7 @@ fn exp_sums(
 ) -> Result<(), OjasError> {
     let (r, width) = (sums.len(), range.len());
     let outs = [sums, picked];
-    scoped::chunks_into_n(
+    scoped::reduce_into_n(
         exec,
         outs,
         r,
@@ -570,7 +570,7 @@ fn exp_others(
     others: &mut [f32],
 ) -> Result<(), OjasError> {
     let (r, width) = (others.len(), range.len());
-    scoped::chunks_into(exec, others, r, 1, min_rows(width), |part, sums| {
+    scoped::reduce_into(exec, others, r, 1, min_rows(width), |part, sums| {
         for (local, i) in part.enumerate() {
             if !flags[i] {
                 continue;

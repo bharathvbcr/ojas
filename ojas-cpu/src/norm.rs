@@ -113,7 +113,7 @@ pub(crate) fn rms_backward(
     };
     let rstd = parts.concat();
     let min_cols = (ROW_MIN_ELEMS / rows).max(1);
-    scoped::chunks_into(exec, grad_w, dim, 1, min_cols, |cols, acc| {
+    scoped::reduce_into(exec, grad_w, dim, 1, min_cols, |cols, acc| {
         for (row, &r) in rstd.iter().enumerate() {
             let src = &x[row * dim + cols.start..row * dim + cols.end];
             let gy = &grad_y[row * dim + cols.start..row * dim + cols.end];

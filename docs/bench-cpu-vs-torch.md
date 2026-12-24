@@ -380,6 +380,8 @@ Mitigation A, adopted. `chunks_into_n` keeps the same piece ranges and runs them
 
 Mitigation B, rejected. A trivial `std::thread::scope` with the production 8 MiB stack, min of 50 after 5 warmups, was 28.7 µs for one extra thread and 55.5 µs for five (medians 39.2 and 75.9) on the unmodified run. The alternated rerun was 18.2 against 50.0 µs at best. One scope around a whole optimizer or clip step would have to wrap the parameter loop in `trainer.rs` / `optim.rs`, which this change does not touch, and the earlier note that it does not help forwards still stands.
 
+Mitigation A, narrowed to elementwise passes (2026-12-24). The 2 MiB cut sizes a pass by its output, so it also kept on the calling thread every reduction whose small output sums a large input: fused cross-entropy row maxima and exponential sums, the one-row GEMV, the norm and conv weight gradients and the GDN log-decay sums. Those now call `scoped::reduce_into` / `reduce_into_n`, which cut the same pieces and size them from the input each output reads. The one-row GEMV stays serial below `TASK_MACS` multiply-adds. Linux x86_64, 4 cores, three interleaved rounds against `main` at load 0.0–1.3 (`bench/results/2026-12-24-cpu-linux-reduction-split/`), 4 threads after/base by best minimum: GDN log-decay backward 0.46, decode up and down linears forward 0.47–0.48, gated RMSNorm backward 0.61–0.65, RMSNorm backward 0.68 (8192×2048) and 0.79 (65536×128), whole-vocabulary fused cross-entropy forward 0.88, conv1d backward 0.88–0.89. Controls (mul, add, every 1-thread row) were 0.93–1.04. Bits match (88 files).
+
 ---
 
 ## Nanolab Block and Per-Op Benchmark (2026-10-01)

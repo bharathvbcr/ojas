@@ -525,7 +525,7 @@ pub(crate) fn layer_norm_backward(
     )?;
     let stats = parts.concat();
     let min_cols = (ROW_MIN_ELEMS / rows).max(1);
-    scoped::chunks_into_n(
+    scoped::reduce_into_n(
         exec,
         [grad_w, grad_b],
         dim,
@@ -656,7 +656,7 @@ pub(crate) fn channel_layer_norm_backward(
     )?;
     let stats = parts.concat();
     let min_cols = (ROW_MIN_ELEMS / positions).max(1);
-    scoped::chunks_into_n(
+    scoped::reduce_into_n(
         exec,
         [grad_w, grad_b],
         channels,
@@ -784,7 +784,7 @@ pub(crate) fn group_norm_backward(
     )?;
     let stats = parts.concat();
     let min_cols = (ROW_MIN_ELEMS / product(op, &[batch, spatial])?).max(1);
-    scoped::chunks_into_n(
+    scoped::reduce_into_n(
         exec,
         [grad_w, grad_b],
         channels,
