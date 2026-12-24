@@ -382,6 +382,14 @@ Mitigation B, rejected. A trivial `std::thread::scope` with the production 8 MiB
 
 Mitigation A, narrowed to elementwise passes (2026-12-24). The 2 MiB cut sizes a pass by its output, so it also kept on the calling thread every reduction whose small output sums a large input: fused cross-entropy row maxima and exponential sums, the one-row GEMV, the norm and conv weight gradients and the GDN log-decay sums. Those now call `scoped::reduce_into` / `reduce_into_n`, which cut the same pieces and size them from the input each output reads. The one-row GEMV stays serial below `TASK_MACS` multiply-adds. Linux x86_64, 4 cores, three interleaved rounds against `main` at load 0.0–1.3 (`bench/results/2026-12-24-cpu-linux-reduction-split/`), 4 threads after/base by best minimum: GDN log-decay backward 0.46, decode up and down linears forward 0.47–0.48, gated RMSNorm backward 0.61–0.65, RMSNorm backward 0.68 (8192×2048) and 0.79 (65536×128), whole-vocabulary fused cross-entropy forward 0.88, conv1d backward 0.88–0.89. Controls (mul, add, every 1-thread row) were 0.93–1.04. Bits match (88 files).
 
+Fused cross-entropy strips (2026-12-24). Under a chunk narrower than the vocabulary, every logit tile used to be computed three times: once for the row maxima, once for the exponential sums, and once for the gradient. `fused_ce.rs` now walks the rows in strips of `chunk.rows * chunk.cols / V` rows instead. A strip keeps all of its column tiles across the passes, under the same one-tile charge. Strips are taken only for an `F32` weight, only where the row split moves no bit (Exact, or portable Fast with every product a whole call), and only when a strip has at least 80 rows. Below that, the extra passes over `W` cost more than the two saved products: strips of 20 rows were 1.89 slower in forward. Linux x86_64, 4 cores, three interleaved rounds against the reduction split at load 1.7–2.5 (`bench/results/2026-12-24-cpu-linux-ce-strips/`), after/base by best minimum:
+
+- the trainer's default 1024×8192 chunk over 1024 rows: forward 0.80 at 1 thread and 0.65 at 4; backward 0.81 and 0.67;
+- 768-row chunks: 0.87–0.88 at 1 thread;
+- 512-row chunks (83-row strips): 1.01–1.03 at 1 thread.
+
+Unchanged rows read 0.83–1.07 at 4 threads, which is this run's noise. Bits match (62 files).
+
 ---
 
 ## Nanolab Block and Per-Op Benchmark (2026-10-01)

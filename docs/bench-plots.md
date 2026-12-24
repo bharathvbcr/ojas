@@ -772,6 +772,14 @@ No chart: the folder holds only scripts, logs or text that is not a measurement 
 
 No chart: the folder holds only scripts, logs or text that is not a measurement table.
 
+## 2026-12-24-cpu-linux-bpe-ascii-class
+
+No chart: the folder holds only scripts, logs or text that is not a measurement table.
+
+## 2026-12-24-cpu-linux-ce-strips
+
+No chart: the folder holds only scripts, logs or text that is not a measurement table.
+
 ## 2026-12-24-cpu-linux-reduction-split
 
 No chart: the folder holds only scripts, logs or text that is not a measurement table.
