@@ -787,9 +787,11 @@ fn next_piece_end(text: &str, i: usize) -> Option<usize> {
     const CONTRACTIONS: [&str; 7] = ["'s", "'t", "'re", "'ve", "'m", "'ll", "'d"];
     let rest = &text[i..];
     let ch = rest.chars().next()?;
-    for c in CONTRACTIONS {
-        if rest.starts_with(c) {
-            return Some(i + c.len());
+    if ch == '\'' {
+        for c in CONTRACTIONS {
+            if rest.starts_with(c) {
+                return Some(i + c.len());
+            }
         }
     }
     let end = opt_space_class(text, i, is_letter)

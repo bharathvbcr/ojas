@@ -2480,15 +2480,48 @@ const MARK: &[(u32, u32)] = &[
 ];
 
 pub(crate) fn is_letter(c: char) -> bool {
-    in_ranges(LETTER, c)
+    in_class(LETTER, LETTER_ASCII, c)
 }
 
 pub(crate) fn is_number(c: char) -> bool {
-    in_ranges(NUMBER, c)
+    in_class(NUMBER, NUMBER_ASCII, c)
 }
 
 pub(crate) fn is_space(c: char) -> bool {
-    in_ranges(SPACE, c)
+    in_class(SPACE, SPACE_ASCII, c)
+}
+
+/// Bit `u` set for every ASCII codepoint `u` inside one of `ranges`: the same
+/// ranges as the binary search, read once at compile time.
+const fn ascii_mask(ranges: &[(u32, u32)]) -> u128 {
+    let mut mask = 0u128;
+    let mut r = 0;
+    while r < ranges.len() {
+        let (lo, hi) = ranges[r];
+        let mut u = lo;
+        while u <= hi && u < 128 {
+            mask |= 1u128 << u;
+            u += 1;
+        }
+        r += 1;
+    }
+    mask
+}
+
+const LETTER_ASCII: u128 = ascii_mask(LETTER);
+const NUMBER_ASCII: u128 = ascii_mask(NUMBER);
+const SPACE_ASCII: u128 = ascii_mask(SPACE);
+
+/// `in_ranges(ranges, c)`, answered from `ascii` (built by [`ascii_mask`] from
+/// the same ranges) below U+0080, where most text lives.
+#[inline]
+fn in_class(ranges: &[(u32, u32)], ascii: u128, c: char) -> bool {
+    let u = u32::from(c);
+    if u < 128 {
+        (ascii >> u) & 1 == 1
+    } else {
+        in_ranges(ranges, c)
+    }
 }
 
 fn in_ranges(ranges: &[(u32, u32)], c: char) -> bool {
@@ -2514,4 +2547,23 @@ pub(crate) fn is_o200k_upper(c: char) -> bool {
 /// `[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]` for the `o200k_base` pre-tokenizer.
 pub(crate) fn is_o200k_lower(c: char) -> bool {
     (is_letter(c) && !in_ranges(UPPER_TITLE, c)) || in_ranges(MARK, c)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The ASCII masks answer exactly what the range search answers, for
+    /// every codepoint below U+0080 (and the search still answers above it).
+    #[test]
+    fn ascii_masks_match_the_range_search() {
+        for u in 0u32..0x110000 {
+            let Some(c) = char::from_u32(u) else { continue };
+            assert_eq!(is_letter(c), in_ranges(LETTER, c), "letter {u:#x}");
+            assert_eq!(is_number(c), in_ranges(NUMBER, c), "number {u:#x}");
+            assert_eq!(is_space(c), in_ranges(SPACE, c), "space {u:#x}");
+        }
+        assert!(is_letter('a') && is_number('7') && is_space(' '));
+        assert!(!is_letter('_') && !is_number('a') && !is_space('x'));
+    }
 }
