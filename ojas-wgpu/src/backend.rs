@@ -5952,6 +5952,14 @@ impl BackendModule for WgpuBackend {
         job.commit()
     }
 
+    /// Write `src` `[N, Hkv, D]` into the pool slots `slot_mapping` names; the
+    /// last token wins a repeated slot, as on the CPU. The slot map is range
+    /// checked and deduplicated on its upload's host copy before anything is
+    /// recorded, so a bad slot is `OutOfRange` from this call even when `src`
+    /// is also non-finite (the CPU, which can scan `src` first, reports
+    /// `NonFinite` there). `src` is scanned on the device into a per-call fault
+    /// word that gates the write, so the pool is unchanged on every error, and
+    /// a non-finite source surfaces as `NonFinite` at the next sync point.
     fn paged_kv_write(
         &self,
         cache_pool: &mut Tensor,

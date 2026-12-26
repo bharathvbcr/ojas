@@ -954,3 +954,189 @@ fn paged_kv_attention_bounds_refuse_before_dispatch_and_nonfinite_q_faults() {
         "expected NonFinite for a non-finite q, got {err:?}"
     );
 }
+
+#[test]
+fn paged_kv_write_duplicate_slots_bounds_and_finiteness_atomicity() {
+    let g = gpu();
+    let c = cpu();
+    let hb = host_budget();
+
+    let num_blocks = 2usize;
+    let block_size = 4usize;
+    let n_kv_head = 2usize;
+    let head_dim = 8usize;
+
+    let h_src = host(401, &[4, n_kv_head, head_dim]);
+    let h_dup_slots = Tensor::from_u32(&[3, 1, 3, 1], &[4], hb).unwrap();
+    let h_oob_slots = Tensor::from_u32(&[0, 8, 2, 3], &[4], hb).unwrap();
+    let h_ok_slots = Tensor::from_u32(&[0, 2, 4, 6], &[4], hb).unwrap();
+
+    let mut bad_vals = h_src.to_f32_vec().unwrap();
+    bad_vals[2 * n_kv_head * head_dim + 1] = f32::NAN;
+    let h_bad_src = Tensor::from_f32(&bad_vals, &[4, n_kv_head, head_dim], hb).unwrap();
+
+    for page_dtype in [KvPageDType::F32, KvPageDType::Bf16, KvPageDType::Q8] {
+        let mut c_pool = KvBlockPool::new(
+            &c, 1, num_blocks, block_size, n_kv_head, head_dim, page_dtype,
+        )
+        .unwrap();
+        let mut g_pool = KvBlockPool::new(
+            g, 1, num_blocks, block_size, n_kv_head, head_dim, page_dtype,
+        )
+        .unwrap();
+
+        // Duplicate slots must resolve deterministically (last token wins) matching CPU.
+        {
+            let (ck, _) = c_pool.layer_mut(0).unwrap();
+            c.paged_kv_write(ck, &h_src, &h_dup_slots, block_size, page_dtype)
+                .unwrap();
+        }
+        {
+            let (gk, _) = g_pool.layer_mut(0).unwrap();
+            g.paged_kv_write(gk, &up(&h_src), &up(&h_dup_slots), block_size, page_dtype)
+                .unwrap();
+        }
+        let c_bits = pool_bits(c_pool.layer(0).unwrap().0, page_dtype);
+        let g_host_before = g.download(g_pool.layer(0).unwrap().0).unwrap();
+        let g_bits_before = pool_bits(&g_host_before, page_dtype);
+        assert_eq!(
+            g_bits_before, c_bits,
+            "duplicate-slot paged_kv_write({page_dtype:?}) diverged from CPU"
+        );
+
+        // Out-of-range slot must return OutOfRange and leave cache_pool untouched.
+        {
+            let (gk, _) = g_pool.layer_mut(0).unwrap();
+            let err = g
+                .paged_kv_write(gk, &up(&h_src), &up(&h_oob_slots), block_size, page_dtype)
+                .unwrap_err();
+            assert!(
+                matches!(err, OjasError::OutOfRange { .. }),
+                "{page_dtype:?}: expected OutOfRange, got {err:?}"
+            );
+        }
+        let g_host_after_oob = g.download(g_pool.layer(0).unwrap().0).unwrap();
+        assert_eq!(
+            pool_bits(&g_host_after_oob, page_dtype),
+            g_bits_before,
+            "{page_dtype:?}: cache_pool mutated on OutOfRange"
+        );
+
+        // Non-finite input must report NonFinite and leave cache_pool untouched.
+        {
+            let (gk, _) = g_pool.layer_mut(0).unwrap();
+            let res = g.paged_kv_write(
+                gk,
+                &up(&h_bad_src),
+                &up(&h_ok_slots),
+                block_size,
+                page_dtype,
+            );
+            let err = match res {
+                Err(e) => e,
+                Ok(()) => g.sync().unwrap_err(),
+            };
+            assert!(
+                matches!(err, OjasError::NonFinite { .. }),
+                "{page_dtype:?}: expected NonFinite, got {err:?}"
+            );
+        }
+        let g_host_after_nan = g.download(g_pool.layer(0).unwrap().0).unwrap();
+        assert_eq!(
+            pool_bits(&g_host_after_nan, page_dtype),
+            g_bits_before,
+            "{page_dtype:?}: cache_pool mutated on NonFinite"
+        );
+    }
+
+    // Q8 all-zero head must encode scale as 0.0f matching CPU.
+    let mut g_pool = KvBlockPool::new(
+        g,
+        1,
+        num_blocks,
+        block_size,
+        n_kv_head,
+        head_dim,
+        KvPageDType::Q8,
+    )
+    .unwrap();
+    let h_zeros = Tensor::from_f32(
+        &vec![0.0f32; n_kv_head * head_dim],
+        &[1, n_kv_head, head_dim],
+        hb,
+    )
+    .unwrap();
+    let h_slot0 = Tensor::from_u32(&[0], &[1], hb).unwrap();
+    {
+        let (gk, _) = g_pool.layer_mut(0).unwrap();
+        g.paged_kv_write(
+            gk,
+            &up(&h_zeros),
+            &up(&h_slot0),
+            block_size,
+            KvPageDType::Q8,
+        )
+        .unwrap();
+    }
+    let g_zero_host = g.download(g_pool.layer(0).unwrap().0).unwrap();
+    let words = g_zero_host.u32_slice().unwrap();
+    let q8_w = ojas_core::q8_words_per_head(head_dim);
+    assert_eq!(words[0], 0.0f32.to_bits());
+    assert_eq!(words[q8_w], 0.0f32.to_bits());
+}
+
+#[test]
+fn paged_kv_attention_forward_reports_out_of_range() {
+    let g = gpu();
+    let hb = host_budget();
+
+    let n_head = 4usize;
+    let n_kv_head = 2usize;
+    let head_dim = 8usize;
+    let block_size = 4usize;
+    let num_blocks = 2usize;
+    let tq = 2usize;
+
+    let g_pool = KvBlockPool::new(
+        g,
+        1,
+        num_blocks,
+        block_size,
+        n_kv_head,
+        head_dim,
+        KvPageDType::F32,
+    )
+    .unwrap();
+    let (gk, gv) = g_pool.layer(0).unwrap();
+    let dq = up(&host(501, &[1, tq, n_head, head_dim]));
+
+    let check_oor = |label: &str, bt: &[u32], sl: &[u32]| {
+        let d_bt = up(&Tensor::from_u32(bt, &[1, bt.len()], hb).unwrap());
+        let d_sl = up(&Tensor::from_u32(sl, &[1], hb).unwrap());
+        let res = g.paged_kv_attention_forward(
+            &dq,
+            gk,
+            gv,
+            &d_bt,
+            &d_sl,
+            block_size,
+            KvPageDType::F32,
+            None,
+        );
+        let err = match res {
+            Err(e) => e,
+            Ok(out) => g.download(&out).unwrap_err(),
+        };
+        assert!(
+            matches!(err, OjasError::OutOfRange { .. }),
+            "{label}: expected OutOfRange, got {err:?}"
+        );
+    };
+
+    // sl < tq (1 < 2)
+    check_oor("sl < tq", &[0, 1], &[1]);
+    // lb >= max_blocks (sl = 9 needs 3 blocks > max_blocks 2)
+    check_oor("lb >= max_blocks", &[0, 1], &[9]);
+    // phys >= num_blocks (block 2 >= num_blocks 2)
+    check_oor("phys >= num_blocks", &[0, 2], &[5]);
+}

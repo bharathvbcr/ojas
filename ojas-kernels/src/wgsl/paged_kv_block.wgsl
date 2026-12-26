@@ -29,8 +29,8 @@ fn paged_kv_write_f32(
     let idx = flat_group(wg, nwg) * 256u + lid;
     let total = pw(0u);
     if (idx >= total) { return; }
-    if ((pkv_idx1[0] | pkv_idx1[1] | pkv_idx1[2] | pkv_idx1[3]
-         | pkv_idx1[4] | pkv_idx1[5] | pkv_idx1[6] | pkv_idx1[7]) != 0u) {
+    // All seven mask words: the op's bit is in word `index >> 5`.
+    if ((pkv_idx1[0] | pkv_idx1[1] | pkv_idx1[2] | pkv_idx1[3] | pkv_idx1[4] | pkv_idx1[5] | pkv_idx1[6]) != 0u) {
         if (idx == 0u) { raise(); }
         return;
     }
@@ -58,8 +58,7 @@ fn paged_kv_write_bf16(
     let idx = flat_group(wg, nwg) * 256u + lid;
     let total_pairs = pw(0u);
     if (idx >= total_pairs) { return; }
-    if ((pkv_idx1[0] | pkv_idx1[1] | pkv_idx1[2] | pkv_idx1[3]
-         | pkv_idx1[4] | pkv_idx1[5] | pkv_idx1[6] | pkv_idx1[7]) != 0u) {
+    if ((pkv_idx1[0] | pkv_idx1[1] | pkv_idx1[2] | pkv_idx1[3] | pkv_idx1[4] | pkv_idx1[5] | pkv_idx1[6]) != 0u) {
         if (idx == 0u) { raise(); }
         return;
     }
@@ -93,8 +92,7 @@ fn paged_kv_write_q8(
     let idx = flat_group(wg, nwg) * 256u + lid;
     let total = pw(0u);
     if (idx >= total) { return; }
-    if ((pkv_idx1[0] | pkv_idx1[1] | pkv_idx1[2] | pkv_idx1[3]
-         | pkv_idx1[4] | pkv_idx1[5] | pkv_idx1[6] | pkv_idx1[7]) != 0u) {
+    if ((pkv_idx1[0] | pkv_idx1[1] | pkv_idx1[2] | pkv_idx1[3] | pkv_idx1[4] | pkv_idx1[5] | pkv_idx1[6]) != 0u) {
         if (idx == 0u) { raise(); }
         return;
     }
