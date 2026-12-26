@@ -126,6 +126,16 @@ impl Linear {
         })
     }
 
+    /// Construct a `Linear` layer directly from already-registered parameters
+    /// (used by checkpoint loaders to avoid allocating throwaway weights).
+    pub(crate) fn from_params(weight: Parameter, bias: Option<Parameter>) -> Self {
+        Self {
+            weight,
+            bias,
+            lora: None,
+        }
+    }
+
     /// Borrow the attached [`LoraAdapter`], if any.
     pub fn lora(&self) -> Option<&LoraAdapter> {
         self.lora.as_ref()
@@ -194,26 +204,62 @@ impl Linear {
     }
 }
 
-impl Module for Linear {
-    fn forward<E: Executor>(&self, exec: &mut E, input: E::Value) -> Result<E::Value, OjasError> {
-        let w = exec.param(&self.weight)?;
-        let base = if let Some(ref b) = self.bias {
-            let bv = exec.param(b)?;
-            exec.linear_bias(&input, &w, &bv)?
-        } else {
-            exec.linear(&input, &w)?
+/// Pre-bound graph values for a [`Linear`] layer so it can execute inside
+/// [`Executor::checkpoint`] without recording new tape leaves.
+pub(crate) struct BoundLinear<V> {
+    weight: V,
+    bias: Option<V>,
+    lora: Option<(V, V, f32)>,
+}
+
+impl Linear {
+    /// Bind this layer's parameters (weight, optional bias, and active LoRA
+    /// matrices) onto `exec` before entering a checkpointed segment.
+    pub(crate) fn bind<E: Executor>(
+        &self,
+        exec: &mut E,
+    ) -> Result<BoundLinear<E::Value>, OjasError> {
+        let weight = exec.param(&self.weight)?;
+        let bias = match &self.bias {
+            Some(b) => Some(exec.param(b)?),
+            None => None,
         };
-        if let Some(ref lora) = self.lora {
-            if lora.is_enabled() {
-                let a = exec.param(&lora.a)?;
-                let b = exec.param(&lora.b)?;
-                let h = exec.linear(&input, &a)?;
-                let delta = exec.linear(&h, &b)?;
-                let scaled = exec.scale(&delta, lora.scale)?;
-                return exec.add(&base, &scaled);
+        let lora = match &self.lora {
+            Some(l) if l.is_enabled() => {
+                let a = exec.param(&l.a)?;
+                let b = exec.param(&l.b)?;
+                Some((a, b, l.scale))
             }
+            _ => None,
+        };
+        Ok(BoundLinear { weight, bias, lora })
+    }
+
+    /// Run this layer using pre-bound parameter values from [`Self::bind`].
+    pub(crate) fn forward_bound<E: Executor>(
+        exec: &mut E,
+        bound: &BoundLinear<E::Value>,
+        input: E::Value,
+    ) -> Result<E::Value, OjasError> {
+        let base = if let Some(ref bv) = bound.bias {
+            exec.linear_bias(&input, &bound.weight, bv)?
+        } else {
+            exec.linear(&input, &bound.weight)?
+        };
+        if let Some((ref a, ref b, scale)) = bound.lora {
+            let h = exec.linear(&input, a)?;
+            let delta = exec.linear(&h, b)?;
+            let scaled = exec.scale(&delta, scale)?;
+            return exec.add(&base, &scaled);
         }
         Ok(base)
+    }
+}
+
+impl Module for Linear {
+    fn forward<E: Executor>(&self, exec: &mut E, input: E::Value) -> Result<E::Value, OjasError> {
+        let bound = self.bind(exec)?;
+        Self::forward_bound(exec, &bound, input)
     }
 }
 
@@ -331,10 +377,28 @@ impl RmsNorm {
     }
 }
 
+impl RmsNorm {
+    /// Bind this normalization layer's weight onto `exec` before entering a
+    /// checkpointed segment.
+    pub(crate) fn bind<E: Executor>(&self, exec: &mut E) -> Result<E::Value, OjasError> {
+        exec.param(&self.weight)
+    }
+
+    /// Run this normalization layer using a pre-bound weight from [`Self::bind`].
+    pub(crate) fn forward_bound<E: Executor>(
+        &self,
+        exec: &mut E,
+        weight: &E::Value,
+        input: E::Value,
+    ) -> Result<E::Value, OjasError> {
+        exec.rms_norm(&input, weight, self.eps)
+    }
+}
+
 impl Module for RmsNorm {
     fn forward<E: Executor>(&self, exec: &mut E, input: E::Value) -> Result<E::Value, OjasError> {
-        let w = exec.param(&self.weight)?;
-        exec.rms_norm(&input, &w, self.eps)
+        let w = self.bind(exec)?;
+        self.forward_bound(exec, &w, input)
     }
 }
 

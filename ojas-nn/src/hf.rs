@@ -10,14 +10,18 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use ojas_core::{Backend, Budget, DType, OjasError, RopeScaling, Tensor};
+use ojas_core::{f32_to_bf16, Backend, Budget, DType, OjasError, RopeScaling, Tensor};
 use ojas_io::{
     parse_json_with, read_regular_text, CheckpointView, JsonLimits, JsonValue, StDtype,
     TensorSource,
 };
 
+use crate::layers::{Embedding, Linear, RmsNorm};
 use crate::param::ParamStore;
-use crate::transformer::{DenseArchitecture, DenseCausalLm, DenseCausalLmConfig};
+use crate::transformer::{
+    DenseArchitecture, DenseCausalLm, DenseCausalLmConfig, GroupedQueryAttention, RotaryEmbedding,
+    SwiGluMlp, TransformerBlock,
+};
 
 /// Maximum `config.json` size accepted by [`DenseCausalLmConfig::from_hf_config_file`].
 const MAX_CONFIG_BYTES: usize = 16 * 1024 * 1024;
@@ -282,11 +286,203 @@ impl DenseCausalLm {
         backend: &B,
         budget: &Budget,
     ) -> Result<(Self, ParamStore), OjasError> {
+        Self::from_hf_dir_with_dtype(dir, backend, budget, DType::F32)
+    }
+
+    /// Load a [`DenseCausalLm`] and its [`ParamStore`] from a Hugging Face
+    /// model directory, storing 2D linear/embedding/head weights in
+    /// `weight_dtype` (`DType::F32` or `DType::Bf16`) while keeping 1D norms
+    /// and biases in `DType::F32`.
+    pub fn from_hf_dir_with_dtype<B: Backend>(
+        dir: &Path,
+        backend: &B,
+        budget: &Budget,
+        weight_dtype: DType,
+    ) -> Result<(Self, ParamStore), OjasError> {
         let config = DenseCausalLmConfig::from_hf_config_file(&dir.join("config.json"))?;
+        Self::from_hf_path_with_dtype(config, dir, backend, budget, weight_dtype)
+    }
+
+    /// Load a [`DenseCausalLm`] and its [`ParamStore`] directly from a verified
+    /// Hugging Face `config` and SafeTensors `path` (file, index, or directory),
+    /// storing 2D weights in `weight_dtype` (`DType::F32` or `DType::Bf16`) and
+    /// 1D norms/biases in `DType::F32`.
+    ///
+    /// Unlike calling [`Self::new`] followed by [`Self::load_hf_weights`], this
+    /// streams each tensor directly from disk into `backend` (charging temporary
+    /// host buffers to `host_budget`) without first allocating throwaway FP32
+    /// base weights.
+    pub fn from_hf_path_with_dtype<B: Backend>(
+        config: DenseCausalLmConfig,
+        path: &Path,
+        backend: &B,
+        host_budget: &Budget,
+        weight_dtype: DType,
+    ) -> Result<(Self, ParamStore), OjasError> {
+        const OP: &str = "DenseCausalLm::from_hf_path_with_dtype";
+        config.validate()?;
+        validate_target_weight_dtype(OP, weight_dtype)?;
+        let view = CheckpointView::open(path).map_err(|e| OjasError::Io {
+            op: OP,
+            detail: format!("{}: {e}", path.display()),
+        })?;
+
+        let expected = expected_param_specs(&config);
+        validate_checkpoint_manifest(OP, path, &view, &expected, config.tie_word_embeddings)?;
+
+        let rope = RotaryEmbedding::new_with_scaling(
+            config.head_dim,
+            config.max_position_embeddings,
+            config.rope_theta,
+            config.rope_scaling,
+            host_budget,
+        )?;
         let mut store = ParamStore::new();
-        let model = Self::new(config, 0, budget, &mut store)?;
-        model.load_hf_weights(&store, dir, backend, budget)?;
-        Ok((model, store))
+        let mut load = |name: &str,
+                        shape: &[usize]|
+         -> Result<crate::param::Parameter, OjasError> {
+            let target_dtype = if shape.len() == 2 {
+                weight_dtype
+            } else {
+                DType::F32
+            };
+            let tensor =
+                read_checkpoint_tensor(backend, &view, name, shape, host_budget, target_dtype, OP)?;
+            store.register(name.to_owned(), tensor)
+        };
+
+        let embed_w = load(
+            "model.embed_tokens.weight",
+            &[config.vocab_size, config.hidden_size],
+        )?;
+        let embed_tokens = Embedding { weight: embed_w };
+
+        let q_dim = config.num_attention_heads * config.head_dim;
+        let kv_dim = config.num_key_value_heads * config.head_dim;
+        let mut layers = Vec::with_capacity(config.num_hidden_layers);
+        for i in 0..config.num_hidden_layers {
+            let prefix = format!("model.layers.{i}");
+            let input_layernorm = RmsNorm {
+                weight: load(
+                    &format!("{prefix}.input_layernorm.weight"),
+                    &[config.hidden_size],
+                )?,
+                eps: config.rms_norm_eps,
+            };
+            let attn = format!("{prefix}.self_attn");
+            let q_proj = load_linear(
+                &mut load,
+                &format!("{attn}.q_proj"),
+                config.hidden_size,
+                q_dim,
+                config.attention_bias,
+            )?;
+            let k_proj = load_linear(
+                &mut load,
+                &format!("{attn}.k_proj"),
+                config.hidden_size,
+                kv_dim,
+                config.attention_bias,
+            )?;
+            let v_proj = load_linear(
+                &mut load,
+                &format!("{attn}.v_proj"),
+                config.hidden_size,
+                kv_dim,
+                config.attention_bias,
+            )?;
+            let o_proj = load_linear(
+                &mut load,
+                &format!("{attn}.o_proj"),
+                q_dim,
+                config.hidden_size,
+                config.attention_output_bias,
+            )?;
+            let (q_norm, k_norm) = if config.qk_norm {
+                (
+                    Some(RmsNorm {
+                        weight: load(&format!("{attn}.q_norm.weight"), &[config.head_dim])?,
+                        eps: config.rms_norm_eps,
+                    }),
+                    Some(RmsNorm {
+                        weight: load(&format!("{attn}.k_norm.weight"), &[config.head_dim])?,
+                        eps: config.rms_norm_eps,
+                    }),
+                )
+            } else {
+                (None, None)
+            };
+            let self_attn = GroupedQueryAttention::from_parts(
+                q_proj,
+                k_proj,
+                v_proj,
+                o_proj,
+                q_norm,
+                k_norm,
+                rope.clone(),
+                config.sliding_window,
+                config.hidden_size,
+                config.num_attention_heads,
+                config.num_key_value_heads,
+                config.head_dim,
+            );
+            let post_attention_layernorm = RmsNorm {
+                weight: load(
+                    &format!("{prefix}.post_attention_layernorm.weight"),
+                    &[config.hidden_size],
+                )?,
+                eps: config.rms_norm_eps,
+            };
+            let mlp_p = format!("{prefix}.mlp");
+            let mlp = SwiGluMlp {
+                gate_proj: load_linear(
+                    &mut load,
+                    &format!("{mlp_p}.gate_proj"),
+                    config.hidden_size,
+                    config.intermediate_size,
+                    config.mlp_bias,
+                )?,
+                up_proj: load_linear(
+                    &mut load,
+                    &format!("{mlp_p}.up_proj"),
+                    config.hidden_size,
+                    config.intermediate_size,
+                    config.mlp_bias,
+                )?,
+                down_proj: load_linear(
+                    &mut load,
+                    &format!("{mlp_p}.down_proj"),
+                    config.intermediate_size,
+                    config.hidden_size,
+                    config.mlp_bias,
+                )?,
+            };
+            layers.push(TransformerBlock {
+                input_layernorm,
+                self_attn,
+                post_attention_layernorm,
+                mlp,
+            });
+        }
+        let norm = RmsNorm {
+            weight: load("model.norm.weight", &[config.hidden_size])?,
+            eps: config.rms_norm_eps,
+        };
+        let lm_head = if config.tie_word_embeddings {
+            None
+        } else {
+            Some(load_linear(
+                &mut load,
+                "lm_head",
+                config.hidden_size,
+                config.vocab_size,
+                false,
+            )?)
+        };
+        Ok((
+            DenseCausalLm::from_parts(config, embed_tokens, layers, norm, lm_head),
+            store,
+        ))
     }
 
     /// Validate and load Hugging Face SafeTensors weights into `store`
@@ -306,7 +502,23 @@ impl DenseCausalLm {
         backend: &B,
         budget: &Budget,
     ) -> Result<(), OjasError> {
+        self.load_hf_weights_with_dtype(store, path, backend, budget, DType::F32)
+    }
+
+    /// Validate and load Hugging Face SafeTensors weights into `store`
+    /// all-or-nothing, storing 2D linear/embedding/head weights in
+    /// `weight_dtype` (`DType::F32` or `DType::Bf16`) and keeping 1D norms
+    /// and biases in `DType::F32`.
+    pub fn load_hf_weights_with_dtype<B: Backend>(
+        &self,
+        store: &ParamStore,
+        path: &Path,
+        backend: &B,
+        budget: &Budget,
+        weight_dtype: DType,
+    ) -> Result<(), OjasError> {
         const OP: &str = "DenseCausalLm::load_hf_weights";
+        validate_target_weight_dtype(OP, weight_dtype)?;
         let view = CheckpointView::open(path).map_err(|e| OjasError::Io {
             op: OP,
             detail: format!("{}: {e}", path.display()),
@@ -314,70 +526,35 @@ impl DenseCausalLm {
 
         // 1. Pre-flight fail-closed validation of all tensor names, shapes, and dtypes.
         let params = store.all();
-        let mut expected_names = BTreeSet::new();
-        for p in params {
-            let name = p.name();
-            let expected_shape = p.shape();
-            let expected_u64: Vec<u64> = expected_shape.iter().map(|&d| d as u64).collect();
-            let info = view.tensor_info(&name).ok_or_else(|| OjasError::Shape {
-                op: OP,
-                detail: format!("missing tensor '{name}' in {}", path.display()),
-            })?;
-            if info.shape != expected_u64 {
-                return Err(OjasError::Shape {
-                    op: OP,
-                    detail: format!(
-                        "tensor '{name}': expected shape {expected_shape:?}, got {:?}",
-                        info.shape
-                    ),
-                });
-            }
-            validate_hf_dtype(OP, &name, info.dtype)?;
-            expected_names.insert(name);
-        }
+        let expected: Vec<(String, Vec<usize>)> =
+            params.iter().map(|p| (p.name(), p.shape())).collect();
+        validate_checkpoint_manifest(
+            OP,
+            path,
+            &view,
+            &expected,
+            self.config().tie_word_embeddings,
+        )?;
 
-        // Check for unexpected tensors in the checkpoint. When embeddings are tied,
-        // Hugging Face checkpoints may optionally include a duplicate `lm_head.weight`;
-        // allow it only if its shape and dtype also match `model.embed_tokens.weight`.
-        for found_name in view.names() {
-            if expected_names.contains(found_name) {
-                continue;
-            }
-            if self.config().tie_word_embeddings && found_name == "lm_head.weight" {
-                let emb_shape: Vec<u64> = self
-                    .embed_tokens
-                    .weight
-                    .shape()
-                    .iter()
-                    .map(|&d| d as u64)
-                    .collect();
-                if let Some(info) = view.tensor_info(found_name) {
-                    if info.shape != emb_shape {
-                        return Err(OjasError::Shape {
-                            op: OP,
-                            detail: format!(
-                                "tied tensor 'lm_head.weight' shape {:?} does not match embed_tokens {:?}",
-                                info.shape, emb_shape
-                            ),
-                        });
-                    }
-                    validate_hf_dtype(OP, found_name, info.dtype)?;
-                    continue;
-                }
-            }
-            return Err(OjasError::Shape {
-                op: OP,
-                detail: format!("unexpected tensor '{found_name}' in {}", path.display()),
-            });
-        }
-
-        // 2. Stage all widened, finite, device-resident tensors before mutating `store`.
+        // 2. Stage all finite, device-resident tensors before mutating `store`.
         let mut staged: Vec<(usize, Tensor)> = Vec::with_capacity(params.len());
         for (i, p) in params.iter().enumerate() {
             let name = p.name();
             let expected_shape = p.shape();
-            let tensor =
-                read_checkpoint_tensor(backend, &view, &name, &expected_shape, budget, OP)?;
+            let target_dtype = if expected_shape.len() == 2 {
+                weight_dtype
+            } else {
+                DType::F32
+            };
+            let tensor = read_checkpoint_tensor(
+                backend,
+                &view,
+                &name,
+                &expected_shape,
+                budget,
+                target_dtype,
+                OP,
+            )?;
             staged.push((i, tensor));
         }
 
@@ -544,12 +721,165 @@ fn validate_hf_dtype(op: &'static str, name: &str, dtype: StDtype) -> Result<(),
     }
 }
 
+fn validate_target_weight_dtype(op: &'static str, dtype: DType) -> Result<(), OjasError> {
+    match dtype {
+        DType::F32 | DType::Bf16 => Ok(()),
+        other => Err(OjasError::Unsupported {
+            op,
+            detail: format!(
+                "unsupported target weight storage dtype {other:?} (expected F32 or Bf16)"
+            ),
+        }),
+    }
+}
+
+fn load_linear(
+    load: &mut impl FnMut(&str, &[usize]) -> Result<crate::param::Parameter, OjasError>,
+    prefix: &str,
+    in_features: usize,
+    out_features: usize,
+    use_bias: bool,
+) -> Result<Linear, OjasError> {
+    let weight = load(&format!("{prefix}.weight"), &[out_features, in_features])?;
+    let bias = if use_bias {
+        Some(load(&format!("{prefix}.bias"), &[out_features])?)
+    } else {
+        None
+    };
+    Ok(Linear::from_params(weight, bias))
+}
+
+fn expected_param_specs(config: &DenseCausalLmConfig) -> Vec<(String, Vec<usize>)> {
+    let mut specs = Vec::new();
+    specs.push((
+        "model.embed_tokens.weight".to_owned(),
+        vec![config.vocab_size, config.hidden_size],
+    ));
+    let q_dim = config.num_attention_heads * config.head_dim;
+    let kv_dim = config.num_key_value_heads * config.head_dim;
+    for i in 0..config.num_hidden_layers {
+        let p = format!("model.layers.{i}");
+        specs.push((
+            format!("{p}.input_layernorm.weight"),
+            vec![config.hidden_size],
+        ));
+        let a = format!("{p}.self_attn");
+        for (proj, out_d, in_d, bias) in [
+            ("q_proj", q_dim, config.hidden_size, config.attention_bias),
+            ("k_proj", kv_dim, config.hidden_size, config.attention_bias),
+            ("v_proj", kv_dim, config.hidden_size, config.attention_bias),
+            (
+                "o_proj",
+                config.hidden_size,
+                q_dim,
+                config.attention_output_bias,
+            ),
+        ] {
+            specs.push((format!("{a}.{proj}.weight"), vec![out_d, in_d]));
+            if bias {
+                specs.push((format!("{a}.{proj}.bias"), vec![out_d]));
+            }
+        }
+        if config.qk_norm {
+            specs.push((format!("{a}.q_norm.weight"), vec![config.head_dim]));
+            specs.push((format!("{a}.k_norm.weight"), vec![config.head_dim]));
+        }
+        specs.push((
+            format!("{p}.post_attention_layernorm.weight"),
+            vec![config.hidden_size],
+        ));
+        let m = format!("{p}.mlp");
+        for (proj, out_d, in_d) in [
+            ("gate_proj", config.intermediate_size, config.hidden_size),
+            ("up_proj", config.intermediate_size, config.hidden_size),
+            ("down_proj", config.hidden_size, config.intermediate_size),
+        ] {
+            specs.push((format!("{m}.{proj}.weight"), vec![out_d, in_d]));
+            if config.mlp_bias {
+                specs.push((format!("{m}.{proj}.bias"), vec![out_d]));
+            }
+        }
+    }
+    specs.push(("model.norm.weight".to_owned(), vec![config.hidden_size]));
+    if !config.tie_word_embeddings {
+        specs.push((
+            "lm_head.weight".to_owned(),
+            vec![config.vocab_size, config.hidden_size],
+        ));
+    }
+    specs
+}
+
+fn validate_checkpoint_manifest(
+    op: &'static str,
+    path: &Path,
+    view: &CheckpointView,
+    expected: &[(String, Vec<usize>)],
+    tie_word_embeddings: bool,
+) -> Result<(), OjasError> {
+    let mut expected_names = BTreeSet::new();
+    let mut emb_shape: Option<Vec<u64>> = None;
+    for (name, expected_shape) in expected {
+        let expected_u64: Vec<u64> = expected_shape.iter().map(|&d| d as u64).collect();
+        let info = view.tensor_info(name).ok_or_else(|| OjasError::Shape {
+            op,
+            detail: format!("missing tensor '{name}' in {}", path.display()),
+        })?;
+        if info.shape != expected_u64 {
+            return Err(OjasError::Shape {
+                op,
+                detail: format!(
+                    "tensor '{name}': expected shape {expected_shape:?}, got {:?}",
+                    info.shape
+                ),
+            });
+        }
+        validate_hf_dtype(op, name, info.dtype)?;
+        if name == "model.embed_tokens.weight" {
+            emb_shape = Some(expected_u64);
+        }
+        expected_names.insert(name.as_str());
+    }
+
+    for found_name in view.names() {
+        if expected_names.contains(found_name) {
+            continue;
+        }
+        if tie_word_embeddings && found_name == "lm_head.weight" {
+            if let (Some(info), Some(emb_s)) = (view.tensor_info(found_name), emb_shape.as_ref()) {
+                if info.shape != *emb_s {
+                    return Err(OjasError::Shape {
+                        op,
+                        detail: format!(
+                            "tied tensor 'lm_head.weight' shape {:?} does not match embed_tokens {emb_s:?}",
+                            info.shape
+                        ),
+                    });
+                }
+                validate_hf_dtype(op, found_name, info.dtype)?;
+                continue;
+            }
+        }
+        return Err(OjasError::Shape {
+            op,
+            detail: format!("unexpected tensor '{found_name}' in {}", path.display()),
+        });
+    }
+    Ok(())
+}
+
+#[inline]
+fn bf16_is_finite(bits: u16) -> bool {
+    (bits & 0x7F80) != 0x7F80
+}
+
 fn read_checkpoint_tensor<B: Backend>(
     backend: &B,
     view: &CheckpointView,
     name: &str,
     expected_shape: &[usize],
     budget: &Budget,
+    target_dtype: DType,
     op: &'static str,
 ) -> Result<Tensor, OjasError> {
     let shard = view.shard(name).map_err(|e| OjasError::Shape {
@@ -560,8 +890,24 @@ fn read_checkpoint_tensor<B: Backend>(
         op,
         detail: format!("missing tensor '{name}': {e}"),
     })?;
-    let host = match info.dtype {
-        StDtype::F32 => {
+    let host = match (info.dtype, target_dtype) {
+        // Fast path: stream BF16 directly from SafeTensors into a DType::Bf16 tensor without FP32 widening.
+        (StDtype::BF16, DType::Bf16) => {
+            let tensor =
+                Tensor::from_le_reader(expected_shape, DType::Bf16, budget, |offset, chunk| {
+                    shard
+                        .read_into(name, offset, chunk)
+                        .map_err(|e| OjasError::Io {
+                            op,
+                            detail: format!("'{name}': {e}"),
+                        })
+                })?;
+            if !tensor.bf16_slice()?.iter().copied().all(bf16_is_finite) {
+                return Err(OjasError::NonFinite { op });
+            }
+            tensor
+        }
+        (StDtype::F32, DType::F32) => {
             let tensor =
                 Tensor::from_le_reader(expected_shape, DType::F32, budget, |offset, chunk| {
                     shard
@@ -576,7 +922,42 @@ fn read_checkpoint_tensor<B: Backend>(
             }
             tensor
         }
-        StDtype::BF16 | StDtype::F16 => {
+        (StDtype::F32, DType::Bf16) => {
+            let f32_tensor =
+                Tensor::from_le_reader(expected_shape, DType::F32, budget, |offset, chunk| {
+                    shard
+                        .read_into(name, offset, chunk)
+                        .map_err(|e| OjasError::Io {
+                            op,
+                            detail: format!("'{name}': {e}"),
+                        })
+                })?;
+            let slice = f32_tensor.f32_slice()?;
+            if !slice.iter().all(|v| v.is_finite()) {
+                return Err(OjasError::NonFinite { op });
+            }
+            // The rounded copy is host scratch: charge it before it exists.
+            let bits_bytes = u64::try_from(slice.len())
+                .ok()
+                .and_then(|n| n.checked_mul(2))
+                .ok_or_else(|| OjasError::OutOfRange {
+                    op,
+                    detail: format!("tensor '{name}' bf16 staging size overflows u64"),
+                })?;
+            let staging = budget.try_reserve(bits_bytes)?;
+            let bits: Vec<u16> = slice.iter().map(|&v| f32_to_bf16(v)).collect();
+            drop(f32_tensor);
+            // A finite f32 above bf16's largest finite value rounds to inf:
+            // refuse it rather than store a non-finite weight.
+            if !bits.iter().copied().all(bf16_is_finite) {
+                return Err(OjasError::NonFinite { op });
+            }
+            let tensor = Tensor::from_bf16_bits(&bits, expected_shape, budget)?;
+            drop(bits);
+            drop(staging);
+            tensor
+        }
+        (StDtype::BF16 | StDtype::F16, DType::F32) => {
             let num_elems: u64 = expected_shape
                 .iter()
                 .try_fold(1u64, |acc, &d| acc.checked_mul(d as u64))
@@ -604,7 +985,36 @@ fn read_checkpoint_tensor<B: Backend>(
             drop(_staging);
             tensor
         }
-        other => {
+        (StDtype::F16, DType::Bf16) => {
+            let num_elems: u64 = expected_shape
+                .iter()
+                .try_fold(1u64, |acc, &d| acc.checked_mul(d as u64))
+                .ok_or_else(|| OjasError::OutOfRange {
+                    op,
+                    detail: format!("tensor '{name}' element count overflows u64"),
+                })?;
+            let staging_bytes = num_elems
+                .checked_mul(6)
+                .ok_or_else(|| OjasError::OutOfRange {
+                    op,
+                    detail: format!("tensor '{name}' staging size overflows u64"),
+                })?;
+            let _staging = budget.try_reserve(staging_bytes)?;
+            let (_shape, values) = shard.read_f32_widened(name).map_err(|e| OjasError::Io {
+                op,
+                detail: format!("'{name}': {e}"),
+            })?;
+            if !values.iter().all(|v| v.is_finite()) {
+                return Err(OjasError::NonFinite { op });
+            }
+            let bits: Vec<u16> = values.iter().map(|&v| f32_to_bf16(v)).collect();
+            drop(values);
+            let tensor = Tensor::from_bf16_bits(&bits, expected_shape, budget)?;
+            drop(bits);
+            drop(_staging);
+            tensor
+        }
+        (other, _) => {
             return Err(OjasError::Unsupported {
                 op,
                 detail: format!(

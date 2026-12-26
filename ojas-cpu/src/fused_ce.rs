@@ -51,7 +51,12 @@
 //! vocabulary tile's lane sums restart at the tile.
 //!
 //! When `chunk.cols` covers the vocabulary there is one tile per row block,
-//! so it is computed once and the three passes reuse it. The per-row work of
+//! so it is computed once and the three passes reuse it. When it does not,
+//! the rows may instead be walked in strips of `chunk.rows * chunk.cols / V`
+//! rows whose tiles, the caller's column tiles, are all kept across the
+//! passes, within the same one-tile charge ([`strip_rows`] says when: an
+//! `F32` weight, strips of at least [`STRIP_MIN_ROWS`] rows, and only where
+//! the row split moves no bit). The per-row work of
 //! each pass (maximum, exponential sums, softmax tile) is split by rows
 //! across scoped threads, each row on one thread in its own order, so the
 //! split changes no bit; the GEMMs use the pool.
@@ -259,21 +264,119 @@ fn logit_tile<'w>(
     cols: std::ops::Range<usize>,
     dim: usize,
 ) -> Result<(Vec<f32>, Wide<'w>), OjasError> {
-    let rows = cols.start * dim..cols.end * dim;
-    let w_block = match w {
-        Weight::F32(w) => Wide::Read(&w[rows]),
-        Weight::Bf16(bits) => {
-            let mut wide = vec![0.0f32; rows.len()];
-            widen_bf16_into(exec, &bits[rows], &mut wide)?;
-            Wide::Owned(wide)
-        }
-    };
+    let w_block = weight_block(exec, w, cols.clone(), dim)?;
     let w_mat = Mat::row_major(w_block.values(), cols.len(), dim);
     let logits = gemm(OP, exec, x_block, &w_mat.t())?;
     if !all_finite(&logits) {
         return Err(nonfinite(OP));
     }
     Ok((logits, w_block))
+}
+
+/// Rows `cols` of `W`: a view of an `F32` weight, or a `Bf16` weight's rows
+/// widened into a new block.
+fn weight_block<'w>(
+    exec: Exec<'_>,
+    w: Weight<'w>,
+    cols: std::ops::Range<usize>,
+    dim: usize,
+) -> Result<Wide<'w>, OjasError> {
+    let rows = cols.start * dim..cols.end * dim;
+    Ok(match w {
+        Weight::F32(w) => Wide::Read(&w[rows]),
+        Weight::Bf16(bits) => {
+            let mut wide = vec![0.0f32; rows.len()];
+            widen_bf16_into(exec, &bits[rows], &mut wide)?;
+            Wide::Owned(wide)
+        }
+    })
+}
+
+/// Fewest rows a strip may have. Every strip product reads the whole
+/// vocabulary block of `W` for its rows, so a short strip trades the two
+/// logit products it saves for more passes over `W` than the row block made.
+/// At `cols` 8192, V 50304, d 768 on a 4-core x86_64 (4 threads, Fast,
+/// after/base forward and backward), strips of 20 rows were 1.89 and 1.70,
+/// 41 rows 1.04 and 1.32, 62 rows 0.96 and 1.12, 83 rows 0.76 and 0.76,
+/// 125 rows 0.65 and 0.86, and 166 rows (the trainer's 1024 x 8192 chunk)
+/// 0.65 and 0.67 (`bench/results/2026-12-24-cpu-linux-ce-strips`).
+const STRIP_MIN_ROWS: usize = 80;
+
+/// Rows per strip when [`fused`] can hold every logit tile of a strip across
+/// its passes instead of computing each tile three times, or `None`.
+///
+/// A strip is `rows * cols / v` rows of `x` (at least one) against the whole
+/// vocabulary, cut into the caller's column tiles, so its tiles together are
+/// no larger than one `rows x cols` tile; the charge stays
+/// `tile_scratch(rows, cols)` and the strip's own need is checked against it.
+/// Strips are taken only when the bits cannot move:
+///
+/// - the weight is `F32` (a `Bf16` block would be widened again per strip);
+/// - under Exact, the packed kernel's bits do not depend on the row split,
+///   and `gemm_acc` continues each chain from the value in `c`, so `gx`
+///   still sums vocabulary tiles in order and `gw` sums rows ascending;
+/// - under Fast, only with the portable provider (`sgemm_tile`, one FMA
+///   chain per output, the same continuation) and only when every product,
+///   the strips' and the row blocks' they replace, is a whole call, so no
+///   row changes kernels. Vendor BLAS picks its own order by shape.
+///
+/// Column tiles, and so the exponential lane sums that restart at their
+/// edges, are the caller's either way.
+#[allow(clippy::too_many_arguments)]
+fn strip_rows(
+    exec: Exec<'_>,
+    n: usize,
+    [rows, cols, v, d]: [usize; 4],
+    grads: CeGrads,
+    w: Weight<'_>,
+    charged: usize,
+) -> Result<Option<usize>, OjasError> {
+    #[cfg(test)]
+    if tests::STRIPS_OFF.with(std::cell::Cell::get) {
+        return Ok(None);
+    }
+    if cols >= v || !matches!(w, Weight::F32(_)) {
+        return Ok(None);
+    }
+    let strip = (rows.saturating_mul(cols) / v).max(1);
+    if strip >= rows || strip < STRIP_MIN_ROWS {
+        return Ok(None);
+    }
+    let count = n.div_ceil(strip);
+    let strip_min = n / count;
+    if exec.numerics == Numerics::Fast {
+        let portable = matches!(
+            ojas_core::GemmProvider::select(exec.numerics, ojas_core::BackendId::Cpu),
+            ojas_core::GemmProvider::PortableFast
+        );
+        let block_min = match n % rows {
+            0 => rows,
+            rem => rem,
+        };
+        let cols_min = match v % cols {
+            0 => cols,
+            rem => rem,
+        };
+        let row_min = strip_min.min(block_min);
+        if !portable || !crate::gemm::whole_call(exec.numerics, row_min, d, cols_min) {
+            return Ok(None);
+        }
+    }
+    let one_tile = product(OP, &[strip, cols])?;
+    let need = tile_scratch(exec, strip, cols, d, grads, false)?
+        .checked_sub(one_tile)
+        .and_then(|rest| rest.checked_add(strip.checked_mul(v)?));
+    let strip = need.filter(|&need| need <= charged).map(|_| strip);
+    #[cfg(test)]
+    if strip.is_some() {
+        tests::STRIPS_TAKEN.with(|n| n.set(n.get() + 1));
+    }
+    Ok(strip)
+}
+
+/// The `count` row ranges of `0..n`, sizes differing by at most one.
+fn even_blocks(n: usize, count: usize) -> impl Iterator<Item = std::ops::Range<usize>> {
+    (0..count).map(move |i| i * n / count..(i + 1) * n / count)
 }
 
 /// The target ids, the ignored id, and the count of the others
@@ -335,9 +438,19 @@ fn fused(
     let _tiles = room_for(OP, budget, scratch)?;
     let vocab_blocks = || (0..v).step_by(cols).map(move |c0| c0..(c0 + cols).min(v));
     let single = cols == v;
+    let strip = strip_rows(exec, n, [rows, cols, v, d], grads, w, scratch)?;
+    // Row blocks: the caller's, or strips whose tiles are all kept.
+    let row_blocks: Vec<std::ops::Range<usize>> = match strip {
+        Some(strip) => even_blocks(n, n.div_ceil(strip)).collect(),
+        None => (0..n)
+            .step_by(rows)
+            .map(|r0| r0..(r0 + rows).min(n))
+            .collect(),
+    };
+    let keep = single || strip.is_some();
     let mut total = 0.0f32;
-    for r0 in (0..n).step_by(rows) {
-        let r1 = (r0 + rows).min(n);
+    for block in row_blocks {
+        let (r0, r1) = (block.start, block.end);
         let r = r1 - r0;
         let x_block = Mat::row_major(&x[r0 * d..r1 * d], r, d);
         let block_targets = &targets[r0..r1];
@@ -345,21 +458,23 @@ fn fused(
         let mut maxes = vec![f32::NEG_INFINITY; r];
         let mut sums = vec![0.0f32; r];
         let mut picked = vec![0.0f32; r];
-        // With one vocabulary block the tile is the same product in every
-        // pass, so it is computed once and kept: same bits, same one tile.
-        let mut kept = None;
+        // A tile is the same product in every pass, so with one vocabulary
+        // block, or in a strip, each is computed once and kept: same bits,
+        // within the one-tile charge. A single block also keeps its weight
+        // block (a `Bf16` weight's widened rows); a strip's is an `F32` view.
+        let mut kept: Vec<(Vec<f32>, Option<Wide<'_>>)> = Vec::new();
 
         for range in vocab_blocks() {
             let (logits, w_block) = logit_tile(exec, &x_block, w, range.clone(), d)?;
             row_maxes(exec, &logits, range.len(), &mut maxes)?;
-            if single {
-                kept = Some((logits, w_block));
+            if keep {
+                kept.push((logits, single.then_some(w_block)));
             }
         }
 
-        for range in vocab_blocks() {
+        for (t, range) in vocab_blocks().enumerate() {
             let computed;
-            let logits = match &kept {
+            let logits = match kept.get(t) {
                 Some((logits, _)) => logits,
                 None => {
                     computed = logit_tile(exec, &x_block, w, range.clone(), d)?.0;
@@ -380,9 +495,9 @@ fn fused(
         let collapsed = |i: usize| !ignored(i) && collapses(picked[i], maxes[i], sums[i]);
         if (0..r).any(collapsed) {
             let flags: Vec<bool> = (0..r).map(collapsed).collect();
-            for range in vocab_blocks() {
+            for (t, range) in vocab_blocks().enumerate() {
                 let computed;
-                let logits = match &kept {
+                let logits = match kept.get(t) {
                     Some((logits, _)) => logits,
                     None => {
                         computed = logit_tile(exec, &x_block, w, range.clone(), d)?.0;
@@ -416,10 +531,17 @@ fn fused(
         if !grads.any() {
             continue;
         }
-        for range in vocab_blocks() {
+        for (t, range) in vocab_blocks().enumerate() {
             let width = range.len();
-            let (mut g, w_block) = match kept.take() {
-                Some(tile) => tile,
+            let (mut g, w_block) = match kept.get_mut(t) {
+                Some((logits, w_block)) => {
+                    let g = std::mem::take(logits);
+                    let w_block = match w_block.take() {
+                        Some(w_block) => w_block,
+                        None => weight_block(exec, w, range.clone(), d)?,
+                    };
+                    (g, w_block)
+                }
                 None => logit_tile(exec, &x_block, w, range.clone(), d)?,
             };
             let rows = Rows {
@@ -489,7 +611,7 @@ fn row_maxes(
     maxes: &mut [f32],
 ) -> Result<(), OjasError> {
     let r = maxes.len();
-    scoped::chunks_into(exec, maxes, r, 1, min_rows(width), |rows, part| {
+    scoped::reduce_into(exec, maxes, r, 1, min_rows(width), |rows, part| {
         let tile = &logits[rows.start * width..rows.end * width];
         for (max, row) in part.iter_mut().zip(tile.chunks_exact(width)) {
             for &value in row {
@@ -518,7 +640,7 @@ fn exp_sums(
 ) -> Result<(), OjasError> {
     let (r, width) = (sums.len(), range.len());
     let outs = [sums, picked];
-    scoped::chunks_into_n(
+    scoped::reduce_into_n(
         exec,
         outs,
         r,
@@ -570,7 +692,7 @@ fn exp_others(
     others: &mut [f32],
 ) -> Result<(), OjasError> {
     let (r, width) = (others.len(), range.len());
-    scoped::chunks_into(exec, others, r, 1, min_rows(width), |part, sums| {
+    scoped::reduce_into(exec, others, r, 1, min_rows(width), |part, sums| {
         for (local, i) in part.enumerate() {
             if !flags[i] {
                 continue;
@@ -632,4 +754,113 @@ fn softmax_grad(
         Ok(())
     })?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use ojas_core::{BackendModule, Budget, CeChunk, CeGrads, Numerics, Tensor};
+
+    use crate::CpuBackend;
+
+    thread_local! {
+        /// Set: [`super::strip_rows`] answers `None`, the per-pass tiles.
+        pub(super) static STRIPS_OFF: Cell<bool> = const { Cell::new(false) };
+        /// Strip plans [`super::strip_rows`] returned on this thread.
+        pub(super) static STRIPS_TAKEN: Cell<usize> = const { Cell::new(0) };
+    }
+
+    fn bits(t: &Tensor) -> Vec<u32> {
+        t.to_f32_vec()
+            .unwrap()
+            .iter()
+            .map(|v| v.to_bits())
+            .collect()
+    }
+
+    /// Strips change no bit: Exact and portable Fast, one and four threads,
+    /// ignored rows and collapsed rows (a target logit hundreds above the
+    /// rest), a row count that neither the chunk nor the strip divides. The
+    /// chunk gives 128-row strips, above [`super::STRIP_MIN_ROWS`]. Where Fast
+    /// is a vendor BLAS (Accelerate on macOS, the `cblas` feature) it must take
+    /// no strips.
+    #[test]
+    fn strips_match_the_per_pass_tiles_bitwise() {
+        let (n, d, v) = (300usize, 128usize, 1024usize);
+        let chunk = CeChunk {
+            rows: 256,
+            cols: 512,
+        };
+        let mut state = 0x05ee_dce5_u64;
+        let mut next = move || {
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        };
+        let mut unit = || (next() >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0;
+        let w: Vec<f32> = (0..v * d).map(|_| 0.5 * unit()).collect();
+        let mut x: Vec<f32> = (0..n * d).map(|_| unit()).collect();
+        let ignore = v as u32 + 3;
+        let targets: Vec<u32> = (0..n)
+            .map(|i| match i % 9 {
+                4 => ignore,
+                _ => ((i * 7919) % v) as u32,
+            })
+            .collect();
+        for i in (3..n).step_by(7) {
+            let t = targets[i] as usize;
+            if targets[i] == ignore {
+                continue;
+            }
+            for k in 0..d {
+                x[i * d + k] = 40.0 * w[t * d + k];
+            }
+        }
+        let ib = Budget::new(u64::MAX);
+        let x = Tensor::from_f32(&x, &[n, d], &ib).unwrap();
+        let w = Tensor::from_f32(&w, &[v, d], &ib).unwrap();
+        let t = Tensor::from_u32(&targets, &[n], &ib).unwrap();
+        for numerics in [Numerics::Exact, Numerics::Fast] {
+            let strips = matches!(
+                ojas_core::GemmProvider::select(numerics, ojas_core::BackendId::Cpu),
+                ojas_core::GemmProvider::CpuReference | ojas_core::GemmProvider::PortableFast
+            );
+            for threads in [1usize, 4] {
+                let be = CpuBackend::with_threads(Budget::new(u64::MAX), threads)
+                    .unwrap()
+                    .with_numerics(numerics);
+                let run = |off: bool| {
+                    STRIPS_OFF.with(|s| s.set(off));
+                    let before = STRIPS_TAKEN.with(Cell::get);
+                    let got = be
+                        .linear_cross_entropy_mean(&x, &w, &t, Some(ignore), chunk, CeGrads::BOTH)
+                        .unwrap();
+                    STRIPS_OFF.with(|s| s.set(false));
+                    let took = STRIPS_TAKEN.with(Cell::get) > before;
+                    (got, took)
+                };
+                let (want, took_off) = run(true);
+                let (got, took_on) = run(false);
+                let what = format!("{numerics:?} t{threads}");
+                assert!(
+                    !took_off && took_on == strips,
+                    "{what}: strips taken {took_off} {took_on}, expected {strips}"
+                );
+                assert_eq!(bits(&got.loss), bits(&want.loss), "{what} loss");
+                assert_eq!(
+                    bits(got.grad_input.as_ref().unwrap()),
+                    bits(want.grad_input.as_ref().unwrap()),
+                    "{what} grad_input"
+                );
+                assert_eq!(
+                    bits(got.grad_weight.as_ref().unwrap()),
+                    bits(want.grad_weight.as_ref().unwrap()),
+                    "{what} grad_weight"
+                );
+            }
+        }
+    }
 }

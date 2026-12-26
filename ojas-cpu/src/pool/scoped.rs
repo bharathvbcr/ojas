@@ -30,7 +30,9 @@
 //! writing into one borrowed output, which takes either `unsafe` (a lifetime
 //! erased across the worker handoff) here, where the crate forbids it, or a
 //! new dependency whose scope API does that soundly (for example rayon's
-//! `scope`). Both need the owner's approval, and neither has it, so every
+//! `scope`). (`ojas_simd::with_sgemm_tiles` is one such path, for GEMM
+//! tiles only, behind that crate's audited `unsafe`.) Both need the owner's
+//! approval, and neither has it, so every
 //! split keeps paying this spawn and those two rows stay open. The two
 //! std-only mitigations were measured on 2026-10-14
 //! (`bench/results/2026-10-14-cpu-gdn-followups/`,
@@ -40,6 +42,11 @@
 //! faster with more than one thread (60.8 µs at two against 75.3 µs
 //! serial), so a larger pass keeps the pool's width. Piece boundaries stay
 //! the ones [`pieces`] already chose, so reduction order does not move.
+//! That cut sizes a pass by its output, which is right for elementwise
+//! passes and wrong for reductions (a row maximum over a vocabulary row, a
+//! weight-gradient column summed over every row), whose small outputs hide
+//! large inputs: [`reduce_into`] and [`reduce_into_n`] skip it and let the
+//! caller's `min_chunk`, sized from the input, decide.
 //! One scope around a whole optimizer or clip step was rejected. Five extra
 //! threads on a trivial task cost 55.5 µs minimum against 28.7 µs for one
 //! (median 75.9 against 39.2), and wrapping the parameter loop would edit
@@ -222,6 +229,64 @@ where
     R: Send,
     F: Fn(Range<usize>, [&mut [f32]; N]) -> Result<R, OjasError> + Sync,
 {
+    split_into_n(exec, outs, len, widths, min_chunk, true, task)
+}
+
+/// [`chunks_into`] for a reduction: each item's values are sums over far
+/// more input than they are output (a row maximum over a vocabulary row,
+/// a weight gradient column over every row), so the 2 MiB small-output
+/// cut, which keeps cheap elementwise passes on the calling thread, would
+/// serialize work worth many spawns. `min_chunk` alone sets the piece
+/// size, and the caller sizes it from the input each item reads. The
+/// pieces are [`pieces`]'s, so the bits are [`chunks_into`]'s.
+pub(crate) fn reduce_into<R, F>(
+    exec: Exec<'_>,
+    out: &mut [f32],
+    len: usize,
+    width: usize,
+    min_chunk: usize,
+    task: F,
+) -> Result<Vec<R>, OjasError>
+where
+    R: Send,
+    F: Fn(Range<usize>, &mut [f32]) -> Result<R, OjasError> + Sync,
+{
+    reduce_into_n(exec, [out], len, [width], min_chunk, |range, [part]| {
+        task(range, part)
+    })
+}
+
+/// [`reduce_into`] over `N` outputs, cut as [`chunks_into_n`] cuts them.
+pub(crate) fn reduce_into_n<const N: usize, R, F>(
+    exec: Exec<'_>,
+    outs: [&mut [f32]; N],
+    len: usize,
+    widths: [usize; N],
+    min_chunk: usize,
+    task: F,
+) -> Result<Vec<R>, OjasError>
+where
+    R: Send,
+    F: Fn(Range<usize>, [&mut [f32]; N]) -> Result<R, OjasError> + Sync,
+{
+    split_into_n(exec, outs, len, widths, min_chunk, false, task)
+}
+
+/// The cut [`chunks_into_n`] and [`reduce_into_n`] share. `serial_when_small`
+/// keeps outputs of at most 2 MiB on the calling thread.
+fn split_into_n<const N: usize, R, F>(
+    exec: Exec<'_>,
+    outs: [&mut [f32]; N],
+    len: usize,
+    widths: [usize; N],
+    min_chunk: usize,
+    serial_when_small: bool,
+    task: F,
+) -> Result<Vec<R>, OjasError>
+where
+    R: Send,
+    F: Fn(Range<usize>, [&mut [f32]; N]) -> Result<R, OjasError> + Sync,
+{
     for (out, &width) in outs.iter().zip(&widths) {
         let full = len.checked_mul(width);
         let fits = full.is_some_and(|full| {
@@ -235,8 +300,9 @@ where
         }
     }
     // Shape only: the same pieces, on the calling thread when the outputs
-    // are at most 2 MiB. An overflowing byte sum is treated as large.
-    let small = output_bytes_within(&outs, 2 << 20);
+    // are at most 2 MiB (unless this is a reduction). An overflowing byte
+    // sum is treated as large.
+    let small = serial_when_small && output_bytes_within(&outs, 2 << 20);
     let parts = pieces(exec, len, min_chunk);
     let mut cuts = Vec::with_capacity(N);
     for (out, width) in outs.into_iter().zip(widths) {
@@ -387,6 +453,59 @@ mod tests {
             .unwrap();
             assert_eq!(out, (0..1003).collect::<Vec<_>>());
         }
+    }
+
+    /// A reduction with a small output still spreads its pieces over the
+    /// pool, while `chunks_into` keeps the same small output on the calling
+    /// thread; both cut the same pieces and write the same values.
+    #[test]
+    fn reduce_into_spreads_a_small_output_over_threads() {
+        let (len, min_chunk) = (64usize, 4usize);
+        let run = |reduce: bool| {
+            let caller = std::thread::current().id();
+            let mut out = vec![0.0f32; len];
+            // Pieces are claimed dynamically, so a trivial piece could all
+            // be taken by the caller before a spawned thread starts. In the
+            // reduction run the caller's piece waits (bounded) until another
+            // thread has run one, so the check below does not depend on
+            // scheduling; the inline run never waits.
+            let spawned_ran = std::sync::atomic::AtomicBool::new(false);
+            let parts = with(4, |e| {
+                let task = |range: Range<usize>, part: &mut [f32]| {
+                    for (v, i) in part.iter_mut().zip(range.clone()) {
+                        *v = i as f32;
+                    }
+                    let off = std::thread::current().id() != caller;
+                    if off {
+                        spawned_ran.store(true, Ordering::SeqCst);
+                    } else if reduce {
+                        let start = std::time::Instant::now();
+                        while !spawned_ran.load(Ordering::SeqCst)
+                            && start.elapsed() < std::time::Duration::from_secs(30)
+                        {
+                            std::thread::yield_now();
+                        }
+                    }
+                    Ok((range, off))
+                };
+                if reduce {
+                    reduce_into(e, &mut out, len, 1, min_chunk, task)
+                } else {
+                    chunks_into(e, &mut out, len, 1, min_chunk, task)
+                }
+            })
+            .unwrap();
+            assert_eq!(out, (0..len).map(|i| i as f32).collect::<Vec<_>>());
+            let ranges: Vec<_> = parts.iter().map(|(r, _)| r.clone()).collect();
+            let off_caller = parts.iter().filter(|(_, off)| *off).count();
+            (ranges, off_caller)
+        };
+        let (inline_ranges, inline_off) = run(false);
+        let (reduce_ranges, reduce_off) = run(true);
+        assert_eq!(inline_ranges, reduce_ranges);
+        assert_eq!(inline_ranges.len(), 8);
+        assert_eq!(inline_off, 0, "a 256-byte pass stays on the caller");
+        assert!(reduce_off > 0, "a reduction reaches spawned threads");
     }
 
     /// Two outputs of different widths, the second's last item short: every
