@@ -1,0 +1,135 @@
+{
+  "schema_version": 1,
+  "repo": "ojas",
+  "claims": [
+    {
+      "id": "torch215-clip-grad-norm",
+      "status": "verified",
+      "summary": "clip_grad_norm comparison against PyTorch 2.15 MPS nightly",
+      "evidence": "bench/results/2026-10-05-torch215-clip/README.md",
+      "artifacts": [
+        "bench/results/2026-10-05-torch215-clip"
+      ],
+      "docs": [
+        "README.md",
+        "docs/status-archive-2026-10-05.md"
+      ]
+    },
+    {
+      "id": "clip-sqnorm-ab",
+      "status": "verified",
+      "summary": "clip_grad_norm squared-norm A/B comparison",
+      "evidence": "bench/results/2026-10-17-clip-sqnorm-ab/README.md",
+      "artifacts": [
+        "bench/results/2026-10-17-clip-sqnorm-ab"
+      ],
+      "docs": [
+        "README.md"
+      ]
+    },
+    {
+      "id": "cpu-hot-paths-2026-10-08",
+      "status": "verified",
+      "summary": "CPU hot-path optimizations benchmark summary",
+      "evidence": "bench/results/2026-10-08-cpu-hot-paths/summary.md",
+      "artifacts": [
+        "bench/results/2026-10-08-cpu-hot-paths"
+      ],
+      "docs": [
+        "docs/status.md",
+        "docs/bench-cpu-vs-torch.md"
+      ]
+    },
+    {
+      "id": "attn-lse-ab-2026-10-08",
+      "status": "verified",
+      "summary": "Attention LSE A/B benchmark summary",
+      "evidence": "bench/results/2026-10-08-attn-lse-ab/summary.md",
+      "artifacts": [
+        "bench/results/2026-10-08-attn-lse-ab"
+      ],
+      "docs": [
+        "docs/status.md",
+        "docs/pytorch-parity-plan.md"
+      ]
+    },
+    {
+      "id": "decode-after-2026-10-10",
+      "status": "verified",
+      "summary": "Decode path improvements benchmark record",
+      "evidence": "bench/results/2026-10-10-decode-after/README.md",
+      "artifacts": [
+        "bench/results/2026-10-10-decode-after"
+      ],
+      "docs": [
+        "docs/status.md",
+        "docs/typed-storage-plan.md"
+      ]
+    },
+    {
+      "id": "gemm-bf16-2026-10-06",
+      "status": "verified",
+      "summary": "bf16 GEMM tile-walk benchmark record",
+      "evidence": "bench/results/2026-10-06-gemm-bf16/README.md",
+      "artifacts": [
+        "bench/results/2026-10-06-gemm-bf16"
+      ],
+      "docs": [
+        "docs/status.md"
+      ]
+    },
+    {
+      "id": "attention-spiketrack-2026-10-27",
+      "status": "verified",
+      "summary": "Vision attention kernel benchmark summary",
+      "evidence": "bench/results/2026-10-27-attention-spiketrack/summary.md",
+      "artifacts": [
+        "bench/results/2026-10-27-attention-spiketrack"
+      ],
+      "docs": [
+        "docs/status.md",
+        "docs/op-coverage.md"
+      ]
+    },
+    {
+      "id": "spiketrack-coreml-vit-trunk",
+      "status": "retracted",
+      "summary": "Core ML ViT trunk 0.80x (fp32) frame time and 6,284 to 4,007 dispatches per frame",
+      "evidence": null,
+      "retracted_reason": "Cited SpikeTrack checkout is absent from this workspace and no committed paired --evidence artifact exists in ojas.",
+      "docs": [
+        "docs/modular-extensions.md"
+      ]
+    },
+    {
+      "id": "spiketrack-coreml-seghead-vs-conv",
+      "status": "retracted",
+      "summary": "Core ML SAM segmentation head 24.8 ms vs ojas-metal 3x3 convs (26.9 + 6.2 ms isolated)",
+      "evidence": "bench/results/2026-10-30-gemm-class/summary.md",
+      "retracted_reason": "External Core ML seghead timing lives in an absent SpikeTrack checkout, and bench/results/2026-10-30-gemm-class/summary.md ran under load 7-10 ('not quiet') with no torch or Core ML parity comparison.",
+      "docs": [
+        "docs/modular-extensions.md"
+      ]
+    },
+    {
+      "id": "gemma-metal-q4-gemv-bandwidth",
+      "status": "retracted",
+      "summary": "tessl Q4 GEMV streaming at 83-89% of bandwidth ceiling matching MLX",
+      "evidence": null,
+      "retracted_reason": "Cited gemma-metal checkout is absent from this workspace and no committed paired MLX-vs-tessl --evidence artifact exists.",
+      "docs": [
+        "docs/modular-extensions.md"
+      ]
+    },
+    {
+      "id": "spiketrack-coreml-boundary-necks",
+      "status": "retracted",
+      "summary": "2-4x isolated Core ML speedups and 0.89-0.92x fp16 SAM necks (E30)",
+      "evidence": null,
+      "retracted_reason": "Cited SpikeTrack checkout is absent from this workspace and no committed paired --evidence artifact exists.",
+      "docs": [
+        "docs/modular-extensions.md"
+      ]
+    }
+  ]
+}

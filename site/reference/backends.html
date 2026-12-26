@@ -275,7 +275,7 @@
 </li>
 <li><strong>Role:</strong> Deterministic sparse and scan compute kernels (CSR/CSC, SpMV, prefix scans over affine maps, event-driven simulation).
 </li>
-<li><strong>Contract:</strong> Provides fail-closed backend gates (<code>BackendUnavailable</code> rather than silent fallback) and validated sparse operators (<code>SparseOp</code>). Bridges to ojas for sparse gradient masking, sparse attention recompute maps, and event gating.
+<li><strong>Contract:</strong> Provides fail-closed backend gates (<code>BackendUnavailable</code> rather than silent fallback) and validated sparse operators (<code>SparseOp</code>).
 </li>
 <li><strong>Why Separate:</strong> Isolates sparse crossover profiling and heavy property-based testing suites (<code>proptest</code>, mutation suites) from dense neural network training loops.
 </li>

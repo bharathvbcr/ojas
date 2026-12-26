@@ -117,7 +117,7 @@ flowchart TD
 ### 2. `sparsl`: Dedicated Sparse Computing Extension
 - **Workspace Status:** <!--cap:extensions.sparsl.status-->optional; not wired into any ojas workspace manifest<!--/cap-->.
 - **Role:** Deterministic sparse and scan compute kernels (CSR/CSC, SpMV, prefix scans over affine maps, event-driven simulation).
-- **Contract:** Provides fail-closed backend gates (`BackendUnavailable` rather than silent fallback) and validated sparse operators (`SparseOp`). Bridges to ojas for sparse gradient masking, sparse attention recompute maps, and event gating.
+- **Contract:** Provides fail-closed backend gates (`BackendUnavailable` rather than silent fallback) and validated sparse operators (`SparseOp`).
 - **Why Separate:** Isolates sparse crossover profiling and heavy property-based testing suites (`proptest`, mutation suites) from dense neural network training loops.
 
 See [`modular-extensions.md`](modular-extensions.md) for full contracts and design details.

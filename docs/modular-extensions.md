@@ -83,7 +83,7 @@ On Apple Silicon, unified memory allows CPU cores and GPU execution units to acc
 ### Sparse Substrate Interoperability
 <!--cap:extensions.sparsl.interop_note-->Status: `sparsl` is currently optional and not wired into any `ojas` workspace manifest; the interop points below describe the planned extension boundary rather than an in-tree dependency.<!--/cap-->
 
-`sparsl` is designed to interoperate with `ojas` for structured and unstructured sparse neural network execution:
+`sparsl` is designed to interoperate with `ojas` as an optional sparse compute substrate:
 - **Sparse Matrix Formats & Deterministic Kernels:** `sparsl` provides canonical CSR, CSC, and structure-of-arrays representations alongside deterministic SpMV, affine prefix scan, and LIF update kernels.
 - **Fail-Closed Availability:** `sparsl` backends fail closed with `BackendUnavailable` if requested hardware is absent, honoring `ojas`'s core invariant of zero silent fallback.
 
@@ -99,10 +99,12 @@ On Apple Silicon, unified memory allows CPU cores and GPU execution units to acc
 
 ---
 
-## 5. Fusion and Placement: Status and Caveats
+## 5. Fusion and Placement: Architectural Guidelines and Claim Registry
 
-`ojas-metal` maps each `Backend` op onto one or a few kernels, so a model runs as a sequence of dispatches whose outputs go through memory. The qualitative fusion and placement checklist lives in tessl's [`docs/apple-silicon/fusion_and_placement.md`](https://github.com/bharathvbcr/tessl/blob/main/docs/apple-silicon/fusion_and_placement.md).
+`ojas-metal` maps each `Backend` op onto one or a few kernels, so a model runs as a sequence of dispatches whose outputs go through memory. The qualitative placement guidelines and pre-fusion checklist live in tessl's [`docs/apple-silicon/fusion_and_placement.md`](https://github.com/bharathvbcr/tessl/blob/main/docs/apple-silicon/fusion_and_placement.md).
 
-- **External vision and LLM decode figures retracted (unverified in this repo):** Earlier notes in this section quoted Core ML ViT trunk, SAM segmentation head, SAM neck, and Q4 GEMV speedup/bandwidth numbers from external SpikeTrack and gemma-metal checkouts that are not present in this repository, alongside an earlier im2col 3×3 convolution timing taken under heavy machine load without a paired baseline. Those external claims are retracted and unverified in this repo until reproduced by quiet, committed, in-tree paired runs.
+- **Vision at batch 1 and intermediate traffic:** Whole-graph fusion or implicit-GEMM convolutions target workloads where intermediate activation round-trips dominate. Earlier Core ML ViT trunk and segmentation-head speedup numbers (`claim:spiketrack-coreml-vit-trunk`, `claim:spiketrack-coreml-seghead-vs-conv`) are **retracted** in `bench/claims.json`: the cited external SpikeTrack checkout is absent from this workspace, and the isolated 3×3 conv log (`bench/results/2026-10-30-gemm-class/summary.md`, retracted) ran under load averages 7–10 ("not quiet") with no PyTorch or Core ML parity comparison.
+- **LLM decode weight streaming:** Removing dispatch count alone does not guarantee higher decode throughput when weight streaming or inter-kernel gaps dominate; measure per-dispatch GPU timestamps before introducing a megakernel. The earlier Q4 GEMV bandwidth-ceiling parity claim (`claim:gemma-metal-q4-gemv-bandwidth`) is **retracted** in `bench/claims.json` because the cited external Gemma checkout is absent and no committed paired MLX-vs-tessl `--evidence` artifact exists.
+- **Framework boundary copies:** Offloading a subgraph across a Metal ↔ Core ML boundary incurs host readback/re-upload copies unless the crossing tensors stay in shared memory (`SharedBuf`) or execute on the same worker thread. Earlier isolated Core ML and fp16 neck speedup claims (`claim:spiketrack-coreml-boundary-necks`) are **retracted** in `bench/claims.json` pending a committed paired `--evidence` artifact.
 - **Current in-tree `Conv2dTensorOps` caveats:** For 3×3 stride-1 convolutions on Metal, see the committed in-tree artifact `bench/results/2026-11-04-conv2d-tensorops/README.md`, which supersedes the earlier im2col comparison. Note its caveats: `Conv2dTensorOps` is opt-in (`Off` by default via `MetalBackend::set_conv2d_tensorops` / `OJAS_METAL_CONV2D_TENSOROPS`), `f16` mode rounds inputs and weights and fails `conv2d_gemm`'s tighter tolerance by design, and `f32` mode passes the existing convolution tests while remaining slower than MPSGraph on isolated 3×3 shapes.
 - **Fusion belongs in `tessl`.** A fused region or megakernel is a Metal kernel, so by invariant 5 it lands in `tessl`; `ojas-metal` routes the op to it.

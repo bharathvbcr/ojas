@@ -252,7 +252,7 @@
 </li>
 </ol>
 <h3 id="sparse-substrate-interoperability">Sparse Substrate Interoperability <a class="anchor" href="#sparse-substrate-interoperability" aria-label="Link to this section">#</a></h3>
-<p><code>sparsl</code> is designed to interoperate with <code>ojas</code> for structured and unstructured sparse neural network execution:</p>
+<p><code>sparsl</code> is designed to interoperate with <code>ojas</code> as an optional sparse compute substrate:</p>
 <ul>
 <li><strong>Sparse Matrix Formats &amp; Deterministic Kernels:</strong> <code>sparsl</code> provides canonical CSR, CSC, and structure-of-arrays representations alongside deterministic SpMV, affine prefix scan, and LIF update kernels.
 </li>
@@ -274,10 +274,14 @@
 </li>
 </ol>
 <hr>
-<h2 id="5-fusion-and-placement-status-and-caveats">5. Fusion and Placement: Status and Caveats <a class="anchor" href="#5-fusion-and-placement-status-and-caveats" aria-label="Link to this section">#</a></h2>
-<p><code>ojas-metal</code> maps each <code>Backend</code> op onto one or a few kernels, so a model runs as a sequence of dispatches whose outputs go through memory. The qualitative fusion and placement checklist lives in tessl&#39;s <a href="https://github.com/bharathvbcr/tessl/blob/main/docs/apple-silicon/fusion_and_placement.md" rel="noopener"><code>docs/apple-silicon/fusion_and_placement.md</code></a>.</p>
+<h2 id="5-fusion-and-placement-architectural-guidelines-and-claim-registry">5. Fusion and Placement: Architectural Guidelines and Claim Registry <a class="anchor" href="#5-fusion-and-placement-architectural-guidelines-and-claim-registry" aria-label="Link to this section">#</a></h2>
+<p><code>ojas-metal</code> maps each <code>Backend</code> op onto one or a few kernels, so a model runs as a sequence of dispatches whose outputs go through memory. The qualitative placement guidelines and pre-fusion checklist live in tessl&#39;s <a href="https://github.com/bharathvbcr/tessl/blob/main/docs/apple-silicon/fusion_and_placement.md" rel="noopener"><code>docs/apple-silicon/fusion_and_placement.md</code></a>.</p>
 <ul>
-<li><strong>External vision and LLM decode figures retracted (unverified in this repo):</strong> Earlier notes in this section quoted Core ML ViT trunk, SAM segmentation head, SAM neck, and Q4 GEMV speedup/bandwidth numbers from external SpikeTrack and gemma-metal checkouts that are not present in this repository, alongside an earlier im2col 3×3 convolution timing taken under heavy machine load without a paired baseline. Those external claims are retracted and unverified in this repo until reproduced by quiet, committed, in-tree paired runs.
+<li><strong>Vision at batch 1 and intermediate traffic:</strong> Whole-graph fusion or implicit-GEMM convolutions target workloads where intermediate activation round-trips dominate. Earlier Core ML ViT trunk and segmentation-head speedup numbers (<code>claim:spiketrack-coreml-vit-trunk</code>, <code>claim:spiketrack-coreml-seghead-vs-conv</code>) are <strong>retracted</strong> in <code>bench/claims.json</code>: the cited external SpikeTrack checkout is absent from this workspace, and the isolated 3×3 conv log (<code>bench/results/2026-10-30-gemm-class/summary.md</code>, retracted) ran under load averages 7–10 (&#34;not quiet&#34;) with no PyTorch or Core ML parity comparison.
+</li>
+<li><strong>LLM decode weight streaming:</strong> Removing dispatch count alone does not guarantee higher decode throughput when weight streaming or inter-kernel gaps dominate; measure per-dispatch GPU timestamps before introducing a megakernel. The earlier Q4 GEMV bandwidth-ceiling parity claim (<code>claim:gemma-metal-q4-gemv-bandwidth</code>) is <strong>retracted</strong> in <code>bench/claims.json</code> because the cited external Gemma checkout is absent and no committed paired MLX-vs-tessl <code>--evidence</code> artifact exists.
+</li>
+<li><strong>Framework boundary copies:</strong> Offloading a subgraph across a Metal ↔ Core ML boundary incurs host readback/re-upload copies unless the crossing tensors stay in shared memory (<code>SharedBuf</code>) or execute on the same worker thread. Earlier isolated Core ML and fp16 neck speedup claims (<code>claim:spiketrack-coreml-boundary-necks</code>) are <strong>retracted</strong> in <code>bench/claims.json</code> pending a committed paired <code>--evidence</code> artifact.
 </li>
 <li><strong>Current in-tree <code>Conv2dTensorOps</code> caveats:</strong> For 3×3 stride-1 convolutions on Metal, see the committed in-tree artifact <code>bench/results/2026-11-04-conv2d-tensorops/README.md</code>, which supersedes the earlier im2col comparison. Note its caveats: <code>Conv2dTensorOps</code> is opt-in (<code>Off</code> by default via <code>MetalBackend::set_conv2d_tensorops</code> / <code>OJAS_METAL_CONV2D_TENSOROPS</code>), <code>f16</code> mode rounds inputs and weights and fails <code>conv2d_gemm</code>&#39;s tighter tolerance by design, and <code>f32</code> mode passes the existing convolution tests while remaining slower than MPSGraph on isolated 3×3 shapes.
 </li>
@@ -299,7 +303,7 @@
 <li class="sub"><a href="#shared-memory-pools-zero-copy-uma">Shared Memory Pools (Zero-Copy UMA)</a></li>
 <li class="sub"><a href="#sparse-substrate-interoperability">Sparse Substrate Interoperability</a></li>
 <li><a href="#4-invariants-enforced-across-extensions">4. Invariants Enforced Across Extensions</a></li>
-<li><a href="#5-fusion-and-placement-status-and-caveats">5. Fusion and Placement: Status and Caveats</a></li>
+<li><a href="#5-fusion-and-placement-architectural-guidelines-and-claim-registry">5. Fusion and Placement: Architectural Guidelines and Claim Registry</a></li>
 </ol></nav>
   </div>
   <footer class="border-t border-white/10 bg-black py-8 mt-16 text-muted text-xs">

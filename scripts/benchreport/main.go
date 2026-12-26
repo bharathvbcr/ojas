@@ -5429,21 +5429,113 @@ func sweepFit(args []string, w *strings.Builder) (int, error) {
 
 // ---------------------------------------------------------------- check-docs provenance gate
 
-var defaultProvenanceDocs = []string{
-	"README.md",
-	"docs/status.md",
-	"docs/modular-extensions.md",
-	"site/index.html",
+// historicalBenchResults lists dated 2026-10-01..08 historical raw result
+// folders whose dirty/noisy flags are explicitly documented in the historical
+// archive docs (historicalArchiveDocs). They are NEVER exempted in README.md,
+// docs/status.md, site/index.html, docs/modular-extensions.md, or any new doc.
+var historicalBenchResults = map[string]bool{
+	"2026-10-01":               true,
+	"2026-10-01-r2":            true,
+	"2026-10-01-r3b":           true,
+	"2026-10-01-r4-smallops":   true,
+	"2026-10-02-r5":            true,
+	"2026-10-04-sweep":         true,
+	"2026-10-07-muon-bf16":     true,
+	"2026-10-08-decode-before": true,
+}
+
+var historicalArchiveDocs = map[string]bool{
+	"docs/bench-plots.md":                           true,
+	"docs/bench-gpu-vs-torch.md":                    true,
+	"docs/pytorch-parity-plan.md":                   true,
+	"docs/handbook/limitations-and-known-issues.md": true,
+}
+
+type claimsManifest struct {
+	SchemaVersion int           `json:"schema_version"`
+	Repo          string        `json:"repo"`
+	Claims        []claimRecord `json:"claims"`
+}
+
+type claimRecord struct {
+	ID              string   `json:"id"`
+	Status          string   `json:"status"`
+	Summary         string   `json:"summary"`
+	Evidence        string   `json:"evidence"`
+	Artifacts       []string `json:"artifacts"`
+	RetractedReason string   `json:"retracted_reason"`
+	Docs            []string `json:"docs"`
 }
 
 var (
-	reBenchResultRef  = regexp.MustCompile(`bench/results/([A-Za-z0-9][A-Za-z0-9._-]*)(?:/([A-Za-z0-9._/-]+))?(?::([0-9,-]+))?`)
-	reDirtyFiles      = regexp.MustCompile(`(?i)dirty files:\s*([0-9]+)`)
-	reTmpScript       = regexp.MustCompile(`(?:^|[\s"'` + "`" + `(>])(/tmp/[A-Za-z0-9._/-]+)`)
-	reSiblingRepoPath = regexp.MustCompile(`(?:^|[\s"'` + "`" + `(>./])((?:SpikeTrack|gemma-metal)/[A-Za-z0-9._/-]*)`)
-	reProvenanceItem  = regexp.MustCompile("^\\s*-\\s*`([^`]+)`")
-	reRefusedVerdict  = regexp.MustCompile(`(?i)(?:no verdict|refused by bench_paired|"(?:verdict|status)"\s*:\s*"refused")`)
+	reBenchResultRef     = regexp.MustCompile(`bench/results/([A-Za-z0-9][A-Za-z0-9._-]*)(?:/([A-Za-z0-9._/-]+))?(?::([0-9,-]+))?`)
+	reDirtyFiles         = regexp.MustCompile(`(?i)dirty files:\s*([0-9]+)`)
+	reTmpScript          = regexp.MustCompile(`(?:^|[\s"'` + "`" + `(>])(/tmp/[A-Za-z0-9._/-]+)`)
+	reProvenanceItem     = regexp.MustCompile("^\\s*-\\s*`([^`]+)`")
+	reRefusedVerdict     = regexp.MustCompile(`(?i)(?:no verdict|refused by bench_paired|"(?:verdict|status)"\s*:\s*"refused")`)
+	reOpRefusal          = regexp.MustCompile(`^"?(?:CapacityExceeded|Unsupported) \{|^Contract\("preflight refused: `)
+	reSiblingRepoPath    = regexp.MustCompile(`(?:^|[\s"'` + "`" + `(>./])((?:SpikeTrack|gemma-metal)/[^\s"'` + "`" + `)>]*)`)
+	reClaimIDRef         = regexp.MustCompile(`\bclaim:([a-z0-9][a-z0-9._-]*)\b`)
+	reVerifiedBadge      = regexp.MustCompile(`\[V\]`)
+	reCodeSpanV          = regexp.MustCompile("`[^`]*\\[V\\][^`]*`")
+	reActiveSpeedupClaim = regexp.MustCompile(`(?i)(?:\b\d+(?:\.\d+)?\s*[×x]\b|\b\d[\d,]*(?:\.\d+)?\s*GFLOP/s\b|\b\d+(?:\.\d+)?%\s+of\s+(?:the\s+)?(?:bandwidth|peak))`)
+	reStaleSparslClaim   = regexp.MustCompile(`(?i)\b(?:st-gate|gradient\s+pruning|gradient\s+masks?|recompute\s+maps?|recompute\s+masks?)\b`)
 )
+
+// isRefusedVerdict reports whether an artifact line records a refused paired
+// verdict. A measurement row that stopped on a budget or capability refusal
+// also says "status":"refused" (bench/ojas_rows.rs status_of); that is a result
+// the row was meant to show, not a comparison the pairing harness threw out, so
+// it is told apart by the typed error it carries.
+func isRefusedVerdict(line string) bool {
+	if !reRefusedVerdict.MatchString(line) {
+		return false
+	}
+	var row struct {
+		Verdict string `json:"verdict"`
+		Status  string `json:"status"`
+		Error   string `json:"error"`
+	}
+	if json.Unmarshal([]byte(line), &row) != nil {
+		return true
+	}
+	return !(row.Verdict == "" && row.Status == "refused" && reOpRefusal.MatchString(row.Error))
+}
+
+func discoverProvenanceDocs(root string) ([]string, error) {
+	// These two are mandatory: checkDocs fails when it cannot read one.
+	docs := []string{"README.md", "site/index.html"}
+	docsDir := filepath.Join(root, "docs")
+	if info, err := os.Stat(docsDir); err == nil && info.IsDir() {
+		var mdDocs []string
+		err := filepath.WalkDir(docsDir, func(path string, d os.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
+			}
+			rel, err := filepath.Rel(root, path)
+			if err != nil {
+				return err
+			}
+			slashRel := filepath.ToSlash(rel)
+			if d.IsDir() {
+				if slashRel == "bench/results" || strings.HasPrefix(slashRel, "bench/results/") || strings.HasPrefix(slashRel, "docs/bench/results") {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if strings.EqualFold(filepath.Ext(d.Name()), ".md") {
+				mdDocs = append(mdDocs, slashRel)
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, fmt.Errorf("walk docs/: %w", err)
+		}
+		sort.Strings(mdDocs)
+		docs = append(docs, mdDocs...)
+	}
+	return docs, nil
+}
 
 func resolveBenchResultsBase(root, doc string) string {
 	docDir := filepath.Dir(filepath.Join(root, filepath.FromSlash(doc)))
@@ -5471,8 +5563,273 @@ func loadImportedArtifacts(resultsBase string) map[string]bool {
 	return imported
 }
 
+func validateArtifactProvenance(root, resultsBase, refLabel, first, sub, lineSpec string, imported map[string]bool, allowHistorical, allowNonQuiet bool, add func(string)) error {
+	refRel := first
+	if sub != "" {
+		refRel = first + "/" + sub
+	}
+	if imported[refRel] || imported[first] {
+		add(fmt.Sprintf("%s: listed as an imported artifact in PROVENANCE.md", refLabel))
+	}
+
+	firstPath := filepath.Join(resultsBase, first)
+	info, err := os.Stat(firstPath)
+	if err != nil {
+		add(fmt.Sprintf("%s: benchmark artifact does not exist", refLabel))
+		return nil
+	}
+
+	var targets []string
+	targetSeen := make(map[string]bool)
+	addTarget := func(p string) {
+		if !targetSeen[p] {
+			targetSeen[p] = true
+			targets = append(targets, p)
+		}
+	}
+
+	var explicitPath string
+	if !info.IsDir() {
+		if sub != "" {
+			add(fmt.Sprintf("%s: referenced file does not exist", refLabel))
+		} else {
+			explicitPath = firstPath
+			addTarget(firstPath)
+		}
+	} else {
+		if sub != "" {
+			explicitPath = filepath.Join(firstPath, filepath.FromSlash(sub))
+			subInfo, err := os.Stat(explicitPath)
+			if err != nil {
+				add(fmt.Sprintf("%s: referenced file does not exist", refLabel))
+			} else if !subInfo.IsDir() {
+				addTarget(explicitPath)
+			}
+		}
+		for _, name := range []string{"summary.md", "README.md"} {
+			p := filepath.Join(firstPath, name)
+			if subInfo, err := os.Stat(p); err == nil && !subInfo.IsDir() {
+				addTarget(p)
+			}
+		}
+	}
+
+	for _, artPath := range targets {
+		artLines, err := fileLines(artPath)
+		if err != nil {
+			return fmt.Errorf("read %s: %w", artPath, err)
+		}
+		relArt := artPath
+		if rel, err := filepath.Rel(root, artPath); err == nil {
+			relArt = filepath.ToSlash(rel)
+		}
+		if relToBase, err := filepath.Rel(resultsBase, artPath); err == nil {
+			if imported[filepath.ToSlash(relToBase)] || imported[filepath.Base(artPath)] {
+				add(fmt.Sprintf("%s: %s is listed as an imported artifact in PROVENANCE.md", refLabel, relArt))
+			}
+		}
+
+		// 1. Dirty git tree check.
+		if !allowHistorical {
+			for _, al := range artLines {
+				if dm := reDirtyFiles.FindStringSubmatch(al); dm != nil {
+					if n, err := strconv.Atoi(dm[1]); err == nil && n > 0 {
+						add(fmt.Sprintf("%s: %s has dirty git tree (dirty files: %d)", refLabel, relArt, n))
+						break
+					}
+				}
+			}
+		}
+
+		// 2. Uncommitted /tmp/ script path check in artifact.
+		for _, al := range artLines {
+			if tm := reTmpScript.FindStringSubmatch(al); tm != nil {
+				tmpPath := strings.TrimRight(tm[1], ".,;:")
+				add(fmt.Sprintf("%s: %s references uncommitted /tmp/ path %q", refLabel, relArt, tmpPath))
+				break
+			}
+		}
+
+		// 3. Noisy-not-quoted flag check.
+		if !allowHistorical {
+			if lineSpec != "" && artPath == explicitPath {
+				for _, ln := range parseLineSpec(lineSpec) {
+					if ln >= 1 && ln <= len(artLines) && strings.Contains(strings.ToLower(artLines[ln-1]), "noisy - not quoted") {
+						add(fmt.Sprintf("%s: %s:%d is flagged \"noisy - not quoted\"", refLabel, relArt, ln))
+					}
+				}
+			} else if lineSpec == "" {
+				for _, al := range artLines {
+					if strings.Contains(strings.ToLower(al), "noisy - not quoted") {
+						add(fmt.Sprintf("%s: %s contains \"noisy - not quoted\" rows", refLabel, relArt))
+						break
+					}
+				}
+			}
+		}
+
+		// 4. EXCEEDS 10% drift check (case-sensitive: matches the tuning harness flag, not prose).
+		if lineSpec != "" && artPath == explicitPath {
+			for _, ln := range parseLineSpec(lineSpec) {
+				if ln >= 1 && ln <= len(artLines) && strings.Contains(artLines[ln-1], "EXCEEDS 10%") {
+					add(fmt.Sprintf("%s: %s:%d is flagged \"EXCEEDS 10%%\"", refLabel, relArt, ln))
+				}
+			}
+		} else if lineSpec == "" {
+			for _, al := range artLines {
+				if strings.Contains(al, "EXCEEDS 10%") {
+					add(fmt.Sprintf("%s: %s contains \"EXCEEDS 10%%\" drift warning", refLabel, relArt))
+					break
+				}
+			}
+		}
+
+		// 5. Refused paired verdict check.
+		for _, al := range artLines {
+			if isRefusedVerdict(al) {
+				add(fmt.Sprintf("%s: %s records a refused paired verdict", refLabel, relArt))
+				break
+			}
+		}
+
+		// 6. Non-quiet machine check. Only a line that itself retracts the claim
+		// this artifact backed may still cite it.
+		if !allowNonQuiet {
+			for _, al := range artLines {
+				if strings.Contains(strings.ToLower(al), "not quiet") {
+					add(fmt.Sprintf("%s: %s records a non-quiet run (\"not quiet\")", refLabel, relArt))
+					break
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func loadAndValidateClaimsManifest(root string, getImported func(string) map[string]bool, add func(string)) (map[string]claimRecord, map[string]string, map[string]string, error) {
+	claimsByID := make(map[string]claimRecord)
+	verifiedArtifacts := make(map[string]string)
+	retractedArtifacts := make(map[string]string)
+
+	manifestPath := filepath.Join(root, "bench", "claims.json")
+	raw, err := os.ReadFile(manifestPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return claimsByID, verifiedArtifacts, retractedArtifacts, nil
+		}
+		return nil, nil, nil, fmt.Errorf("read bench/claims.json: %w", err)
+	}
+
+	var manifest claimsManifest
+	if err := json.Unmarshal(raw, &manifest); err != nil {
+		add(fmt.Sprintf("bench/claims.json: invalid JSON (%v)", err))
+		return claimsByID, verifiedArtifacts, retractedArtifacts, nil
+	}
+	if manifest.SchemaVersion != 1 {
+		add(fmt.Sprintf("bench/claims.json: unsupported schema_version %d (want 1)", manifest.SchemaVersion))
+	}
+	if len(manifest.Claims) == 0 {
+		add("bench/claims.json: claims list must not be empty")
+		return claimsByID, verifiedArtifacts, retractedArtifacts, nil
+	}
+
+	resultsBase := filepath.Join(root, "bench", "results")
+	imported := getImported(resultsBase)
+
+	for i, c := range manifest.Claims {
+		id := strings.TrimSpace(c.ID)
+		if id == "" {
+			add(fmt.Sprintf("bench/claims.json: claims[%d] missing id", i))
+			continue
+		}
+		if _, dup := claimsByID[id]; dup {
+			add(fmt.Sprintf("bench/claims.json: duplicate claim id %q", id))
+			continue
+		}
+		claimsByID[id] = c
+
+		if strings.TrimSpace(c.Summary) == "" {
+			add(fmt.Sprintf("bench/claims.json: claim %q missing summary", id))
+		}
+		for _, d := range c.Docs {
+			docPath := filepath.Join(root, filepath.FromSlash(d))
+			if info, err := os.Stat(docPath); err != nil || info.IsDir() {
+				add(fmt.Sprintf("bench/claims.json: claim %q lists missing doc %q", id, d))
+			}
+		}
+
+		switch c.Status {
+		case "verified":
+			if !strings.HasPrefix(c.Evidence, "bench/results/") {
+				add(fmt.Sprintf("bench/claims.json: verified claim %q must specify bench/results/ evidence path", id))
+				continue
+			}
+			m := reBenchResultRef.FindStringSubmatch(c.Evidence)
+			if m == nil {
+				add(fmt.Sprintf("bench/claims.json: verified claim %q has invalid evidence path %q", id, c.Evidence))
+				continue
+			}
+			first := strings.TrimRight(m[1], "./")
+			sub := strings.TrimRight(m[2], "./")
+			lineSpec := m[3]
+			var claimViolations []string
+			capture := func(msg string) {
+				claimViolations = append(claimViolations, msg)
+				add(msg)
+			}
+			if err := validateArtifactProvenance(root, resultsBase, fmt.Sprintf("bench/claims.json: claim %q (%s)", id, c.Evidence), first, sub, lineSpec, imported, false, false, capture); err != nil {
+				return nil, nil, nil, err
+			}
+			for _, extra := range c.Artifacts {
+				em := reBenchResultRef.FindStringSubmatch(extra)
+				if em == nil || em[0] != extra {
+					capture(fmt.Sprintf("bench/claims.json: verified claim %q has invalid artifact path %q", id, extra))
+					continue
+				}
+				if err := validateArtifactProvenance(root, resultsBase, fmt.Sprintf("bench/claims.json: claim %q (%s)", id, extra), strings.TrimRight(em[1], "./"), strings.TrimRight(em[2], "./"), em[3], imported, false, false, capture); err != nil {
+					return nil, nil, nil, err
+				}
+			}
+			if len(claimViolations) == 0 {
+				verifiedArtifacts[filepath.ToSlash(c.Evidence)] = id
+				for _, extra := range c.Artifacts {
+					verifiedArtifacts[filepath.ToSlash(extra)] = id
+				}
+			}
+		case "retracted":
+			if strings.TrimSpace(c.RetractedReason) == "" {
+				add(fmt.Sprintf("bench/claims.json: retracted claim %q missing retracted_reason", id))
+			}
+			if c.Evidence != "" {
+				retractedArtifacts[filepath.ToSlash(c.Evidence)] = id
+			}
+			for _, extra := range c.Artifacts {
+				retractedArtifacts[filepath.ToSlash(extra)] = id
+			}
+		case "refused":
+			if !strings.HasPrefix(c.Evidence, "bench/results/") {
+				add(fmt.Sprintf("bench/claims.json: refused claim %q must specify bench/results/ verdict artifact", id))
+				continue
+			}
+			evPath := filepath.Join(root, filepath.FromSlash(c.Evidence))
+			if info, err := os.Stat(evPath); err != nil || info.IsDir() {
+				add(fmt.Sprintf("bench/claims.json: refused claim %q evidence %q does not exist", id, c.Evidence))
+			}
+		default:
+			add(fmt.Sprintf("bench/claims.json: claim %q has invalid status %q (want verified, retracted, or refused)", id, c.Status))
+		}
+	}
+
+	return claimsByID, verifiedArtifacts, retractedArtifacts, nil
+}
+
 func runCheckDocs(root string, stdout, stderr io.Writer) int {
-	violations, err := checkDocs(root, defaultProvenanceDocs)
+	docFiles, err := discoverProvenanceDocs(root)
+	if err != nil {
+		fmt.Fprintf(stderr, "check-docs: %v\n", err)
+		return 1
+	}
+	violations, err := checkDocs(root, docFiles)
 	if err != nil {
 		fmt.Fprintf(stderr, "check-docs: %v\n", err)
 		return 1
@@ -5483,7 +5840,7 @@ func runCheckDocs(root string, stdout, stderr io.Writer) int {
 		}
 		return 1
 	}
-	fmt.Fprintf(stdout, "check-docs: ok (%d docs checked)\n", len(defaultProvenanceDocs))
+	fmt.Fprintf(stdout, "check-docs: ok (%d docs checked)\n", len(docFiles))
 	return 0
 }
 
@@ -5507,6 +5864,11 @@ func checkDocs(root string, docFiles []string) ([]string, error) {
 		return m
 	}
 
+	claimsByID, verifiedArtifacts, retractedArtifacts, err := loadAndValidateClaimsManifest(root, getImported, add)
+	if err != nil {
+		return nil, err
+	}
+
 	for _, doc := range docFiles {
 		docPath := filepath.Join(root, filepath.FromSlash(doc))
 		lines, err := fileLines(docPath)
@@ -5517,14 +5879,45 @@ func checkDocs(root string, docFiles []string) ([]string, error) {
 		imported := getImported(resultsBase)
 		for i, line := range lines {
 			lineNo := i + 1
+			lowerLine := strings.ToLower(line)
+			lineIsRetractedNote := strings.Contains(lowerLine, "retracted") || strings.Contains(lowerLine, "superseded")
+
+			// Sibling-repo path check (SpikeTrack/, gemma-metal/).
+			for _, sm := range reSiblingRepoPath.FindAllStringSubmatch(line, -1) {
+				sibPath := strings.TrimRight(sm[1], ".,;:")
+				add(fmt.Sprintf("%s:%d: external sibling-repo path %q is not verifiable in this repository", doc, lineNo, sibPath))
+			}
+
+			// Stale sparsl unimplemented claim check.
+			if sm := reStaleSparslClaim.FindString(line); sm != "" {
+				add(fmt.Sprintf("%s:%d: stale unimplemented sparsl claim %q", doc, lineNo, sm))
+			}
+
+			// Uncommitted /tmp/ script path check.
 			for _, m := range reTmpScript.FindAllStringSubmatch(line, -1) {
 				tmpPath := strings.TrimRight(m[1], ".,;:")
 				add(fmt.Sprintf("%s:%d: uncommitted /tmp/ script path %q", doc, lineNo, tmpPath))
 			}
-			for _, m := range reSiblingRepoPath.FindAllStringSubmatch(line, -1) {
-				sibPath := strings.TrimRight(m[1], ".,;:")
-				add(fmt.Sprintf("%s:%d: external sibling-repo path %q is not verifiable in this repository", doc, lineNo, sibPath))
+
+			// Claim ID references (claim:<id>).
+			lineHasVerifiedClaim := false
+			for _, cm := range reClaimIDRef.FindAllStringSubmatch(line, -1) {
+				cid := cm[1]
+				rec, ok := claimsByID[cid]
+				if !ok {
+					add(fmt.Sprintf("%s:%d: unknown claim reference %q (not in bench/claims.json)", doc, lineNo, "claim:"+cid))
+					continue
+				}
+				if rec.Status == "verified" {
+					lineHasVerifiedClaim = true
+				} else if rec.Status == "retracted" {
+					if !lineIsRetractedNote && (reVerifiedBadge.MatchString(reCodeSpanV.ReplaceAllString(line, "")) || reActiveSpeedupClaim.MatchString(line)) {
+						add(fmt.Sprintf("%s:%d: retracted claim %q cited with active speedup or [V] label", doc, lineNo, cid))
+					}
+				}
 			}
+
+			// Bench results references.
 			for _, m := range reBenchResultRef.FindAllStringSubmatch(line, -1) {
 				rawRef := m[0]
 				first := strings.TrimRight(m[1], "./")
@@ -5533,138 +5926,29 @@ func checkDocs(root string, docFiles []string) ([]string, error) {
 				if first == "" {
 					continue
 				}
-				refRel := first
+				fullRel := "bench/results/" + first
 				if sub != "" {
-					refRel = first + "/" + sub
+					fullRel += "/" + sub
 				}
-				if imported[refRel] || imported[first] {
-					add(fmt.Sprintf("%s:%d: %s: listed as an imported artifact in PROVENANCE.md", doc, lineNo, rawRef))
+				if _, ok := verifiedArtifacts[fullRel]; ok {
+					lineHasVerifiedClaim = true
 				}
-
-				firstPath := filepath.Join(resultsBase, first)
-				info, err := os.Stat(firstPath)
-				if err != nil {
-					add(fmt.Sprintf("%s:%d: %s: benchmark artifact does not exist", doc, lineNo, rawRef))
-					continue
+				cid, backsRetracted := retractedArtifacts[fullRel]
+				if backsRetracted && !lineIsRetractedNote {
+					add(fmt.Sprintf("%s:%d: %s backs retracted claim %q in bench/claims.json", doc, lineNo, rawRef, cid))
 				}
 
-				var targets []string
-				targetSeen := make(map[string]bool)
-				addTarget := func(p string) {
-					if !targetSeen[p] {
-						targetSeen[p] = true
-						targets = append(targets, p)
-					}
+				allowHistorical := historicalArchiveDocs[doc] && historicalBenchResults[first]
+				refLabel := fmt.Sprintf("%s:%d: %s", doc, lineNo, rawRef)
+				if err := validateArtifactProvenance(root, resultsBase, refLabel, first, sub, lineSpec, imported, allowHistorical, backsRetracted && lineIsRetractedNote, add); err != nil {
+					return nil, err
 				}
+			}
 
-				var explicitPath string
-				if !info.IsDir() {
-					if sub != "" {
-						add(fmt.Sprintf("%s:%d: %s: referenced file does not exist", doc, lineNo, rawRef))
-					} else {
-						explicitPath = firstPath
-						addTarget(firstPath)
-					}
-				} else {
-					if sub != "" {
-						explicitPath = filepath.Join(firstPath, filepath.FromSlash(sub))
-						subInfo, err := os.Stat(explicitPath)
-						if err != nil {
-							add(fmt.Sprintf("%s:%d: %s: referenced file does not exist", doc, lineNo, rawRef))
-						} else if !subInfo.IsDir() {
-							addTarget(explicitPath)
-						}
-					}
-					for _, name := range []string{"summary.md", "README.md"} {
-						p := filepath.Join(firstPath, name)
-						if subInfo, err := os.Stat(p); err == nil && !subInfo.IsDir() {
-							addTarget(p)
-						}
-					}
-				}
-
-				for _, artPath := range targets {
-					artLines, err := fileLines(artPath)
-					if err != nil {
-						return nil, fmt.Errorf("read %s: %w", artPath, err)
-					}
-					relArt := artPath
-					if rel, err := filepath.Rel(root, artPath); err == nil {
-						relArt = filepath.ToSlash(rel)
-					}
-					if relToBase, err := filepath.Rel(resultsBase, artPath); err == nil {
-						if imported[filepath.ToSlash(relToBase)] || imported[filepath.Base(artPath)] {
-							add(fmt.Sprintf("%s:%d: %s: %s is listed as an imported artifact in PROVENANCE.md", doc, lineNo, rawRef, relArt))
-						}
-					}
-
-					// 1. Dirty git tree check.
-					for _, al := range artLines {
-						if dm := reDirtyFiles.FindStringSubmatch(al); dm != nil {
-							if n, err := strconv.Atoi(dm[1]); err == nil && n > 0 {
-								add(fmt.Sprintf("%s:%d: %s: %s has dirty git tree (dirty files: %d)", doc, lineNo, rawRef, relArt, n))
-								break
-							}
-						}
-					}
-
-					// 2. Uncommitted /tmp/ script path check in artifact.
-					for _, al := range artLines {
-						if tm := reTmpScript.FindStringSubmatch(al); tm != nil {
-							tmpPath := strings.TrimRight(tm[1], ".,;:")
-							add(fmt.Sprintf("%s:%d: %s: %s references uncommitted /tmp/ path %q", doc, lineNo, rawRef, relArt, tmpPath))
-							break
-						}
-					}
-
-					// 3. Noisy-not-quoted flag check.
-					if lineSpec != "" && artPath == explicitPath {
-						for _, ln := range parseLineSpec(lineSpec) {
-							if ln >= 1 && ln <= len(artLines) && strings.Contains(strings.ToLower(artLines[ln-1]), "noisy - not quoted") {
-								add(fmt.Sprintf("%s:%d: %s: %s:%d is flagged \"noisy - not quoted\"", doc, lineNo, rawRef, relArt, ln))
-							}
-						}
-					} else if lineSpec == "" {
-						for _, al := range artLines {
-							if strings.Contains(strings.ToLower(al), "noisy - not quoted") {
-								add(fmt.Sprintf("%s:%d: %s: %s contains \"noisy - not quoted\" rows", doc, lineNo, rawRef, relArt))
-								break
-							}
-						}
-					}
-
-					// 4. EXCEEDS 10% drift check (case-sensitive: matches the tuning harness flag, not prose).
-					if lineSpec != "" && artPath == explicitPath {
-						for _, ln := range parseLineSpec(lineSpec) {
-							if ln >= 1 && ln <= len(artLines) && strings.Contains(artLines[ln-1], "EXCEEDS 10%") {
-								add(fmt.Sprintf("%s:%d: %s: %s:%d is flagged \"EXCEEDS 10%%\"", doc, lineNo, rawRef, relArt, ln))
-							}
-						}
-					} else if lineSpec == "" {
-						for _, al := range artLines {
-							if strings.Contains(al, "EXCEEDS 10%") {
-								add(fmt.Sprintf("%s:%d: %s: %s contains \"EXCEEDS 10%%\" drift warning", doc, lineNo, rawRef, relArt))
-								break
-							}
-						}
-					}
-
-					// 5. Refused paired verdict check.
-					for _, al := range artLines {
-						if reRefusedVerdict.MatchString(al) {
-							add(fmt.Sprintf("%s:%d: %s: %s records a refused paired verdict", doc, lineNo, rawRef, relArt))
-							break
-						}
-					}
-
-					// 6. Non-quiet machine caveat check (e.g. load 7-10 logs marked "not quiet").
-					for _, al := range artLines {
-						if strings.Contains(strings.ToLower(al), "not quiet") {
-							add(fmt.Sprintf("%s:%d: %s: %s records a non-quiet run (\"not quiet\")", doc, lineNo, rawRef, relArt))
-							break
-						}
-					}
-				}
+			// [V] verified claim label check (ignore code-span tensor shape `[V]`).
+			lineWithoutCodeV := reCodeSpanV.ReplaceAllString(line, "")
+			if reVerifiedBadge.MatchString(lineWithoutCodeV) && !lineHasVerifiedClaim {
+				add(fmt.Sprintf("%s:%d: unverified [V] label without a verified claim in bench/claims.json", doc, lineNo))
 			}
 		}
 	}

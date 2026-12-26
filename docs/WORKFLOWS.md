@@ -94,15 +94,15 @@ Never run Tier $N+1$ until Tier $N$ passes cleanly. When modifying a core trait 
 ### Fixture Locations
 
 #### 1. Required Activation Fixtures (MANDATORY for `parity_check.sh`)
-- **SAM 3.1 Backbone Activation Fixtures**: `SpikeTrack/fixtures/backbone/visem_22_f0.safetensors` (~3.2 GB)
-  - *Status*: Verified present on disk.
+- **SAM 3.1 Backbone Activation Fixtures**: `$OJAS_SAM_FIXTURES` (for example `visem_22_f0.safetensors`, ~3.2 GB)
+  - *Status*: Supplied via local environment path when running ignored parity tests.
   - *Role*: Contains pre-recorded input activations and ground-truth output activations from PyTorch oracle across ViT trunk and neck layers (`trunk.blocks.*`, `neck.convs.*`). Required for isolated op parity testing.
-- **Pixel Decoder GroupNorm Fixtures**: `SpikeTrack/fixtures/groupnorm/pixel_decoder.safetensors` (~203 MB)
-  - *Status*: Verified present on disk.
+- **Pixel Decoder GroupNorm Fixtures**: `$OJAS_SAM_GROUPNORM_FIXTURES` (for example `pixel_decoder.safetensors`, ~203 MB)
+  - *Status*: Supplied via local environment path when running ignored parity tests.
   - *Role*: Reference input/output activations for GroupNorm layer verification.
 
 #### 2. Model Weights Checkpoint (needed by the weight-bearing op rows; required for M3+ full-model inference)
-- **SAM 3.1 Multiplex Weights**: `SpikeTrack/models/sam3.1/sam3.1_multiplex.safetensors` (~3.5 GB)
+- **SAM 3.1 Multiplex Weights**: `$OJAS_SAM_WEIGHTS` (for example `sam3.1_multiplex.safetensors`, ~3.5 GB)
   - *Status*: `parity_check.sh` resolves this path optionally (`# Resolve Weights (optional)`, `scripts/parity_check.sh:228`), but a full run needs it.
   - *Note*: The script runs the suites with `--ignored` (`scripts/parity_check.sh:336`, `:369`). `weights()` panics when `OJAS_SAM_WEIGHTS` is unset (`ojas-oracle/tests/sam_fixtures_cpu.rs:50-53`), so the four weight-bearing rows (`layer_norm` with the true affine, `linear_bias`, `conv2d` and `conv_transpose2d`, `sam_fixtures_cpu.rs:217-243`) fail a full run without the weights, and the GroupNorm test panics on its own env var (`OJAS_SAM_GROUPNORM_FIXTURES`, `:245-249`), which is a separate requirement from the weights. `--op` is passed to cargo as a test-name filter (`scripts/parity_check.sh:333-334`, `:366-367`), so without the weights only an `--op` value that matches some other parity test but none of the four weight-bearing tests can pass (an `--op` that matches no test is itself an error, `scripts/parity_check.sh:307-308`). Full model weights will be staged during Milestone 3 full-model integration.
 
@@ -180,6 +180,6 @@ SpikeTrack  ──>  ojas (ojas-core, ojas-cpu, ojas-metal, ojas-io)  ──>  t
 1. **Pre-flight Collision Detection**:
    Before modifying shared interface contracts (`ojas-core/src/backend.rs`, `tessl/src/runtime.rs`), run `gitpulse_collision_risk` across all three repositories to detect in-flight edits in other worktrees.
 2. **Sibling Path Hygiene**:
-   Ensure `SpikeTrack/Cargo.toml` points to clean, active checkouts (`../ojas/` rather than detached temporary worktrees).
+   Ensure downstream `Cargo.toml` files point to clean, active checkouts (`../ojas/` rather than detached temporary worktrees).
 3. **Worktree Pruning**:
    Keep worktree count bounded. Avoid dirty uncommitted files across inactive worktrees.
