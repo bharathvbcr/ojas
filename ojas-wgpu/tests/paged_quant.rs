@@ -1437,3 +1437,67 @@ fn paged_kv_attention_covers_lane_counts_and_refuses_wide_heads() {
         }
     }
 }
+
+/// Write `heads` (one token per head row, one kv head) as Q8 on both backends
+/// and compare every pool word.
+fn assert_q8_write_matches_cpu(label: &str, vals: &[f32], head_dim: usize) {
+    let g = gpu();
+    let c = cpu();
+    let n = vals.len() / head_dim;
+    let page = KvPageDType::Q8;
+    let src = Tensor::from_f32(vals, &[n, 1, head_dim], host_budget()).unwrap();
+    let ids: Vec<u32> = (0..n as u32).collect();
+    let slots = host_u32(&ids, &[n]);
+    let mut c_pool = KvBlockPool::new(&c, 1, n, 1, 1, head_dim, page).unwrap();
+    let mut g_pool = KvBlockPool::new(g, 1, n, 1, 1, head_dim, page).unwrap();
+    let (ck, _) = c_pool.layer_mut(0).unwrap();
+    c.paged_kv_write(ck, &src, &slots, 1, page).unwrap();
+    let (gk, _) = g_pool.layer_mut(0).unwrap();
+    g.paged_kv_write(gk, &up(&src), &up(&slots), 1, page)
+        .unwrap();
+    let got = g.download(gk).unwrap();
+    assert_page_pool_bits_eq(label, page, &got, ck);
+}
+
+/// WGSL `/` is only good to 2.5 ULP, and Metal's `max / 127` was one ULP off
+/// the CPU's. Sweep the significand and the exponent of the head maximum.
+#[test]
+fn paged_kv_write_q8_scale_is_correctly_rounded() {
+    let head_dim = 4usize;
+    let mut vals = Vec::new();
+    for i in 0..4096u32 {
+        let exp = 127 - 40 + i % 81;
+        let max = f32::from_bits((exp << 23) | (i.wrapping_mul(0x9E37_79B1) >> 9));
+        vals.extend([max, -max * 0.7, max * 0.3, 0.0]);
+    }
+    // Exact quotients and the ends of a binade.
+    for max in [127.0, 254.0, 1.0, 2.0, 1.999_999_9, 1.000_000_1, 63.5] {
+        vals.extend([-max, max * 0.5, max * 0.25, max * 0.1]);
+    }
+    assert_q8_write_matches_cpu("scale sweep", &vals, head_dim);
+}
+
+/// The CPU rounds a half code away from zero; WGSL `round` goes to even.
+#[test]
+fn paged_kv_write_q8_rounds_half_codes_away_from_zero() {
+    // A maximum of 127 makes the scale exactly 1, so these are exact ties.
+    let vals = [
+        127.0,
+        0.5,
+        -0.5,
+        1.5,
+        2.5,
+        -2.5,
+        4.5,
+        -126.5, //
+        -127.0,
+        0.499_999_97,
+        -0.499_999_97,
+        3.5,
+        -4.5,
+        6.5,
+        100.5,
+        0.0,
+    ];
+    assert_q8_write_matches_cpu("half codes", &vals, 8);
+}

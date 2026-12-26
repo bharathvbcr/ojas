@@ -78,6 +78,43 @@ fn paged_kv_write_bf16(
     pkv_pool_rw[slot * words_per_tok + rem] = (b0 & 0xffffu) | ((b1 & 0xffffu) << 16u);
 }
 
+// Correctly rounded (ties to even) a / b for positive, normal, finite f32
+// operands whose quotient is normal. WGSL's `/` is only good to 2.5 ULP
+// (15.7.4.1), and Metal's `max_abs / 127.0` does miss the CPU's by one, so the
+// significands are divided in integers.
+fn pkv_div(a: f32, b: f32) -> f32 {
+    let a_bits = bitcast<u32>(a);
+    let b_bits = bitcast<u32>(b);
+    let mb = (b_bits & 0x7fffffu) | 0x800000u;
+    var rem = (a_bits & 0x7fffffu) | 0x800000u;
+    var e = i32(a_bits >> 23u) - i32(b_bits >> 23u) + 127;
+    if (rem < mb) {
+        rem = rem << 1u;
+        e = e - 1;
+    }
+    // rem / mb is in [1, 2): 24 significand bits, then the round bit.
+    var q = 0u;
+    for (var i = 0u; i < 25u; i = i + 1u) {
+        q = q << 1u;
+        if (rem >= mb) {
+            rem = rem - mb;
+            q = q | 1u;
+        }
+        rem = rem << 1u;
+    }
+    let round_up = (q & 1u) != 0u && (rem != 0u || (q & 2u) != 0u);
+    // A carry out of the significand moves into the exponent, as it should.
+    let sig = (q >> 1u) + select(0u, 1u, round_up);
+    return bitcast<f32>((u32(e) << 23u) + (sig - 0x800000u));
+}
+
+// Round to nearest, halves away from zero, as Rust's `f32::round` does. WGSL's
+// `round` sends halves to even. `x - trunc(x)` is exact.
+fn pkv_round(x: f32) -> f32 {
+    let t = trunc(x);
+    return t + select(0.0, sign(x), abs(x - t) >= 0.5);
+}
+
 // pw(0) = N * Hkv (one thread per (token, kv_head))
 // pw(1) = Hkv
 // pw(2) = D (head_dim)
@@ -113,8 +150,17 @@ fn paged_kv_write_q8(
         report(v);
         max_abs = max(max_abs, abs(v));
     }
-    let scale = select(0.0, max_abs / 127.0, max_abs > 0.0);
-    let inv = select(0.0, 1.0 / scale, scale > 0.0);
+    // Bit for bit `ojas_core::pack_q8_head`. A maximum below 2^-118 could leave
+    // the normal range, where WGSL may flush anyway, so it keeps `/`.
+    var scale = 0.0;
+    var inv = 0.0;
+    if (max_abs >= 0x1p-118) {
+        scale = pkv_div(max_abs, 127.0);
+        inv = pkv_div(1.0, scale);
+    } else if (max_abs > 0.0) {
+        scale = max_abs / 127.0;
+        inv = select(0.0, 1.0 / scale, scale > 0.0);
+    }
     pkv_pool_rw[dst_base] = bitcast<u32>(scale);
     let n_words = (d + 3u) / 4u;
     for (var w = 0u; w < n_words; w = w + 1u) {
@@ -122,7 +168,7 @@ fn paged_kv_write_q8(
         for (var lane = 0u; lane < 4u; lane = lane + 1u) {
             let k = w * 4u + lane;
             if (k < d) {
-                let q = clamp(round(pkv_src[src_base + k] * inv), -127.0, 127.0);
+                let q = clamp(pkv_round(pkv_src[src_base + k] * inv), -127.0, 127.0);
                 let qi = i32(q);
                 packed = packed | ((u32(qi) & 0xffu) << (lane * 8u));
             }
