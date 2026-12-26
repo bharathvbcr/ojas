@@ -133,35 +133,45 @@ pub(crate) fn conv1d_silu_backward(
             Ok(())
         })?;
         let min_channels = (ROW_MIN_ELEMS / rows.max(1)).max(1);
-        scoped::reduce_into(exec, gw, channels, width, min_channels, |cs, sums| {
-            // Tap-major sums (`[j][k]`), so the inner loop reads and writes
-            // contiguously; transposed into `gw`'s `[c, j]` at the end.
-            let n = cs.len();
-            let mut tap_major = Scratch::try_alloc(width * n, budget)?;
-            let acc = tap_major.as_mut_slice();
-            for b in 0..batch {
-                for t in 0..time {
-                    let row = (b * time + t) * channels + cs.start;
-                    for j in 0..width {
-                        // Source time t + j - (width - 1), skipped below 0.
-                        let Some(src) = (t + j).checked_sub(width - 1) else {
-                            continue;
-                        };
-                        let from = (b * time + src) * channels + cs.start;
-                        let terms = da[row..row + n].iter().zip(&x[from..from + n]);
-                        for (sum, (&dv, &xv)) in acc[j * n..(j + 1) * n].iter_mut().zip(terms) {
-                            *sum += dv * xv;
+        // Every piece's tap-major sums, charged once before the pass: the
+        // pieces may run at once, so a per-piece charge would make the peak
+        // depend on how many overlap.
+        let mut tap_major = Scratch::try_alloc(gw.len(), budget)?;
+        let outs = [gw, tap_major.as_mut_slice()];
+        scoped::reduce_into_n(
+            exec,
+            outs,
+            channels,
+            [width, width],
+            min_channels,
+            |cs, [sums, acc]| {
+                // Tap-major sums (`[j][k]`), so the inner loop reads and writes
+                // contiguously; transposed into `gw`'s `[c, j]` at the end.
+                let n = cs.len();
+                for b in 0..batch {
+                    for t in 0..time {
+                        let row = (b * time + t) * channels + cs.start;
+                        for j in 0..width {
+                            // Source time t + j - (width - 1), skipped below 0.
+                            let Some(src) = (t + j).checked_sub(width - 1) else {
+                                continue;
+                            };
+                            let from = (b * time + src) * channels + cs.start;
+                            let terms = da[row..row + n].iter().zip(&x[from..from + n]);
+                            for (sum, (&dv, &xv)) in acc[j * n..(j + 1) * n].iter_mut().zip(terms) {
+                                *sum += dv * xv;
+                            }
                         }
                     }
                 }
-            }
-            for (k, out) in sums.chunks_exact_mut(width).enumerate() {
-                for (j, value) in out.iter_mut().enumerate() {
-                    *value = acc[j * n + k];
+                for (k, out) in sums.chunks_exact_mut(width).enumerate() {
+                    for (j, value) in out.iter_mut().enumerate() {
+                        *value = acc[j * n + k];
+                    }
                 }
-            }
-            Ok(())
-        })?;
+                Ok(())
+            },
+        )?;
         Ok(())
     })?;
     Ok((gx, gw))
@@ -274,36 +284,44 @@ pub(crate) fn conv1d_silu_packed_backward(
             Ok(())
         })?;
         let min_channels = (ROW_MIN_ELEMS / rows.max(1)).max(1);
-        scoped::reduce_into(exec, gw, channels, width, min_channels, |cs, sums| {
-            let n = cs.len();
-            let mut tap_major = Scratch::try_alloc(width * n, budget)?;
-            let acc = tap_major.as_mut_slice();
-            for seg in cu_seqlens.windows(2) {
-                let (seg_start, seg_end) = (seg[0] as usize, seg[1] as usize);
-                for t in seg_start..seg_end {
-                    let row = t * channels + cs.start;
-                    for j in 0..width {
-                        let Some(src) = (t + j).checked_sub(width - 1) else {
-                            continue;
-                        };
-                        if src < seg_start {
-                            continue;
-                        }
-                        let from = src * channels + cs.start;
-                        let terms = da[row..row + n].iter().zip(&x[from..from + n]);
-                        for (sum, (&dv, &xv)) in acc[j * n..(j + 1) * n].iter_mut().zip(terms) {
-                            *sum += dv * xv;
+        // Charged once before the pass, as in `conv1d_silu_backward`.
+        let mut tap_major = Scratch::try_alloc(gw.len(), budget)?;
+        let outs = [gw, tap_major.as_mut_slice()];
+        scoped::reduce_into_n(
+            exec,
+            outs,
+            channels,
+            [width, width],
+            min_channels,
+            |cs, [sums, acc]| {
+                let n = cs.len();
+                for seg in cu_seqlens.windows(2) {
+                    let (seg_start, seg_end) = (seg[0] as usize, seg[1] as usize);
+                    for t in seg_start..seg_end {
+                        let row = t * channels + cs.start;
+                        for j in 0..width {
+                            let Some(src) = (t + j).checked_sub(width - 1) else {
+                                continue;
+                            };
+                            if src < seg_start {
+                                continue;
+                            }
+                            let from = src * channels + cs.start;
+                            let terms = da[row..row + n].iter().zip(&x[from..from + n]);
+                            for (sum, (&dv, &xv)) in acc[j * n..(j + 1) * n].iter_mut().zip(terms) {
+                                *sum += dv * xv;
+                            }
                         }
                     }
                 }
-            }
-            for (k, out) in sums.chunks_exact_mut(width).enumerate() {
-                for (j, value) in out.iter_mut().enumerate() {
-                    *value = acc[j * n + k];
+                for (k, out) in sums.chunks_exact_mut(width).enumerate() {
+                    for (j, value) in out.iter_mut().enumerate() {
+                        *value = acc[j * n + k];
+                    }
                 }
-            }
-            Ok(())
-        })?;
+                Ok(())
+            },
+        )?;
         Ok(())
     })?;
     Ok((gx, gw))

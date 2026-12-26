@@ -464,12 +464,29 @@ mod tests {
         let run = |reduce: bool| {
             let caller = std::thread::current().id();
             let mut out = vec![0.0f32; len];
+            // Pieces are claimed dynamically, so a trivial piece could all
+            // be taken by the caller before a spawned thread starts. In the
+            // reduction run the caller's piece waits (bounded) until another
+            // thread has run one, so the check below does not depend on
+            // scheduling; the inline run never waits.
+            let spawned_ran = std::sync::atomic::AtomicBool::new(false);
             let parts = with(4, |e| {
                 let task = |range: Range<usize>, part: &mut [f32]| {
                     for (v, i) in part.iter_mut().zip(range.clone()) {
                         *v = i as f32;
                     }
-                    Ok((range, std::thread::current().id() != caller))
+                    let off = std::thread::current().id() != caller;
+                    if off {
+                        spawned_ran.store(true, Ordering::SeqCst);
+                    } else if reduce {
+                        let start = std::time::Instant::now();
+                        while !spawned_ran.load(Ordering::SeqCst)
+                            && start.elapsed() < std::time::Duration::from_secs(30)
+                        {
+                            std::thread::yield_now();
+                        }
+                    }
+                    Ok((range, off))
                 };
                 if reduce {
                     reduce_into(e, &mut out, len, 1, min_chunk, task)
