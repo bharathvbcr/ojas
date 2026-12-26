@@ -60,7 +60,7 @@ Groups follow the `docCategory` map in `scripts/sitegen/main.go:59-72`. A "Histo
 | [adaptive-resources.md](../adaptive-resources.md) | Audit of host probing and resource planning, recorded 2026-10-02 on an M5 Pro, with verified/inferred/unverified labels |
 | [data-formats.md](../data-formats.md) | The image dataset formats `ojas-data` reads (MNIST idx, CIFAR-10), std-only; PNG and JPEG are not supported |
 | [adapter-checkpoint.md](../adapter-checkpoint.md) | Layout version 1 of the Qwen3.5 Tape LoRA adapter checkpoint that Lappi's converter reads |
-| [modular-extensions.md](../modular-extensions.md) | Roles of ojas, tessl and sparsl, why separate checkouts, integration contracts, invariants across extensions (§3 sparse interop is not backed by code, see drift) |
+| [modular-extensions.md](../modular-extensions.md) | Roles of ojas, tessl and sparsl, why separate checkouts, integration contracts, invariants across extensions (sparsl is not linked from ojas code, see drift) |
 | [io-ownership.md](../io-ownership.md) | Owner decision of 2026-11-01: ojas owns safetensors, JSON and NPY IO and checkpoints; tessl re-exports it |
 
 ### Status and plans
@@ -146,4 +146,4 @@ Sitegen's "crates" category is one README per workspace member plus the project 
 
 | Doc | Says | Code says |
 | :--- | :--- | :--- |
-| `docs/modular-extensions.md:98-101` | sparsl masks gate ojas recompute and prune ojas-autograd gradients | no `.rs` or `.go` file in ojas mentions sparsl, no ojas manifest depends on it, and sparsl's `src` does not mention ojas (`rg -uu`, build dirs excluded); these are aspirational |
+| `AGENTS.md:36` | sparsl provides masks for sparse recompute | nothing in ojas uses them: no `.rs` or `.go` file in ojas mentions sparsl, no ojas manifest depends on it, and sparsl's `src` does not mention ojas (`rg -uu`, build dirs excluded) |

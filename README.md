@@ -53,7 +53,7 @@ ojas pairs a compile-time safe Rust engine with an in-process Go API via `gusset
 - `ojas-infer` decodes a nanolab-architecture model with `CpuGpt` on the CPU and with `DeviceDecoder` on any `Backend` (`ojas-infer/src/device.rs:42`; `ojas-infer/README.md` runs it on wgpu and Metal), greedy or sampled (top-k rows, temperature, top-p), with a sliding-window KV cache ring.
 - `ojas-data` streams token binary formats (`u16`/`u32`), resumable batch sampling with counter-based RNG, and provides an optimized GPT-2 BPE tokenizer with byte and lossy decoding, pre-token caching, and output capping.
 - CUDA is not part of this repository: a separate, private CUDA extension builds on these crates from outside, and no crate here depends on it.
-- Qwen3.5 trains on the `Tape` through `ojas_model::qwen35::TapeStepProvider` (CPU or Metal). `ojas-qwen35` (compiles on all platforms; on macOS `config` additionally cross-checks against `tessl`'s reader) holds the host-neutral half of that route: the config reader, tensor names, optimizer groups and the state-directory format. It has no training step: the tessl whole-step provider was retired (decision D5, `ojas-qwen35/src/lib.rs:4-12`).
+- Qwen3.5 trains on the `Tape` through `ojas_model::qwen35::TapeStepProvider` (CPU or Metal). `ojas-qwen35` (compiles on all platforms, with no `tessl` dependency) holds the host-neutral half of that route: the config reader, tensor names, optimizer groups and the state-directory format. It has no training step: the tessl whole-step provider was retired (decision D5, `ojas-qwen35/src/lib.rs:4-12`).
 - Metal `bf16` accumulation (`MetalBackend::with_bf16_accumulation(true)` / `set_bf16_accumulation(true)`): step-by-step nearest-even `bf16` accumulation on the Metal GPU across linear/GEMM (`ojas_gemm_bf16_accum`), spatial and hybrid convolutions (`conv2d` im2col/pointwise/depthwise, `conv_transpose2d`, and `causal_conv1d_silu` forward and backward), attention (`causal_sdpa`, flash/split-K/scalar general attention, `cached_attention`; attention backward refuses under this mode with `OjasError::Unsupported`), per-head sigmoid gate, all normalization forwards and backwards (`rms_norm`, `layer_norm`, `channel_layer_norm`, `group_norm`, `gated_rms_norm`), softmax and cross-entropy (`softmax_forward`/`_backward`, `cross_entropy_mean`, `linear_cross_entropy_mean`), sequence mean and L2 normalization (`seq_mean_forward`, `l2_normalize_forward`/`_backward`), pooling and interpolation (`max_pool2d_backward`, `interpolate_bilinear_forward`), `embedding_backward`, broadcast/bias/residual/value-residual/GDN-decay reductions and sums, `accumulate_grad`, and `muon_ns5_step`, while keeping default `f32` accumulation when off.
 
 Model coverage by backend. A cell says "yes" only where a test in the repository constructs that backend and runs that model (read at bfc24e5; none of those tests was re-run for this table):
@@ -156,9 +156,9 @@ flowchart TD
         Infer["ojas-infer\n(Autoregressive Decoding, KV Cache, Logit Validation)"]
         Autograd["ojas-autograd\n(Dynamic Reverse-Mode Tape & f64 Gradcheck)"]
         Model["ojas-model\n(nanolab GPT written once: spec, init, Graph block, Trainer, checkpoint dir)"]
-        Qwen35["ojas-qwen35\n(Qwen3.5 config, tensor names, optimizer groups, state format; all platforms, tessl cross-check on macOS; no step)"]
+        Qwen35["ojas-qwen35\n(Qwen3.5 config, tensor names, optimizer groups, state format; all platforms; no step)"]
         Train["ojas-train\n(Training loop, schedules, recipes; re-exports the StepProvider contract)"]
-        Cluster["ojas-cluster\n(e-means and Lloyd's k-means; CPU SIMD, Metal via tessl on macOS)"]
+        Cluster["ojas-cluster\n(e-means and Lloyd's k-means; CPU SIMD; Metal only through a registered provider)"]
     end
 
     subgraph CoreEngine["Tensor Substrate & System Types"]
@@ -564,7 +564,7 @@ command: read it from the files named below.
 
 ## Verification & Test Commands
 
-The per-crate command below is how the counts above were produced (see `docs/data/test-runs.json`). CI gates on `cargo clippy --workspace --all-targets -- -D warnings` and `./scripts/fmt_check.sh`. Everything builds from a single checkout of this repository. The real Metal tests need macOS with a Metal 4 GPU; `tessl` compiles as an empty stub off macOS, while `ojas-qwen35` compiles on all platforms (with macOS-only `tessl` config cross-checks).
+The per-crate command below is how the counts above were produced (see `docs/data/test-runs.json`). CI gates on `cargo clippy --workspace --all-targets -- -D warnings` and `./scripts/fmt_check.sh`. Everything builds from a single checkout of this repository. The Metal backend and its tests live in the `tessl` repository and need macOS with a Metal 4 GPU; `ojas-qwen35` compiles on all platforms.
 
 ```bash
 # Run one crate's suite in release mode (how docs/status.md counts are taken)

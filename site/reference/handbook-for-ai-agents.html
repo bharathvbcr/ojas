@@ -214,7 +214,7 @@
 <tr><td><code>ojas-model</code>, <code>ojas-train</code>, <code>ojas-infer</code></td><td>The nanolab GPT, its trainer and recipes, decoding. <code>TapeStepProvider</code> is defined in <code>ojas-model/src/qwen35/step_provider.rs:627</code></td><td></td></tr>
 <tr><td><code>ojas-capi</code>, <code>ojas-gusset-engine</code></td><td>The in-process C and Go surface; the static library cgo links</td><td><code>go/</code> is the Go module</td></tr>
 <tr><td><code>ojas-qwen35</code></td><td>Host-neutral Qwen3.5 route: config reader, tensor names, optimizer groups, state directory</td><td>No step of its own; training is the <code>Tape</code> via <code>TapeStepProvider</code></td></tr>
-<tr><td><code>ojas-cluster</code></td><td>Scaling-law e-means and Lloyd&#39;s k-means on CPU SIMD, and on Metal through tessl</td><td></td></tr>
+<tr><td><code>ojas-cluster</code></td><td>Scaling-law e-means and Lloyd&#39;s k-means on CPU SIMD; Metal only through a provider registered in <code>ojas_cluster::provider</code> (<code>ojas-cluster-metal</code> in tessl)</td><td></td></tr>
 <tr><td><code>ojas-test-support</code></td><td>Dev-only helpers for test binaries: counting allocators, splitmix64, seeded generators, a comparator that refuses NaN (<code>ojas-test-support/src/lib.rs:1-12</code>)</td><td>Missing from the <code>AGENTS.md</code> table; use it as a <code>[dev-dependencies]</code> path dependency only</td></tr>
 </tbody></table></div>
 <p>Directories that are not workspace members: <code>backups/</code>, <code>tmp/</code>, <code>tools/</code>, <code>site/</code> (generated). Treat <code>backups/</code> as scratch from other sessions: it holds copies of older files, and a search that lands there is reading stale code.</p>

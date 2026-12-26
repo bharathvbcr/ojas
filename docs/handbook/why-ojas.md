@@ -138,4 +138,4 @@ Everything here is a pointer with its provenance; the pages named are the canoni
 
 | Doc | Says | Code says |
 | :--- | :--- | :--- |
-| `docs/modular-extensions.md:98-101` | sparsl masks gate ojas recompute and prune gradients | no code links the two repos (above) |
+| `AGENTS.md:36` | sparsl provides masks for sparse recompute | no code links the two repos (above) |

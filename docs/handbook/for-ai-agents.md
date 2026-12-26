@@ -41,7 +41,7 @@ ojas is a Cargo workspace (`Cargo.toml` lists the members) plus a Go module in `
 | `ojas-model`, `ojas-train`, `ojas-infer` | The nanolab GPT, its trainer and recipes, decoding. `TapeStepProvider` is defined in `ojas-model/src/qwen35/step_provider.rs:627` | |
 | `ojas-capi`, `ojas-gusset-engine` | The in-process C and Go surface; the static library cgo links | `go/` is the Go module |
 | `ojas-qwen35` | Host-neutral Qwen3.5 route: config reader, tensor names, optimizer groups, state directory | No step of its own; training is the `Tape` via `TapeStepProvider` |
-| `ojas-cluster` | Scaling-law e-means and Lloyd's k-means on CPU SIMD, and on Metal through tessl | |
+| `ojas-cluster` | Scaling-law e-means and Lloyd's k-means on CPU SIMD; Metal only through a provider registered in `ojas_cluster::provider` (`ojas-cluster-metal` in tessl) | |
 | `ojas-test-support` | Dev-only helpers for test binaries: counting allocators, splitmix64, seeded generators, a comparator that refuses NaN (`ojas-test-support/src/lib.rs:1-12`) | Missing from the `AGENTS.md` table; use it as a `[dev-dependencies]` path dependency only |
 
 Directories that are not workspace members: `backups/`, `tmp/`, `tools/`, `site/` (generated). Treat `backups/` as scratch from other sessions: it holds copies of older files, and a search that lands there is reading stale code.

@@ -246,7 +246,7 @@
 <tr><td><a href="adaptive-resources.html">adaptive-resources.md</a></td><td>Audit of host probing and resource planning, recorded 2026-10-02 on an M5 Pro, with verified/inferred/unverified labels</td></tr>
 <tr><td><a href="data-formats.html">data-formats.md</a></td><td>The image dataset formats <code>ojas-data</code> reads (MNIST idx, CIFAR-10), std-only; PNG and JPEG are not supported</td></tr>
 <tr><td><a href="adapter-checkpoint.html">adapter-checkpoint.md</a></td><td>Layout version 1 of the Qwen3.5 Tape LoRA adapter checkpoint that Lappi&#39;s converter reads</td></tr>
-<tr><td><a href="modular-extensions.html">modular-extensions.md</a></td><td>Roles of ojas, tessl and sparsl, why separate checkouts, integration contracts, invariants across extensions (§3 sparse interop is not backed by code, see drift)</td></tr>
+<tr><td><a href="modular-extensions.html">modular-extensions.md</a></td><td>Roles of ojas, tessl and sparsl, why separate checkouts, integration contracts, invariants across extensions (sparsl is not linked from ojas code, see drift)</td></tr>
 <tr><td><a href="io-ownership.html">io-ownership.md</a></td><td>Owner decision of 2026-11-01: ojas owns safetensors, JSON and NPY IO and checkpoints; tessl re-exports it</td></tr>
 </tbody></table></div>
 <h3 id="status-and-plans">Status and plans <a class="anchor" href="#status-and-plans" aria-label="Link to this section">#</a></h3>
@@ -330,7 +330,7 @@
 <div class="table-wrap"><table>
 <thead><tr><th>Doc</th><th>Says</th><th>Code says</th></tr></thead>
 <tbody>
-<tr><td><code>docs/modular-extensions.md:98-101</code></td><td>sparsl masks gate ojas recompute and prune ojas-autograd gradients</td><td>no <code>.rs</code> or <code>.go</code> file in ojas mentions sparsl, no ojas manifest depends on it, and sparsl&#39;s <code>src</code> does not mention ojas (<code>rg -uu</code>, build dirs excluded); these are aspirational</td></tr>
+<tr><td><code>AGENTS.md:36</code></td><td>sparsl provides masks for sparse recompute</td><td>nothing in ojas uses them: no <code>.rs</code> or <code>.go</code> file in ojas mentions sparsl, no ojas manifest depends on it, and sparsl&#39;s <code>src</code> does not mention ojas (<code>rg -uu</code>, build dirs excluded)</td></tr>
 </tbody></table></div>
       </article>
       <p class="ref-source">Rendered from <a href="https://github.com/bharathvbcr/ojas/blob/main/docs/handbook/README.md" rel="noopener"><code>docs/handbook/README.md</code></a>. If this page and the repository disagree, the repository wins.</p>

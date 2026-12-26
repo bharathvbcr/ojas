@@ -329,10 +329,10 @@
     subgraph Layer3[&#34;3. Models, Autograd &amp; High-Level Primitives&#34;]
         Infer[&#34;ojas-infer (KV Cache, Greedy and Sampled Decode, Logit Guard; CpuGpt on the CPU, DeviceDecoder on any Backend)&#34;]
         Model[&#34;ojas-model (nanolab GPT written once: spec, init, Graph block, Eval, Trainer, checkpoint dir)&#34;]
-        Qwen35[&#34;ojas-qwen35 (Qwen3.5 config, tensor names, optimizer groups, state format; all platforms, tessl cross-check on macOS; no step: TapeStepProvider in ojas-model)&#34;]
+        Qwen35[&#34;ojas-qwen35 (Qwen3.5 config, tensor names, optimizer groups, state format; all platforms; no step: TapeStepProvider in ojas-model)&#34;]
         Autograd[&#34;ojas-autograd (Reverse-Mode Tape; uploads on GPU)&#34;]
         Train[&#34;ojas-train (Training loop, schedules, recipes; re-exports the StepProvider contract from ojas-core)&#34;]
-        Cluster[&#34;ojas-cluster (e-means and Lloyd&#39;s k-means; CPU SIMD, Metal via tessl on macOS)&#34;]
+        Cluster[&#34;ojas-cluster (e-means and Lloyd&#39;s k-means; CPU SIMD; Metal only through a registered provider)&#34;]
     end
 
     subgraph Layer2[&#34;2. Hardware Compute Acceleration Backends&#34;]
@@ -357,7 +357,7 @@
     Layer3 --&gt; Layer2
     Layer2 --&gt; Layer1
     Layer3 --&gt; Layer1</pre><figcaption id="diagram-3-title">Five-layer ojas framework decomposition</figcaption></figure>
-<p>Inside layer 3, <code>ojas-model</code> sits on <code>ojas-autograd</code>, <code>ojas-io</code> and <code>ojas-data</code>, and <code>ojas-infer</code> sits on <code>ojas-model</code>. <code>ojas-capi</code> depends on the model, inference, io, data, cpu, wgpu, metal and device crates. <code>ojas-qwen35</code> depends on <code>ojas-core</code>, <code>ojas-io</code>, and <code>ojas-model</code> across all platforms (plus <code>tessl</code> on macOS for config cross-checks), so all of its modules compile on every platform (<code>ojas-qwen35/src/lib.rs:25-26</code>).</p>
+<p>Inside layer 3, <code>ojas-model</code> sits on <code>ojas-autograd</code>, <code>ojas-io</code> and <code>ojas-data</code>, and <code>ojas-infer</code> sits on <code>ojas-model</code>. <code>ojas-capi</code> depends on the model, inference, io, data, cpu, wgpu and device crates. <code>ojas-qwen35</code> depends on <code>ojas-core</code>, <code>ojas-io</code>, and <code>ojas-model</code> only, so all of its modules compile on every platform (<code>ojas-qwen35/Cargo.toml</code>).</p>
 <p><code>ojas-io</code> is the canonical safetensors, JSON, and NPY reader/writer for both repositories: tessl retired its duplicate <code>safetensors</code>, <code>json</code>, <code>npy</code>, and <code>plain</code> modules (-1,645 LOC), re-exports <code>ojas_io::{npy, safetensors}</code> directly in <code>tessl/src/lib.rs</code>, and parses model configs via <code>ojas_io::json</code>, while <code>ojas-qwen35</code> opens checkpoints through <code>ojas-io</code> directly. The ownership split and deduplication record are in <a href="io-ownership.html"><code>io-ownership.md</code></a>. The design is in <a href="framework-design.html"><code>framework-design.md</code></a>.</p>
 <hr>
 <h2 id="3-general-purpose-tensor-engine--memory-model">3. General-Purpose Tensor Engine &amp; Memory Model <a class="anchor" href="#3-general-purpose-tensor-engine--memory-model" aria-label="Link to this section">#</a></h2>

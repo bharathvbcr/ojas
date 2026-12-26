@@ -242,7 +242,7 @@
 </li>
 <li>CUDA is not part of this repository: a separate, private CUDA extension builds on these crates from outside, and no crate here depends on it.
 </li>
-<li>Qwen3.5 trains on the <code>Tape</code> through <code>ojas_model::qwen35::TapeStepProvider</code> (CPU or Metal). <code>ojas-qwen35</code> (compiles on all platforms; on macOS <code>config</code> additionally cross-checks against <code>tessl</code>&#39;s reader) holds the host-neutral half of that route: the config reader, tensor names, optimizer groups and the state-directory format. It has no training step: the tessl whole-step provider was retired (decision D5, <code>ojas-qwen35/src/lib.rs:4-12</code>).
+<li>Qwen3.5 trains on the <code>Tape</code> through <code>ojas_model::qwen35::TapeStepProvider</code> (CPU or Metal). <code>ojas-qwen35</code> (compiles on all platforms, with no <code>tessl</code> dependency) holds the host-neutral half of that route: the config reader, tensor names, optimizer groups and the state-directory format. It has no training step: the tessl whole-step provider was retired (decision D5, <code>ojas-qwen35/src/lib.rs:4-12</code>).
 </li>
 <li>Metal <code>bf16</code> accumulation (<code>MetalBackend::with_bf16_accumulation(true)</code> / <code>set_bf16_accumulation(true)</code>): step-by-step nearest-even <code>bf16</code> accumulation on the Metal GPU across linear/GEMM (<code>ojas_gemm_bf16_accum</code>), spatial and hybrid convolutions (<code>conv2d</code> im2col/pointwise/depthwise, <code>conv_transpose2d</code>, and <code>causal_conv1d_silu</code> forward and backward), attention (<code>causal_sdpa</code>, flash/split-K/scalar general attention, <code>cached_attention</code>; attention backward refuses under this mode with <code>OjasError::Unsupported</code>), per-head sigmoid gate, all normalization forwards and backwards (<code>rms_norm</code>, <code>layer_norm</code>, <code>channel_layer_norm</code>, <code>group_norm</code>, <code>gated_rms_norm</code>), softmax and cross-entropy (<code>softmax_forward</code>/<code>_backward</code>, <code>cross_entropy_mean</code>, <code>linear_cross_entropy_mean</code>), sequence mean and L2 normalization (<code>seq_mean_forward</code>, <code>l2_normalize_forward</code>/<code>_backward</code>), pooling and interpolation (<code>max_pool2d_backward</code>, <code>interpolate_bilinear_forward</code>), <code>embedding_backward</code>, broadcast/bias/residual/value-residual/GDN-decay reductions and sums, <code>accumulate_grad</code>, and <code>muon_ns5_step</code>, while keeping default <code>f32</code> accumulation when off.
 </li>
@@ -337,9 +337,9 @@ License:         MIT OR Apache-2.0</code></pre></div>
         Infer[&#34;ojas-infer\n(Autoregressive Decoding, KV Cache, Logit Validation)&#34;]
         Autograd[&#34;ojas-autograd\n(Dynamic Reverse-Mode Tape &amp; f64 Gradcheck)&#34;]
         Model[&#34;ojas-model\n(nanolab GPT written once: spec, init, Graph block, Trainer, checkpoint dir)&#34;]
-        Qwen35[&#34;ojas-qwen35\n(Qwen3.5 config, tensor names, optimizer groups, state format; all platforms, tessl cross-check on macOS; no step)&#34;]
+        Qwen35[&#34;ojas-qwen35\n(Qwen3.5 config, tensor names, optimizer groups, state format; all platforms; no step)&#34;]
         Train[&#34;ojas-train\n(Training loop, schedules, recipes; re-exports the StepProvider contract)&#34;]
-        Cluster[&#34;ojas-cluster\n(e-means and Lloyd&#39;s k-means; CPU SIMD, Metal via tessl on macOS)&#34;]
+        Cluster[&#34;ojas-cluster\n(e-means and Lloyd&#39;s k-means; CPU SIMD; Metal only through a registered provider)&#34;]
     end
 
     subgraph CoreEngine[&#34;Tensor Substrate &amp; System Types&#34;]
@@ -741,7 +741,7 @@ command: read it from the files named below.
    any failure output verbatim. Name anything you skipped and why.</code></pre></div>
 <hr>
 <h2 id="verification--test-commands">Verification &amp; Test Commands <a class="anchor" href="#verification--test-commands" aria-label="Link to this section">#</a></h2>
-<p>The per-crate command below is how the counts above were produced (see <code>docs/data/test-runs.json</code>). CI gates on <code>cargo clippy --workspace --all-targets -- -D warnings</code> and <code>./scripts/fmt_check.sh</code>. Everything builds from a single checkout of this repository. The real Metal tests need macOS with a Metal 4 GPU; <code>tessl</code> compiles as an empty stub off macOS, while <code>ojas-qwen35</code> compiles on all platforms (with macOS-only <code>tessl</code> config cross-checks).</p>
+<p>The per-crate command below is how the counts above were produced (see <code>docs/data/test-runs.json</code>). CI gates on <code>cargo clippy --workspace --all-targets -- -D warnings</code> and <code>./scripts/fmt_check.sh</code>. Everything builds from a single checkout of this repository. The Metal backend and its tests live in the <code>tessl</code> repository and need macOS with a Metal 4 GPU; <code>ojas-qwen35</code> compiles on all platforms.</p>
 <div class="code"><span class="code-lang">bash</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code># Run one crate&#39;s suite in release mode (how docs/status.md counts are taken)
 cargo test -p ojas-model --release --no-fail-fast -- --test-threads=1
 
