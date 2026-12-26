@@ -939,22 +939,32 @@ impl WgpuBackend {
     ) -> Result<Tensor, OjasError> {
         let op = LN_F;
         let RmsDims { rows, dim } = layer_norm_forward_dims(input, weight, bias, eps)?;
+        let bf16 = input.dtype() == DType::Bf16;
         let xv = self.placed(op, input)?;
         let wv = self.placed(op, weight)?;
         let bv = self.placed(op, bias)?;
         let grid = self.rms_grid(rows, dim)?;
         let width = rms_width(dim) as u32;
-        let (y, yb) = self.out(op, xv.shape())?;
+        let (y, yb) = self.out_typed(op, xv.shape(), input.dtype())?;
         let mut job = self.job(op);
-        let xb = bind(op, &mut job, &xv)?;
-        let wb = bind(op, &mut job, &wv)?;
-        let bb = bind(op, &mut job, &bv)?;
+        let xb = self.operand(op, &mut job, &xv)?;
+        let wb = self.operand(op, &mut job, &wv)?;
+        let bb = self.operand(op, &mut job, &bv)?;
+        let y_f32 = if bf16 {
+            Some(job.scratch((xv.elems as u64) * 4)?)
+        } else {
+            None
+        };
+        let y_dst = y_f32.as_ref().unwrap_or(&yb);
         job.dispatch(
             &LAYER_NORM_FWD,
             &[u(op, rows)?, u(op, dim)?, eps.to_bits(), width],
-            &[&xb, &wb, &bb, &yb],
+            &[&xb, &wb, &bb, y_dst],
             grid,
         )?;
+        if let Some(ref src) = y_f32 {
+            self.narrow_bf16(op, &mut job, src, &yb, xv.elems)?;
+        }
         job.commit()?;
         Ok(y)
     }
@@ -970,6 +980,7 @@ impl WgpuBackend {
         let op = LN_B;
         let RmsDims { rows, dim } =
             layer_norm_backward_dims(input, weight, bias, grad_output, eps)?;
+        let bf16 = input.dtype() == DType::Bf16;
         let xv = self.placed(op, input)?;
         let wv = self.placed(op, weight)?;
         let bv = self.placed(op, bias)?;
@@ -994,20 +1005,40 @@ impl WgpuBackend {
         let stats_len = product(op, &[rows, 2])?;
         self.fits(op, stats_len)?;
         self.fits(op, partial_len)?;
-        let (gx, gxb) = self.out(op, xv.shape())?;
-        let (gw, gwb) = self.out(op, wv.shape())?;
-        let (gb, gbb) = self.out(op, bv.shape())?;
+        let (gx, gxb) = self.out_typed(op, xv.shape(), input.dtype())?;
+        let (gw, gwb) = self.out_typed(op, wv.shape(), weight.dtype())?;
+        let (gb, gbb) = self.out_typed(op, bv.shape(), bias.dtype())?;
         let mut job = self.job(op);
-        let xb = bind(op, &mut job, &xv)?;
-        let wb = bind(op, &mut job, &wv)?;
-        let bb = bind(op, &mut job, &bv)?;
-        let dy = bind(op, &mut job, &gv)?;
-        self.check_finite(op, &mut job, &bb, dim)?;
+        let xb = self.operand(op, &mut job, &xv)?;
+        let wb = self.operand(op, &mut job, &wv)?;
+        let bb = self.operand(op, &mut job, &bv)?;
+        let dy = self.operand(op, &mut job, &gv)?;
+        if !bf16 {
+            self.check_finite(op, &mut job, &bb, dim)?;
+        }
         let stats_buf = job.scratch((stats_len as u64) * 4)?;
+        let gx_f32 = if bf16 {
+            Some(job.scratch((xv.elems as u64) * 4)?)
+        } else {
+            None
+        };
+        let gw_f32 = if bf16 {
+            Some(job.scratch((dim as u64) * 4)?)
+        } else {
+            None
+        };
+        let gb_f32 = if bf16 {
+            Some(job.scratch((dim as u64) * 4)?)
+        } else {
+            None
+        };
+        let gx_dst = gx_f32.as_ref().unwrap_or(&gxb);
+        let gw_dst = gw_f32.as_ref().unwrap_or(&gwb);
+        let gb_dst = gb_f32.as_ref().unwrap_or(&gbb);
         job.dispatch(
             &LAYER_NORM_BWD_ROWS,
             &[u(op, rows)?, u(op, dim)?, eps.to_bits(), width],
-            &[&xb, &wb, &dy, &gxb, &stats_buf],
+            &[&xb, &wb, &dy, gx_dst, &stats_buf],
             grid,
         )?;
         let part_dw = job.scratch((partial_len as u64) * 4)?;
@@ -1022,15 +1053,20 @@ impl WgpuBackend {
         job.dispatch(
             &COL_FINISH,
             &[u(op, chunks)?, u(op, dim)?],
-            &[&part_dw, &gwb],
+            &[&part_dw, gw_dst],
             fin_grid,
         )?;
         job.dispatch(
             &COL_FINISH,
             &[u(op, chunks)?, u(op, dim)?],
-            &[&part_db, &gbb],
+            &[&part_db, gb_dst],
             fin_grid,
         )?;
+        if let (Some(ref gx_src), Some(ref gw_src), Some(ref gb_src)) = (gx_f32, gw_f32, gb_f32) {
+            self.narrow_bf16(op, &mut job, gx_src, &gxb, xv.elems)?;
+            self.narrow_bf16(op, &mut job, gw_src, &gwb, dim)?;
+            self.narrow_bf16(op, &mut job, gb_src, &gbb, dim)?;
+        }
         job.commit()?;
         Ok(AffineGrad {
             input: gx,

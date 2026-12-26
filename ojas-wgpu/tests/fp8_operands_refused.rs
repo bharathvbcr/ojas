@@ -5,7 +5,7 @@
 mod common;
 
 use common::{fresh, host_budget};
-use ojas_core::{BackendCore, BackendFloat, BackendModule, DType, OjasError, Tensor};
+use ojas_core::{BackendCore, BackendModule, DType, OjasError, Tensor};
 
 fn refused<T: std::fmt::Debug>(op: &str, r: Result<T, OjasError>) {
     assert!(

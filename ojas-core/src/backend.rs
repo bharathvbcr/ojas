@@ -1693,6 +1693,25 @@ pub fn refuse_half_pointwise(op: &'static str, operands: &[&Tensor]) -> Result<(
     Ok(())
 }
 
+/// Refuse an `F16` operand on a pointwise, RoPE, or data-movement op on a
+/// backend that runs that op on `F32` and `Bf16` only: [`OjasError::Dtype`]
+/// naming `op`, expecting `F32`, before allocating or mutating buffers. The
+/// core validators admit `F16` on these ops for backends with native `F16`
+/// kernels; this keeps the others fail-closed instead of returning a widened
+/// `F32` result.
+pub fn refuse_f16_pointwise(op: &'static str, operands: &[&Tensor]) -> Result<(), OjasError> {
+    for t in operands {
+        if t.dtype() == DType::F16 {
+            return Err(OjasError::Dtype {
+                op,
+                expected: DType::F32,
+                got: DType::F16,
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Residency, numerics, casts, and the autocast region.
 pub trait BackendCore {
     /// Executes or returns id.
