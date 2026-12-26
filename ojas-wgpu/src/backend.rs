@@ -520,6 +520,11 @@ const LINEAR_QUANT_K: Kernel = k(
     "linear_quant_fwd",
     &[R(2), R(3), R(4), R(5), W(6)],
 );
+const LINEAR_QUANT_GEMV_K: Kernel = k(
+    QuantUnified,
+    "linear_quant_gemv",
+    &[R(2), R(3), R(4), R(5), W(6)],
+);
 const PAGED_KV_WRITE_F32_K: Kernel = k(
     PagedKvBlock,
     "paged_kv_write_f32",
@@ -3496,12 +3501,25 @@ impl WgpuBackend {
         };
         let sb_ref = sb.as_ref().unwrap_or(&pb);
         let bb_ref = bb.as_ref().unwrap_or(&pb);
-        job.dispatch(
-            &LINEAR_QUANT_K,
-            &words,
-            &[&ib, &pb, sb_ref, bb_ref, &raw],
-            self.lanes(total)?,
-        )?;
+        let max_wg = self.ctx.limits().max_compute_workgroups_per_dimension;
+        let gx_tile = dims.rows.div_ceil(32);
+        let gy_tile = m.div_ceil(32);
+        let use_tiled = m > 4 && gx_tile <= max_wg as usize && gy_tile <= max_wg as usize;
+        if use_tiled {
+            job.dispatch(
+                &LINEAR_QUANT_K,
+                &words,
+                &[&ib, &pb, sb_ref, bb_ref, &raw],
+                (u(op, gx_tile)?, u(op, gy_tile)?, 1),
+            )?;
+        } else {
+            job.dispatch(
+                &LINEAR_QUANT_GEMV_K,
+                &words,
+                &[&ib, &pb, sb_ref, bb_ref, &raw],
+                self.groups(total)?,
+            )?;
+        }
         job.commit()?;
         Ok(out)
     }
@@ -6083,6 +6101,14 @@ impl BackendModule for WgpuBackend {
             page_dtype,
             window,
         )?;
+        let head_dim = u(op, dims.head_dim)?;
+        if head_dim > ATTENTION_MAX_HEAD_DIM {
+            return Err(OjasError::UnsupportedHeadDim {
+                head_dim,
+                limit: ATTENTION_MAX_HEAD_DIM,
+            });
+        }
+        let scale = sdpa_scale(head_dim)?;
         let qv = self.placed(op, q)?;
         let kv = self.placed(op, k_pool)?;
         let vv = self.placed(op, v_pool)?;
@@ -6091,7 +6117,6 @@ impl BackendModule for WgpuBackend {
         let bt = self.ids(op, &btv)?;
         let sl = self.ids(op, &slv)?;
         validate_paged_kv_attention_indices(op.name(), &dims, bt, sl)?;
-        let scale = sdpa_scale(u(op, dims.head_dim)?)?;
         let total_rows = product(op, &[dims.batch, dims.tq, dims.heads])?;
         let out_shape = [dims.batch, dims.tq, dims.heads, dims.head_dim];
         let (out, ob) = self.out(op, &out_shape)?;
@@ -6123,7 +6148,7 @@ impl BackendModule for WgpuBackend {
             &PAGED_ATTN_FWD_K,
             &words,
             &[&qb, &kb, &vb, &btb, &slb, &ob],
-            self.lanes(total_rows)?,
+            self.groups(total_rows)?,
         )?;
         job.commit()?;
         Ok(out)

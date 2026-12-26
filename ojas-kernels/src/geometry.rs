@@ -525,7 +525,11 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
     ),
     (
         "linear_quant_fwd",
-        GridKind::Folded("idx >= word 0 * word 1 (M * rows)"),
+        GridKind::Exact("2D tiled GEMM grid (ceil(rows/32), ceil(M/32), 1); bounds checked"),
+    ),
+    (
+        "linear_quant_gemv",
+        GridKind::Folded("workgroup idx >= word 0 * word 1 (M * rows)"),
     ),
     // paged_kv_block.wgsl
     (
