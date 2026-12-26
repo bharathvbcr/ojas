@@ -167,3 +167,83 @@ fn bf16_inline_unpack_detects_nan_and_inf_at_sync() {
         assert_eq!(nonfinite_op(g.sync()), "causal_sdpa_backward");
     }
 }
+
+#[test]
+fn wgpu_refuses_f16_on_all_16_pointwise_rope_and_movement_ops() {
+    use ojas_core::{f32_to_f16, BackendFloat};
+
+    let g = fresh();
+    let up_f16 = |vals: &[f32], shape: &[usize]| -> Tensor {
+        let bits: Vec<u16> = vals.iter().map(|&v| f32_to_f16(v)).collect();
+        let host = Tensor::from_f16_bits(&bits, shape, host_budget()).unwrap();
+        g.upload(&host).unwrap()
+    };
+    let assert_refused = |res: Result<Tensor, OjasError>, expected_op: &'static str| match res {
+        Err(OjasError::Dtype {
+            op,
+            expected: DType::F32,
+            got: DType::F16,
+        }) => assert_eq!(op, expected_op),
+        other => panic!("{expected_op}: expected Dtype(F32, got F16), got {other:?}"),
+    };
+
+    let x2 = up_f16(&[0.5; 8], &[2, 4]);
+    let y2 = up_f16(&[0.25; 8], &[2, 4]);
+    let g2 = up_f16(&[1.0; 8], &[2, 4]);
+    let sl2 = up_f16(&[1.0; 4], &[2, 2]);
+    let x4 = up_f16(&[0.5; 48], &[1, 3, 2, 8]);
+    let cos_full = g
+        .upload(&Tensor::from_f32(&[1.0; 24], &[3, 8], host_budget()).unwrap())
+        .unwrap();
+    let sin_full = g
+        .upload(&Tensor::from_f32(&[0.0; 24], &[3, 8], host_budget()).unwrap())
+        .unwrap();
+    let cos_half = g
+        .upload(&Tensor::from_f32(&[1.0; 12], &[3, 4], host_budget()).unwrap())
+        .unwrap();
+    let sin_half = g
+        .upload(&Tensor::from_f32(&[0.0; 12], &[3, 4], host_budget()).unwrap())
+        .unwrap();
+
+    assert_refused(g.permute(&x2, &[1, 0]), "permute");
+    assert_refused(g.slice(&x2, 1, 0, 2), "slice");
+    assert_refused(g.slice_backward(&sl2, &[2, 4], 1, 0), "slice_backward");
+    assert_refused(g.concat(&[&x2, &y2], 0), "concat");
+    assert_refused(g.silu_backward(&x2, &g2), "silu_backward");
+    assert_refused(g.swiglu_forward(&x2, &y2), "swiglu_forward");
+    match g.swiglu_backward(&x2, &y2, &g2) {
+        Err(OjasError::Dtype {
+            op: "swiglu_backward",
+            expected: DType::F32,
+            got: DType::F16,
+        }) => {}
+        other => panic!("swiglu_backward: expected Dtype(F32, got F16), got {other:?}"),
+    }
+    assert_refused(g.gelu_erf_backward(&x2, &g2), "gelu_erf_backward");
+    assert_refused(g.gelu_tanh_backward(&x2, &g2), "gelu_tanh_backward");
+    assert_refused(g.relu_backward(&x2, &g2), "relu_backward");
+    assert_refused(
+        g.rope_half_split_forward(&x4, &cos_full, &sin_full),
+        "rope_half_split_forward",
+    );
+    assert_refused(
+        g.rope_half_split_backward(&x4, &cos_full, &sin_full),
+        "rope_half_split_backward",
+    );
+    assert_refused(
+        g.rope_partial_forward(&x4, &cos_half, &sin_half),
+        "rope_partial_forward",
+    );
+    assert_refused(
+        g.rope_partial_backward(&x4, &cos_half, &sin_half),
+        "rope_partial_backward",
+    );
+    assert_refused(
+        g.rope_interleaved_forward(&x4, &cos_half, &sin_half),
+        "rope_interleaved_forward",
+    );
+    assert_refused(
+        g.rope_interleaved_backward(&x4, &cos_half, &sin_half),
+        "rope_interleaved_backward",
+    );
+}

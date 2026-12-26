@@ -95,7 +95,8 @@ use std::sync::{Arc, Mutex};
 use ojas_core::backend_contract::GDN_CHECKPOINT_TOKENS;
 use ojas_core::backend_contract::{
     cached_attention_partial_elems, clip_scale, refuse_bf16_pointwise, refuse_bf16_table,
-    require_ns5, sdpa_scale, MUON_NS5_A, MUON_NS5_B, MUON_NS5_C, MUON_NS_EPS,
+    refuse_half_pointwise, require_ns5, sdpa_scale, MUON_NS5_A, MUON_NS5_B, MUON_NS5_C,
+    MUON_NS_EPS,
 };
 use ojas_core::shapes::{
     accumulate_grad_dims, adamw_step_batch_dims, adamw_step_dims, argmax_rows_dims,
@@ -4144,7 +4145,7 @@ impl BackendFloat for WgpuBackend {
         let op = PERMUTE;
         // dtype, zero axis and axes, before placement or contiguity (D17).
         let out_shape = permute_dims(input, dims)?;
-        refuse_bf16_pointwise(op.name(), &[input])?;
+        refuse_half_pointwise(op.name(), &[input])?;
         let x = self.placed(op, input)?;
         let (y, yb) = self.out(op, &out_shape)?;
         let mut job = self.job(op);
@@ -4176,7 +4177,7 @@ impl BackendFloat for WgpuBackend {
     fn silu_backward(&self, input: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
         let op = SILU_B;
         silu_backward_dims(input, grad_output)?;
-        refuse_bf16_pointwise(op.name(), &[input, grad_output])?;
+        refuse_half_pointwise(op.name(), &[input, grad_output])?;
         let x = self.placed(op, input)?;
         let gy = self.placed(op, grad_output)?;
         let kernel = if self.numerics == Numerics::Exact {
@@ -5041,7 +5042,7 @@ impl BackendModule for WgpuBackend {
     ) -> Result<Tensor, OjasError> {
         self.require_exact("rope_half_split_forward")?;
         let d = rope_half_split_forward_dims(x, cos, sin)?;
-        refuse_bf16_pointwise(ROPE_F.name(), &[x])?;
+        refuse_half_pointwise(ROPE_F.name(), &[x])?;
         self.rope(ROPE_F, d, x, cos, sin, 0)
     }
 
@@ -5053,7 +5054,7 @@ impl BackendModule for WgpuBackend {
     ) -> Result<Tensor, OjasError> {
         self.require_exact("rope_half_split_backward")?;
         let d = rope_half_split_backward_dims(grad_output, cos, sin)?;
-        refuse_bf16_pointwise(ROPE_B.name(), &[grad_output])?;
+        refuse_half_pointwise(ROPE_B.name(), &[grad_output])?;
         self.rope(ROPE_B, d, grad_output, cos, sin, 1)
     }
 
@@ -5061,7 +5062,7 @@ impl BackendModule for WgpuBackend {
         let op = SWIGLU_F;
         self.require_exact(op.name())?;
         swiglu_forward_dims(gate, up)?;
-        refuse_bf16_pointwise(op.name(), &[gate, up])?;
+        refuse_half_pointwise(op.name(), &[gate, up])?;
         let gv = self.placed(op, gate)?;
         let uv = self.placed(op, up)?;
         let mut out = self.pointwise(op, &SWIGLU_FWD, &[&gv, &uv], 1, &[])?;
@@ -5077,7 +5078,7 @@ impl BackendModule for WgpuBackend {
         let op = SWIGLU_B;
         self.require_exact(op.name())?;
         swiglu_backward_dims(gate, up, grad_output)?;
-        refuse_bf16_pointwise(op.name(), &[gate, up, grad_output])?;
+        refuse_half_pointwise(op.name(), &[gate, up, grad_output])?;
         let gv = self.placed(op, gate)?;
         let uv = self.placed(op, up)?;
         let gov = self.placed(op, grad_output)?;
@@ -5558,7 +5559,7 @@ impl BackendModule for WgpuBackend {
     ) -> Result<Tensor, OjasError> {
         self.require_exact("rope_partial_forward")?;
         let d = rope_partial_forward_dims(x, cos, sin)?;
-        refuse_bf16_pointwise(ROPEP_F.name(), &[x])?;
+        refuse_half_pointwise(ROPEP_F.name(), &[x])?;
         self.rope_partial(ROPEP_F, d, x, cos, sin, 0)
     }
 
@@ -5570,7 +5571,7 @@ impl BackendModule for WgpuBackend {
     ) -> Result<Tensor, OjasError> {
         self.require_exact("rope_partial_backward")?;
         let d = rope_partial_backward_dims(grad_output, cos, sin)?;
-        refuse_bf16_pointwise(ROPEP_B.name(), &[grad_output])?;
+        refuse_half_pointwise(ROPEP_B.name(), &[grad_output])?;
         self.rope_partial(ROPEP_B, d, grad_output, cos, sin, 1)
     }
 

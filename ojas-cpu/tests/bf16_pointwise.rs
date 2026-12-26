@@ -321,6 +321,9 @@ impl BackendCore for NativeBf16Cpu {
     fn native_bf16_compute(&self) -> bool {
         true
     }
+    fn native_f16_compute(&self) -> bool {
+        true
+    }
     fn upload(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
         self.inner.upload(tensor)
     }
@@ -329,6 +332,9 @@ impl BackendCore for NativeBf16Cpu {
     }
     fn to_bf16(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
         self.inner.to_bf16(tensor)
+    }
+    fn to_f16(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
+        self.inner.to_f16(tensor)
     }
     fn to_f32(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
         self.to_f32_calls.fetch_add(1, Ordering::Relaxed);
@@ -718,4 +724,254 @@ fn autocast_bf16_transformer_block_has_zero_to_f32_between_matmul_and_pointwise(
         .unwrap();
     assert_eq!(acc_f32.dtype(), DType::F32);
     assert_eq!(raw.to_f32_count(), before_acc + 1);
+}
+
+fn f16_from_f32(cpu: &CpuBackend, values: &[f32], shape: &[usize]) -> Tensor {
+    let f = Tensor::from_f32(values, shape, cpu.budget()).unwrap();
+    cpu.to_f16(&f).unwrap()
+}
+
+fn assert_f16_bits_match_f32_ref(cpu: &CpuBackend, f16_out: &Tensor, f32_out: &Tensor) {
+    assert_eq!(f16_out.dtype(), DType::F16);
+    assert_eq!(f16_out.shape(), f32_out.shape());
+    let expected = cpu.to_f16(f32_out).unwrap();
+    assert_eq!(f16_out.f16_slice().unwrap(), expected.f16_slice().unwrap());
+}
+
+#[test]
+fn f16_all_16_pointwise_rope_and_movement_ops_match_widened_f32_reference() {
+    let cpu = CpuBackend::new(Budget::new(64 << 20));
+    let shape = &[3, 7];
+    let n = 21usize;
+    let x_vals: Vec<f32> = (0..n).map(|i| (i as f32 - 10.0) * 0.25).collect();
+    let y_vals: Vec<f32> = (0..n).map(|i| ((i * 3) as f32 - 20.0) * 0.125).collect();
+    let g_vals: Vec<f32> = (0..n).map(|i| (i as f32 - 5.0) * 0.2).collect();
+
+    let xh = f16_from_f32(&cpu, &x_vals, shape);
+    let yh = f16_from_f32(&cpu, &y_vals, shape);
+    let gh = f16_from_f32(&cpu, &g_vals, shape);
+
+    let xf = cpu.to_f32(&xh).unwrap();
+    let yf = cpu.to_f32(&yh).unwrap();
+    let gf = cpu.to_f32(&gh).unwrap();
+
+    // 6 arithmetic ops.
+    assert_f16_bits_match_f32_ref(
+        &cpu,
+        &cpu.silu_backward(&xh, &gh).unwrap(),
+        &cpu.silu_backward(&xf, &gf).unwrap(),
+    );
+    assert_f16_bits_match_f32_ref(
+        &cpu,
+        &cpu.swiglu_forward(&xh, &yh).unwrap(),
+        &cpu.swiglu_forward(&xf, &yf).unwrap(),
+    );
+    let (dgh, duh) = cpu.swiglu_backward(&xh, &yh, &gh).unwrap();
+    let (dgf, duf) = cpu.swiglu_backward(&xf, &yf, &gf).unwrap();
+    assert_f16_bits_match_f32_ref(&cpu, &dgh, &dgf);
+    assert_f16_bits_match_f32_ref(&cpu, &duh, &duf);
+    assert_f16_bits_match_f32_ref(
+        &cpu,
+        &cpu.gelu_erf_backward(&xh, &gh).unwrap(),
+        &cpu.gelu_erf_backward(&xf, &gf).unwrap(),
+    );
+    assert_f16_bits_match_f32_ref(
+        &cpu,
+        &cpu.gelu_tanh_backward(&xh, &gh).unwrap(),
+        &cpu.gelu_tanh_backward(&xf, &gf).unwrap(),
+    );
+    assert_f16_bits_match_f32_ref(
+        &cpu,
+        &cpu.relu_backward(&xh, &gh).unwrap(),
+        &cpu.relu_backward(&xf, &gf).unwrap(),
+    );
+
+    // 4 data-movement ops.
+    assert_f16_bits_match_f32_ref(
+        &cpu,
+        &cpu.permute(&xh, &[1, 0]).unwrap(),
+        &cpu.permute(&xf, &[1, 0]).unwrap(),
+    );
+    assert_f16_bits_match_f32_ref(
+        &cpu,
+        &cpu.concat(&[&xh, &yh], 0).unwrap(),
+        &cpu.concat(&[&xf, &yf], 0).unwrap(),
+    );
+    let sl_h = cpu.slice(&xh, 1, 2, 3).unwrap();
+    let sl_f = cpu.slice(&xf, 1, 2, 3).unwrap();
+    assert_f16_bits_match_f32_ref(&cpu, &sl_h, &sl_f);
+    assert_f16_bits_match_f32_ref(
+        &cpu,
+        &cpu.slice_backward(&sl_h, shape, 1, 2).unwrap(),
+        &cpu.slice_backward(&sl_f, shape, 1, 2).unwrap(),
+    );
+
+    // 6 RoPE ops (cos/sin remain F32).
+    let x4_shape = &[2, 3, 2, 8];
+    let n4: usize = x4_shape.iter().product();
+    let x4_vals: Vec<f32> = (0..n4).map(|i| ((i as f32) * 0.13).sin()).collect();
+    let g4_vals: Vec<f32> = (0..n4).map(|i| ((i as f32) * 0.17).cos()).collect();
+    let x4h = f16_from_f32(&cpu, &x4_vals, x4_shape);
+    let g4h = f16_from_f32(&cpu, &g4_vals, x4_shape);
+    let x4f = cpu.to_f32(&x4h).unwrap();
+    let g4f = cpu.to_f32(&g4h).unwrap();
+
+    let cos_full = Tensor::from_f32(
+        &(0..24).map(|i| (i as f32 * 0.2).cos()).collect::<Vec<_>>(),
+        &[3, 8],
+        cpu.budget(),
+    )
+    .unwrap();
+    let sin_full = Tensor::from_f32(
+        &(0..24).map(|i| (i as f32 * 0.2).sin()).collect::<Vec<_>>(),
+        &[3, 8],
+        cpu.budget(),
+    )
+    .unwrap();
+    let cos_half = Tensor::from_f32(
+        &(0..12).map(|i| (i as f32 * 0.2).cos()).collect::<Vec<_>>(),
+        &[3, 4],
+        cpu.budget(),
+    )
+    .unwrap();
+    let sin_half = Tensor::from_f32(
+        &(0..12).map(|i| (i as f32 * 0.2).sin()).collect::<Vec<_>>(),
+        &[3, 4],
+        cpu.budget(),
+    )
+    .unwrap();
+
+    assert_f16_bits_match_f32_ref(
+        &cpu,
+        &cpu.rope_half_split_forward(&x4h, &cos_full, &sin_full)
+            .unwrap(),
+        &cpu.rope_half_split_forward(&x4f, &cos_full, &sin_full)
+            .unwrap(),
+    );
+    assert_f16_bits_match_f32_ref(
+        &cpu,
+        &cpu.rope_half_split_backward(&g4h, &cos_full, &sin_full)
+            .unwrap(),
+        &cpu.rope_half_split_backward(&g4f, &cos_full, &sin_full)
+            .unwrap(),
+    );
+    assert_f16_bits_match_f32_ref(
+        &cpu,
+        &cpu.rope_partial_forward(&x4h, &cos_half, &sin_half)
+            .unwrap(),
+        &cpu.rope_partial_forward(&x4f, &cos_half, &sin_half)
+            .unwrap(),
+    );
+    assert_f16_bits_match_f32_ref(
+        &cpu,
+        &cpu.rope_partial_backward(&g4h, &cos_half, &sin_half)
+            .unwrap(),
+        &cpu.rope_partial_backward(&g4f, &cos_half, &sin_half)
+            .unwrap(),
+    );
+    assert_f16_bits_match_f32_ref(
+        &cpu,
+        &cpu.rope_interleaved_forward(&x4h, &cos_half, &sin_half)
+            .unwrap(),
+        &cpu.rope_interleaved_forward(&x4f, &cos_half, &sin_half)
+            .unwrap(),
+    );
+    assert_f16_bits_match_f32_ref(
+        &cpu,
+        &cpu.rope_interleaved_backward(&g4h, &cos_half, &sin_half)
+            .unwrap(),
+        &cpu.rope_interleaved_backward(&g4f, &cos_half, &sin_half)
+            .unwrap(),
+    );
+
+    // Non-finite F16 input (0x7e00 qNaN) and overflow (> 65504) are refused.
+    let nan_h = Tensor::from_f16_bits(&[0x7e00, 0x3c00], &[2], cpu.budget()).unwrap();
+    let one_h = f16_from_f32(&cpu, &[1.0, 1.0], &[2]);
+    assert!(matches!(
+        cpu.silu_backward(&nan_h, &one_h),
+        Err(OjasError::NonFinite {
+            op: "silu_backward"
+        })
+    ));
+    let big_h = f16_from_f32(&cpu, &[1000.0, 1000.0], &[2]);
+    assert!(matches!(
+        cpu.swiglu_forward(&big_h, &big_h),
+        Err(OjasError::NonFinite {
+            op: "swiglu_forward"
+        })
+    ));
+}
+
+#[test]
+fn autocast_f16_native_zero_to_f32_across_pointwise_rope_and_movement_ops() {
+    let raw = NativeBf16Cpu::new(Budget::new(64 << 20));
+    let ac = Autocast::new(&raw);
+    let _guard = ac.autocast_region(AutocastMode::F16).unwrap();
+
+    let b = raw.budget();
+    let x = Tensor::from_f32(
+        &(0..32).map(|i| (i as f32 - 16.0) * 0.1).collect::<Vec<_>>(),
+        &[1, 4, 8],
+        b,
+    )
+    .unwrap();
+    let w_gate = Tensor::from_f32(
+        &(0..64)
+            .map(|i| ((i % 7) as f32 - 3.0) * 0.05)
+            .collect::<Vec<_>>(),
+        &[8, 8],
+        b,
+    )
+    .unwrap();
+    let w_up = Tensor::from_f32(
+        &(0..64)
+            .map(|i| ((i % 5) as f32 - 2.0) * 0.05)
+            .collect::<Vec<_>>(),
+        &[8, 8],
+        b,
+    )
+    .unwrap();
+    let norm_w = Tensor::from_f32(&[1.0; 8], &[8], b).unwrap();
+    let cos = Tensor::from_f32(
+        &(0..32).map(|i| (i as f32 * 0.1).cos()).collect::<Vec<_>>(),
+        &[4, 8],
+        b,
+    )
+    .unwrap();
+    let sin = Tensor::from_f32(
+        &(0..32).map(|i| (i as f32 * 0.1).sin()).collect::<Vec<_>>(),
+        &[4, 8],
+        b,
+    )
+    .unwrap();
+
+    let normed = ac.rms_norm_forward(&x, &norm_w, 1e-5).unwrap();
+    raw.reset_to_f32_count();
+
+    let gate = ac.linear_forward(&normed, &w_gate).unwrap();
+    let up = ac.linear_forward(&normed, &w_up).unwrap();
+    assert_eq!(gate.dtype(), DType::F16);
+    assert_eq!(up.dtype(), DType::F16);
+
+    let g_silu = ac.silu_backward(&gate, &up).unwrap();
+    assert_eq!(g_silu.dtype(), DType::F16);
+    let q4d = g_silu.reshape(&[1, 4, 1, 8]).unwrap();
+    let q_rot = ac.rope_half_split_forward(&q4d, &cos, &sin).unwrap();
+    assert_eq!(q_rot.dtype(), DType::F16);
+    let q_bwd = ac.rope_half_split_backward(&q_rot, &cos, &sin).unwrap();
+    assert_eq!(q_bwd.dtype(), DType::F16);
+    let q_perm = ac.permute(&q_bwd, &[0, 2, 1, 3]).unwrap();
+    assert_eq!(q_perm.dtype(), DType::F16);
+    let q_half = ac.slice(&q_perm, 3, 0, 4).unwrap();
+    assert_eq!(q_half.dtype(), DType::F16);
+    let q_cat = ac.concat(&[&q_half, &q_half], 3).unwrap();
+    assert_eq!(q_cat.dtype(), DType::F16);
+    let q_sbwd = ac.slice_backward(&q_half, q_perm.shape(), 3, 0).unwrap();
+    assert_eq!(q_sbwd.dtype(), DType::F16);
+
+    assert_eq!(
+        raw.to_f32_count(),
+        0,
+        "expected zero to_f32 calls across native F16 matmul/pointwise/RoPE/movement chain"
+    );
 }
