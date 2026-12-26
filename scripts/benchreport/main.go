@@ -5477,8 +5477,8 @@ var (
 	reSiblingRepoPath    = regexp.MustCompile(`(?:^|[\s"'` + "`" + `(>./])((?:SpikeTrack|gemma-metal)/[^\s"'` + "`" + `)>]*)`)
 	reClaimIDRef         = regexp.MustCompile(`\bclaim:([a-z0-9][a-z0-9._-]*)\b`)
 	reVerifiedBadge      = regexp.MustCompile(`\[V\]`)
-	reCodeSpanV          = regexp.MustCompile("`[^`]*\\[V\\][^`]*`")
-	reActiveSpeedupClaim = regexp.MustCompile(`(?i)(?:\b\d+(?:\.\d+)?\s*[×x]\b|\b\d[\d,]*(?:\.\d+)?\s*GFLOP/s\b|\b\d+(?:\.\d+)?%\s+of\s+(?:the\s+)?(?:bandwidth|peak))`)
+	reCodeSpan           = regexp.MustCompile("`[^`]*`")
+	reActiveSpeedupClaim = regexp.MustCompile(`(?i)(?:\b\d+(?:\.\d+)?\s*[×x](?:\W|$)|\b\d[\d,]*(?:\.\d+)?\s*GFLOP/s\b|\b\d+(?:\.\d+)?%\s+of\s+(?:the\s+)?(?:bandwidth|peak))`)
 	reStaleSparslClaim   = regexp.MustCompile(`(?i)\b(?:st-gate|gradient\s+pruning|gradient\s+masks?|recompute\s+maps?|recompute\s+masks?)\b`)
 )
 
@@ -5500,6 +5500,32 @@ func isRefusedVerdict(line string) bool {
 		return true
 	}
 	return !(row.Verdict == "" && row.Status == "refused" && reOpRefusal.MatchString(row.Error))
+}
+
+// artifactKey is the bench/results path a citation names, without its line
+// numbers or a trailing slash. It is empty when ref names no artifact.
+func artifactKey(ref string) string {
+	m := reBenchResultRef.FindStringSubmatch(filepath.ToSlash(ref))
+	if m == nil {
+		return ""
+	}
+	key := "bench/results/" + strings.TrimRight(m[1], "./")
+	if sub := strings.TrimRight(m[2], "./"); sub != "" {
+		key += "/" + sub
+	}
+	return key
+}
+
+// retractedClaimFor finds the retracted claim that covers an artifact: one that
+// lists the artifact itself or a folder that holds it.
+func retractedClaimFor(retracted map[string]string, key string) (string, bool) {
+	for strings.HasPrefix(key, "bench/results/") {
+		if cid, ok := retracted[key]; ok {
+			return cid, true
+		}
+		key = key[:strings.LastIndex(key, "/")]
+	}
+	return "", false
 }
 
 func discoverProvenanceDocs(root string) ([]string, error) {
@@ -5791,20 +5817,26 @@ func loadAndValidateClaimsManifest(root string, getImported func(string) map[str
 				}
 			}
 			if len(claimViolations) == 0 {
-				verifiedArtifacts[filepath.ToSlash(c.Evidence)] = id
+				verifiedArtifacts[artifactKey(c.Evidence)] = id
 				for _, extra := range c.Artifacts {
-					verifiedArtifacts[filepath.ToSlash(extra)] = id
+					verifiedArtifacts[artifactKey(extra)] = id
 				}
 			}
 		case "retracted":
 			if strings.TrimSpace(c.RetractedReason) == "" {
 				add(fmt.Sprintf("bench/claims.json: retracted claim %q missing retracted_reason", id))
 			}
+			refs := c.Artifacts
 			if c.Evidence != "" {
-				retractedArtifacts[filepath.ToSlash(c.Evidence)] = id
+				refs = append([]string{c.Evidence}, refs...)
 			}
-			for _, extra := range c.Artifacts {
-				retractedArtifacts[filepath.ToSlash(extra)] = id
+			for _, ref := range refs {
+				key := artifactKey(ref)
+				if key == "" {
+					add(fmt.Sprintf("bench/claims.json: retracted claim %q has invalid artifact path %q", id, ref))
+					continue
+				}
+				retractedArtifacts[key] = id
 			}
 		case "refused":
 			if !strings.HasPrefix(c.Evidence, "bench/results/") {
@@ -5911,7 +5943,7 @@ func checkDocs(root string, docFiles []string) ([]string, error) {
 				if rec.Status == "verified" {
 					lineHasVerifiedClaim = true
 				} else if rec.Status == "retracted" {
-					if !lineIsRetractedNote && (reVerifiedBadge.MatchString(reCodeSpanV.ReplaceAllString(line, "")) || reActiveSpeedupClaim.MatchString(line)) {
+					if !lineIsRetractedNote && (reVerifiedBadge.MatchString(reCodeSpan.ReplaceAllString(line, "")) || reActiveSpeedupClaim.MatchString(line)) {
 						add(fmt.Sprintf("%s:%d: retracted claim %q cited with active speedup or [V] label", doc, lineNo, cid))
 					}
 				}
@@ -5926,14 +5958,11 @@ func checkDocs(root string, docFiles []string) ([]string, error) {
 				if first == "" {
 					continue
 				}
-				fullRel := "bench/results/" + first
-				if sub != "" {
-					fullRel += "/" + sub
-				}
+				fullRel := artifactKey(rawRef)
 				if _, ok := verifiedArtifacts[fullRel]; ok {
 					lineHasVerifiedClaim = true
 				}
-				cid, backsRetracted := retractedArtifacts[fullRel]
+				cid, backsRetracted := retractedClaimFor(retractedArtifacts, fullRel)
 				if backsRetracted && !lineIsRetractedNote {
 					add(fmt.Sprintf("%s:%d: %s backs retracted claim %q in bench/claims.json", doc, lineNo, rawRef, cid))
 				}
@@ -5945,8 +5974,8 @@ func checkDocs(root string, docFiles []string) ([]string, error) {
 				}
 			}
 
-			// [V] verified claim label check (ignore code-span tensor shape `[V]`).
-			lineWithoutCodeV := reCodeSpanV.ReplaceAllString(line, "")
+			// [V] verified claim label check (a `[V]` in a code span is a tensor shape).
+			lineWithoutCodeV := reCodeSpan.ReplaceAllString(line, "")
 			if reVerifiedBadge.MatchString(lineWithoutCodeV) && !lineHasVerifiedClaim {
 				add(fmt.Sprintf("%s:%d: unverified [V] label without a verified claim in bench/claims.json", doc, lineNo))
 			}

@@ -1479,3 +1479,39 @@ func TestCheckDocsRequiresReadmeAndLandingPage(t *testing.T) {
 		}
 	}
 }
+
+// Citation forms that must not slip past the registry checks: a multiplication
+// sign before a space, a [V] label between two code spans, and a retracted
+// artifact registered with a line number or as a folder.
+func TestCheckDocsClaimChecksCoverEveryCitationForm(t *testing.T) {
+	manifest := func(evidence string) string {
+		return `{"schema_version": 1, "repo": "ojas", "claims": [{"id": "conv", "status": "retracted", "summary": "s",
+			"evidence": "` + evidence + `", "retracted_reason": "loaded host", "docs": ["docs/status.md"]}]}`
+	}
+	const summary = "bench/results/2026-11-01-conv/summary.md"
+	cases := map[string]struct {
+		evidence, doc, want string
+	}{
+		"multiplication sign":    {summary, "Conv runs at 2.0× the baseline (`claim:conv`).\n", "retracted claim"},
+		"label between spans":    {summary, "The `f16` route [V] beats `f32`.\n", "unverified [V]"},
+		"evidence with a line":   {summary + ":1", "Conv: `" + summary + "`.\n", "backs retracted claim"},
+		"evidence is the folder": {"bench/results/2026-11-01-conv/", "Conv: `" + summary + "`.\n", "backs retracted claim"},
+		"shapes are no speedup":  {summary, "The 3×3 conv figures are gone (`claim:conv`).\n", ""},
+		"tensor shape in a span": {summary, "Reads the `[V]` row.\n", ""},
+	}
+	for name, tc := range cases {
+		dir := writeCheckDocsRepo(t, map[string]string{
+			"bench/claims.json": manifest(tc.evidence),
+			summary:             "clean\n",
+			"docs/status.md":    tc.doc,
+		})
+		var out, errb bytes.Buffer
+		code := runCheckDocs(dir, &out, &errb)
+		if tc.want == "" && code != 0 {
+			t.Errorf("%s: exit %d, stderr %q; want 0", name, code, errb.String())
+		}
+		if tc.want != "" && (code == 0 || !strings.Contains(errb.String(), tc.want)) {
+			t.Errorf("%s: exit %d, stderr %q; want a violation naming %q", name, code, errb.String(), tc.want)
+		}
+	}
+}
