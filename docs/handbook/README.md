@@ -137,7 +137,7 @@ Sitegen's "crates" category is one README per workspace member plus the project 
 
 ## Extension & companion docs
 
-`ffi/gusset` lives inside this repository; `tessl` (`github.com/bharathvbcr/tessl`) and `sparsl` (`github.com/bharathvbcr/sparsl`) are external repositories (`AGENTS.md:29-43`):
+`ffi/gusset` lives inside this repository; `tessl` (`github.com/bharathvbcr/tessl`) and `sparsl` (`github.com/bharathvbcr/sparsl`, optional) are external repositories (`AGENTS.md:29-43`):
 
 - `tessl` docs index: [tessl/docs/README.md](https://github.com/bharathvbcr/tessl/blob/main/docs/README.md)
 - `sparsl` README: [sparsl/README.md](https://github.com/bharathvbcr/sparsl/blob/main/README.md)

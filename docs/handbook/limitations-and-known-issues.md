@@ -104,7 +104,7 @@ Compare: CI is `.github/workflows/test.yml` (330 lines); `scripts/ci_local.sh` i
 | msrv | test.yml:278-311 | `cargo check --workspace --all-targets` at the manifest's `rust-version` |
 | deny | test.yml:313-336 | cargo-deny |
 
-**What CI does not run.** `ojas` CI does not run `ojas-metal` tests (`ojas-metal` lives and is tested in the external `github.com/bharathvbcr/tessl` repository; `AGENTS.md:142`). No job runs a HIP build with the feature on, or any GPU kernel with a real adapter other than lavapipe. `ojas-qwen35`'s GPU tests are ignored. A CI pass here is therefore not evidence about Metal numerics.
+**What CI does not run.** `ojas` CI does not run `ojas-metal` tests (`ojas-metal` lives and is tested in the external `github.com/bharathvbcr/tessl` repository; `AGENTS.md:142`). No job runs a HIP build with the feature on, or any GPU kernel with a real adapter other than lavapipe. A CI pass here is therefore not evidence about Metal numerics.
 
 **What ci_local runs that CI does not** (AGENTS.md; verified against `scripts/ci_local.sh`): the `parity_check`, `gotip_simd` and `ci_local` self-tests, the real Metal tests on a Mac, `ojas-simd` tests with Accelerate, `simd_bench.sh` on a dated nightly, `gotip.sh`, and the Metal no-default-features clippy.
 

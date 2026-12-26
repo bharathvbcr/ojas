@@ -184,6 +184,9 @@ func run(check bool) error {
 	if err := checkCrateDocs(tracked, members, sources["README.md"]); err != nil {
 		return err
 	}
+	if err := checkHandbookWorkspacePaths(docs, sources); err != nil {
+		return err
+	}
 	for _, p := range snippetFiles {
 		text, ok := sources[p]
 		if !ok {
@@ -212,11 +215,6 @@ func run(check bool) error {
 				return err
 			}
 			text = string(src)
-		}
-		if d.Cat == "handbook" {
-			if err := checkHandbookStalePaths(d.Src, text); err != nil {
-				return err
-			}
 		}
 		r := &renderer{tracked: tracked, doc: d, bySrc: bySrc, ids: map[string]int{}}
 		lines := splitLines(text)
@@ -2115,18 +2113,6 @@ func containsString(items []string, target string) bool {
 	return false
 }
 
-// checkHandbookStalePaths rejects removed in-tree workspace path claims in
-// docs/handbook/*.md (such as extensions/tessl, which moved to the external
-// github.com/bharathvbcr/tessl repository).
-func checkHandbookStalePaths(src, text string) error {
-	for i, line := range strings.Split(text, "\n") {
-		if strings.Contains(line, "extensions/tessl") {
-			return fmt.Errorf("%s:%d: stale workspace path \"extensions/tessl\"; tessl and ojas-metal live in the external github.com/bharathvbcr/tessl repository", src, i+1)
-		}
-	}
-	return nil
-}
-
 // ---------------------------------------------------------------- crate docs
 
 // internalWorkspaceCrates are workspace members that are internal tooling or
@@ -2168,6 +2154,35 @@ func checkCrateDocs(tracked trackedSet, members []string, readmeText string) err
 	}
 	if len(errs) > 0 {
 		return fmt.Errorf("crate documentation coverage failed: %s", strings.Join(errs, "; "))
+	}
+	return nil
+}
+
+// checkHandbookWorkspacePaths fails closed if any handbook page under
+// docs/handbook/ cites the removed in-tree extensions/tessl path.
+func checkHandbookWorkspacePaths(docs []*doc, sources map[string]string) error {
+	var hits []string
+	for _, d := range docs {
+		if !strings.HasPrefix(d.Src, "docs/handbook/") {
+			continue
+		}
+		text, ok := sources[d.Src]
+		if !ok {
+			raw, err := os.ReadFile(d.Src)
+			if err != nil {
+				return err
+			}
+			text = string(raw)
+		}
+		for i, line := range strings.Split(text, "\n") {
+			if strings.Contains(line, "extensions/tessl") {
+				hits = append(hits, fmt.Sprintf("%s:%d", d.Src, i+1))
+			}
+		}
+	}
+	if len(hits) > 0 {
+		sort.Strings(hits)
+		return fmt.Errorf("stale in-tree extensions/tessl path in handbook (%s); tessl and ojas-metal live in github.com/bharathvbcr/tessl", strings.Join(hits, ", "))
 	}
 	return nil
 }

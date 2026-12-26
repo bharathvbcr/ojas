@@ -269,7 +269,7 @@ A trainer checkpoint directory is written to a staging sibling and swapped in wh
 
 | Crate | Lint line | Evidence |
 |---|---|---|
-| `ojas-core`, `ojas-cpu`, `ojas-autograd`, `ojas-oracle`, `ojas-data`, `ojas-io`, `ojas-infer`, `ojas-metal`, `ojas-kernels`, `ojas-wgpu`, `ojas-capi`, `ojas-model`, `ojas-train`, `ojas-cluster` | `#![forbid(unsafe_code)]` | first lines of each `src/lib.rs` (for example `ojas-core/src/lib.rs:9`, `ojas-capi/src/lib.rs:13`) |
+| `ojas-core`, `ojas-cpu`, `ojas-autograd`, `ojas-oracle`, `ojas-data`, `ojas-io`, `ojas-infer`, `ojas-kernels`, `ojas-wgpu`, `ojas-capi`, `ojas-model`, `ojas-train`, `ojas-cluster` (and external `ojas-metal` in `github.com/bharathvbcr/tessl`) | `#![forbid(unsafe_code)]` | first lines of each `src/lib.rs` (for example `ojas-core/src/lib.rs:9`, `ojas-capi/src/lib.rs:13`) |
 | `ojas-hip` | `forbid` unless the device feature is on (`cfg_attr(not(feature = "hip"), forbid(unsafe_code))`) | `ojas-hip/src/lib.rs:16` |
 | `ojas-simd`, `ojas-device`, `ojas-test-support` | `#![deny(unsafe_code)]` with `unsafe` blocks allowed where needed | `ojas-simd/src/lib.rs:69`, `ojas-device/src/lib.rs:10`, `ojas-test-support/src/lib.rs:16` |
 | `ojas-gusset-engine` | no lint; contains `unsafe` (the C ABI and the `GlobalAlloc` wrapper, each with a `// SAFETY:` comment) | `ojas-gusset-engine/src/lib.rs:68-99,108-113` |
