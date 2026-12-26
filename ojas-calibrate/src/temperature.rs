@@ -595,7 +595,9 @@ fn optimize_beta_1d(
         if !cand_loss.is_finite() {
             return Err(OjasError::NonFinite { op: OP });
         }
-        if cand_loss <= loss {
+        // Strictly lower only: a loss the temperature does not move (every
+        // logit equal) ties everywhere, and must not drift to a bound.
+        if cand_loss < loss {
             beta = cand_beta;
         }
     }

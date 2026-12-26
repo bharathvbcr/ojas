@@ -1427,3 +1427,24 @@ fn pairwise_sum_and_fixed_width_right_closed_ece_match_interior_edges() {
     assert_eq!(one_bin.bins[0].count, 3);
     assert_eq!(budget.live_bytes().unwrap(), 0);
 }
+
+/// Logits that carry no information (every class equal, or every binary logit
+/// zero) leave the loss independent of the temperature. The fit keeps the
+/// identity `T = 1` instead of drifting to a bound of the search interval.
+#[test]
+fn uninformative_logits_keep_the_identity_temperature() {
+    let budget = Budget::new(1 << 20);
+    let cfg = TemperatureConfig::default();
+    let flat = [0.3f64; 9];
+    let labels = [0usize, 1, 2];
+    let uniform = TemperatureScaler::fit_multiclass(&flat, 3, &labels, &cfg, &budget).unwrap();
+    assert_eq!(uniform.temperature(), 1.0);
+    let ragged =
+        TemperatureScaler::fit_ragged_multiclass(&flat, &[0, 2, 5, 9], &labels, &cfg, &budget)
+            .unwrap();
+    assert_eq!(ragged.temperature(), 1.0);
+    let binary =
+        TemperatureScaler::fit_binary(&[0.0; 4], &[true, false, true, true], &cfg, &budget)
+            .unwrap();
+    assert_eq!(binary.temperature(), 1.0);
+}
