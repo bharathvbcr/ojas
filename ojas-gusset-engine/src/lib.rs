@@ -548,7 +548,7 @@ mod tests {
         );
 
         let codes: Vec<i32> = std::thread::scope(|scope| {
-            let racers: Vec<_> = (0..8).map(|_| scope.spawn(|| ojas_engine_init())).collect();
+            let racers: Vec<_> = (0..8).map(|_| scope.spawn(ojas_engine_init)).collect();
             racers.into_iter().map(|r| r.join().unwrap()).collect()
         });
         assert_eq!(codes, [0; 8], "racing first calls");
