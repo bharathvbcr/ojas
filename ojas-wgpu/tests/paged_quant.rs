@@ -275,3 +275,389 @@ fn paged_kv_write_and_attention_match_cpu_all_page_dtypes() {
         );
     }
 }
+
+fn assert_page_pool_bits_eq(label: &str, page_dtype: KvPageDType, got: &Tensor, want: &Tensor) {
+    match page_dtype {
+        KvPageDType::F32 => {
+            let g_bits: Vec<u32> = got
+                .f32_slice()
+                .unwrap()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect();
+            let w_bits: Vec<u32> = want
+                .f32_slice()
+                .unwrap()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect();
+            assert_eq!(g_bits, w_bits, "{label} F32 bit mismatch");
+        }
+        KvPageDType::Bf16 => {
+            assert_eq!(
+                got.bf16_slice().unwrap(),
+                want.bf16_slice().unwrap(),
+                "{label} Bf16 bit mismatch"
+            );
+        }
+        KvPageDType::Q8 => {
+            assert_eq!(
+                got.u32_slice().unwrap(),
+                want.u32_slice().unwrap(),
+                "{label} Q8 u32 bit mismatch"
+            );
+        }
+    }
+}
+
+#[test]
+fn paged_kv_write_duplicate_slots_and_oob_match_cpu() {
+    let g = gpu();
+    let c = cpu();
+
+    let num_blocks = 8usize;
+    let block_size = 4usize;
+    let total_slots = num_blocks * block_size;
+    let kv_heads = 2usize;
+    let head_dim = 16usize;
+
+    let cases: &[(&str, &[u32])] = &[
+        ("single_dup", &[3, 1, 3, 2]),
+        ("interleaved_dups", &[2, 9, 2, 15, 9, 9, 0, 2, 31, 0]),
+        ("all_same_slot", &[5, 5, 5, 5, 5, 5, 5, 5]),
+    ];
+
+    for (case_idx, &(name, slots)) in cases.iter().enumerate() {
+        let slot_map = host_u32(slots, &[slots.len()]);
+        let src = host(400 + case_idx as u64, &[slots.len(), kv_heads, head_dim]);
+        let d_src = up(&src);
+        let d_slots = up(&slot_map);
+
+        for page_dtype in [KvPageDType::F32, KvPageDType::Bf16, KvPageDType::Q8] {
+            let mut c_pool = KvBlockPool::new(
+                &c, 1, num_blocks, block_size, kv_heads, head_dim, page_dtype,
+            )
+            .unwrap();
+            let mut g_pool =
+                KvBlockPool::new(g, 1, num_blocks, block_size, kv_heads, head_dim, page_dtype)
+                    .unwrap();
+
+            {
+                let (ck, _) = c_pool.layer_mut(0).unwrap();
+                c.paged_kv_write(ck, &src, &slot_map, block_size, page_dtype)
+                    .unwrap();
+            }
+            {
+                let (gk, _) = g_pool.layer_mut(0).unwrap();
+                g.paged_kv_write(gk, &d_src, &d_slots, block_size, page_dtype)
+                    .unwrap();
+            }
+
+            let (ck, _) = c_pool.layer(0).unwrap();
+            let (gk, _) = g_pool.layer(0).unwrap();
+            let g_host = g.download(gk).unwrap();
+            assert_page_pool_bits_eq(&format!("{name} {page_dtype:?}"), page_dtype, &g_host, ck);
+
+            // Out-of-range slot must fail with OutOfRange and leave cache_pool unchanged.
+            let mut bad_slots = slots.to_vec();
+            *bad_slots.last_mut().unwrap() = total_slots as u32;
+            let bad_slot_map = host_u32(&bad_slots, &[bad_slots.len()]);
+            let (gk_mut, _) = g_pool.layer_mut(0).unwrap();
+            let err = g.paged_kv_write(gk_mut, &d_src, &up(&bad_slot_map), block_size, page_dtype);
+            assert!(
+                matches!(
+                    err,
+                    Err(OjasError::OutOfRange {
+                        op: "paged_kv_write",
+                        ..
+                    })
+                ),
+                "{name} {page_dtype:?}: expected OutOfRange, got {err:?}"
+            );
+            let (gk_after, _) = g_pool.layer(0).unwrap();
+            let g_host_after = g.download(gk_after).unwrap();
+            assert_page_pool_bits_eq(
+                &format!("{name} {page_dtype:?} after OOB"),
+                page_dtype,
+                &g_host_after,
+                ck,
+            );
+        }
+    }
+}
+
+#[test]
+fn paged_kv_write_nonfinite_leaves_pool_unmutated() {
+    let c = cpu();
+    let hb = host_budget();
+
+    let num_blocks = 4usize;
+    let block_size = 4usize;
+    let kv_heads = 2usize;
+    let head_dim = 16usize;
+
+    let init_slots = host_u32(&[0, 5, 10], &[3]);
+    let init_src = host(501, &[3, kv_heads, head_dim]);
+    let mut bad_vals = host(502, &[3, kv_heads, head_dim]).to_f32_vec().unwrap();
+    bad_vals[kv_heads * head_dim + 3] = f32::NAN;
+    let bad_src = Tensor::from_f32(&bad_vals, &[3, kv_heads, head_dim], hb).unwrap();
+
+    for page_dtype in [KvPageDType::F32, KvPageDType::Bf16, KvPageDType::Q8] {
+        let g = fresh();
+        let mut c_pool = KvBlockPool::new(
+            &c, 1, num_blocks, block_size, kv_heads, head_dim, page_dtype,
+        )
+        .unwrap();
+        let mut g_pool = KvBlockPool::new(
+            &g, 1, num_blocks, block_size, kv_heads, head_dim, page_dtype,
+        )
+        .unwrap();
+
+        let d_init_src = g.upload(&init_src).unwrap();
+        let d_init_slots = g.upload(&init_slots).unwrap();
+        let d_bad_src = g.upload(&bad_src).unwrap();
+
+        {
+            let (ck, _) = c_pool.layer_mut(0).unwrap();
+            c.paged_kv_write(ck, &init_src, &init_slots, block_size, page_dtype)
+                .unwrap();
+        }
+        {
+            let (gk, _) = g_pool.layer_mut(0).unwrap();
+            g.paged_kv_write(gk, &d_init_src, &d_init_slots, block_size, page_dtype)
+                .unwrap();
+        }
+        g.sync().unwrap();
+
+        // Write with NaN in src must report NonFinite and leave cache_pool untouched.
+        let res = {
+            let (gk, _) = g_pool.layer_mut(0).unwrap();
+            g.paged_kv_write(gk, &d_bad_src, &d_init_slots, block_size, page_dtype)
+        };
+        let err = match res {
+            Err(e) => e,
+            Ok(()) => g.sync().unwrap_err(),
+        };
+        assert!(
+            matches!(err, OjasError::NonFinite { .. }),
+            "{page_dtype:?}: expected NonFinite, got {err:?}"
+        );
+
+        let (ck, _) = c_pool.layer(0).unwrap();
+        let (gk, _) = g_pool.layer(0).unwrap();
+        let g_host_after = g.download(gk).unwrap();
+        assert_page_pool_bits_eq(
+            &format!("nonfinite immutability {page_dtype:?}"),
+            page_dtype,
+            &g_host_after,
+            ck,
+        );
+    }
+}
+
+#[test]
+fn paged_kv_write_q8_all_zero_head_matches_pack_q8_head_and_cpu() {
+    let g = gpu();
+    let c = cpu();
+    let hb = host_budget();
+
+    let num_blocks = 2usize;
+    let block_size = 4usize;
+    let kv_heads = 2usize;
+    let head_dim = 16usize;
+
+    // Token 0: head 0 all zeros, head 1 non-zero; token 1: all zeros.
+    let mut vals = vec![0.0f32; 2 * kv_heads * head_dim];
+    for d in 0..head_dim {
+        vals[head_dim + d] = (d as f32 - 7.5) * 0.25;
+    }
+    let src = Tensor::from_f32(&vals, &[2, kv_heads, head_dim], hb).unwrap();
+    let slots = host_u32(&[1, 6], &[2]);
+
+    let mut c_pool = KvBlockPool::new(
+        &c,
+        1,
+        num_blocks,
+        block_size,
+        kv_heads,
+        head_dim,
+        KvPageDType::Q8,
+    )
+    .unwrap();
+    let mut g_pool = KvBlockPool::new(
+        g,
+        1,
+        num_blocks,
+        block_size,
+        kv_heads,
+        head_dim,
+        KvPageDType::Q8,
+    )
+    .unwrap();
+
+    {
+        let (ck, _) = c_pool.layer_mut(0).unwrap();
+        c.paged_kv_write(ck, &src, &slots, block_size, KvPageDType::Q8)
+            .unwrap();
+    }
+    {
+        let (gk, _) = g_pool.layer_mut(0).unwrap();
+        g.paged_kv_write(gk, &up(&src), &up(&slots), block_size, KvPageDType::Q8)
+            .unwrap();
+    }
+
+    let (ck, _) = c_pool.layer(0).unwrap();
+    let (gk, _) = g_pool.layer(0).unwrap();
+    let g_host = g.download(gk).unwrap();
+    assert_page_pool_bits_eq("q8 all-zero head", KvPageDType::Q8, &g_host, ck);
+
+    let words_per_head = ojas_core::q8_words_per_head(head_dim);
+    let mut expected_zero = vec![0u32; words_per_head];
+    ojas_core::pack_q8_head(&vec![0.0f32; head_dim], &mut expected_zero);
+    assert_eq!(expected_zero[0], 0.0f32.to_bits());
+
+    let slot1_head0 =
+        &g_host.u32_slice().unwrap()[kv_heads * words_per_head..(kv_heads + 1) * words_per_head];
+    assert_eq!(slot1_head0, expected_zero.as_slice());
+}
+
+#[test]
+fn paged_kv_attention_refuses_invalid_seq_lens_and_block_tables() {
+    let g = gpu();
+    let hb = host_budget();
+
+    let batch = 2usize;
+    let tq = 3usize;
+    let heads = 4usize;
+    let kv_heads = 2usize;
+    let head_dim = 16usize;
+    let num_blocks = 4usize;
+    let block_size = 4usize;
+    let max_blocks = 2usize;
+
+    let q = up(&host(601, &[batch, tq, heads, head_dim]));
+    let pool = KvBlockPool::new(
+        g,
+        1,
+        num_blocks,
+        block_size,
+        kv_heads,
+        head_dim,
+        KvPageDType::F32,
+    )
+    .unwrap();
+    let (gk, gv) = pool.layer(0).unwrap();
+
+    // Case 1: seq_lens[0] < tq
+    let bt_ok = up(&Tensor::from_u32(&[0, 1, 2, 3], &[batch, max_blocks], hb).unwrap());
+    let sl_too_short = up(&Tensor::from_u32(&[2, 4], &[batch], hb).unwrap());
+    let err = g.paged_kv_attention_forward(
+        &q,
+        gk,
+        gv,
+        &bt_ok,
+        &sl_too_short,
+        block_size,
+        KvPageDType::F32,
+        None,
+    );
+    assert!(
+        matches!(
+            err,
+            Err(OjasError::OutOfRange {
+                op: "paged_kv_attention_forward",
+                ..
+            })
+        ),
+        "sl < tq: expected OutOfRange, got {err:?}"
+    );
+
+    // Case 2: blocks_needed > max_blocks_per_seq (9 needs 3 blocks > 2)
+    let sl_too_long = up(&Tensor::from_u32(&[4, 9], &[batch], hb).unwrap());
+    let err = g.paged_kv_attention_forward(
+        &q,
+        gk,
+        gv,
+        &bt_ok,
+        &sl_too_long,
+        block_size,
+        KvPageDType::F32,
+        None,
+    );
+    assert!(
+        matches!(
+            err,
+            Err(OjasError::OutOfRange {
+                op: "paged_kv_attention_forward",
+                ..
+            })
+        ),
+        "blocks_needed > max_blocks: expected OutOfRange, got {err:?}"
+    );
+
+    // Case 3: phys >= num_blocks
+    let bt_oob = up(&Tensor::from_u32(&[0, 1, 2, 4], &[batch, max_blocks], hb).unwrap());
+    let sl_ok = up(&Tensor::from_u32(&[4, 8], &[batch], hb).unwrap());
+    let err = g.paged_kv_attention_forward(
+        &q,
+        gk,
+        gv,
+        &bt_oob,
+        &sl_ok,
+        block_size,
+        KvPageDType::F32,
+        None,
+    );
+    assert!(
+        matches!(
+            err,
+            Err(OjasError::OutOfRange {
+                op: "paged_kv_attention_forward",
+                ..
+            })
+        ),
+        "phys >= num_blocks: expected OutOfRange, got {err:?}"
+    );
+}
+
+#[test]
+fn paged_kv_ops_refuse_exact_mode_on_wgpu() {
+    let g = own().with_numerics(ojas_core::Numerics::Exact);
+    let hb = host_budget();
+
+    let mut pool = KvBlockPool::new(&g, 1, 2, 4, 2, 16, KvPageDType::F32).unwrap();
+    let src = g.upload(&host(701, &[1, 2, 16])).unwrap();
+    let slots = g.upload(&host_u32(&[0], &[1])).unwrap();
+    let (gk_mut, _) = pool.layer_mut(0).unwrap();
+    let err = g.paged_kv_write(gk_mut, &src, &slots, 4, KvPageDType::F32);
+    assert!(
+        matches!(
+            err,
+            Err(OjasError::Unsupported {
+                op: "paged_kv_write",
+                ..
+            })
+        ),
+        "expected Unsupported in Exact mode for paged_kv_write, got {err:?}"
+    );
+
+    let q = g.upload(&host(702, &[1, 1, 2, 16])).unwrap();
+    let bt = g
+        .upload(&Tensor::from_u32(&[0], &[1, 1], hb).unwrap())
+        .unwrap();
+    let sl = g
+        .upload(&Tensor::from_u32(&[1], &[1], hb).unwrap())
+        .unwrap();
+    let (gk, gv) = pool.layer(0).unwrap();
+    let err = g.paged_kv_attention_forward(&q, gk, gv, &bt, &sl, 4, KvPageDType::F32, None);
+    assert!(
+        matches!(
+            err,
+            Err(OjasError::Unsupported {
+                op: "paged_kv_attention_forward",
+                ..
+            })
+        ),
+        "expected Unsupported in Exact mode for paged_kv_attention_forward, got {err:?}"
+    );
+}
