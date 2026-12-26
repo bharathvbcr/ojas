@@ -15,6 +15,13 @@
     ]
   },
   "backends": {
+    "external": {
+      "metal": {
+        "crate": "ojas-metal",
+        "repo": "github.com/bharathvbcr/tessl",
+        "status_note": "external backend (ojas-metal in github.com/bharathvbcr/tessl); op coverage is maintained in the tessl repository"
+      }
+    },
     "implementations": {
       "cpu": {
         "crate": "ojas-cpu",

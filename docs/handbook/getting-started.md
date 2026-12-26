@@ -4,7 +4,7 @@ _Read at ojas d405669 plus the uncommitted working tree, 2026-11-22. Claims carr
 
 This page takes a developer from an empty directory to a built workspace, a first test, a selected backend, a first tensor op, a first training step in Rust and in Go, and a troubleshooting table. It links to the other guides instead of repeating them: [guide index](README.md), [why ojas](why-ojas.md), [using ojas](using-ojas.md), [specifications](specifications.md), [limitations and known issues](limitations-and-known-issues.md), [for AI agents](for-ai-agents.md).
 
-`extensions/tessl` and `ffi/gusset` live inside this monorepo as root workspace members; `sparsl` is an optional external repository (`AGENTS.md:31-45`).
+`ffi/gusset` lives inside this repository as a root workspace member; `tessl` (`github.com/bharathvbcr/tessl`, including `ojas-metal`, `ojas-cluster-metal`, and `ojas-qwen35-metal`) and `sparsl` (`github.com/bharathvbcr/sparsl`) are external repositories (`AGENTS.md:29-43`, `docs/modular-extensions.md`).
 
 The starter Rust and Go examples on this page are compiled and executed in CI (`ojas-cpu/examples/hello_tensor.rs`, `ojas-autograd/examples/landing_quickstart.rs`, `ojas-autograd/examples/handbook_autograd.rs`, `ojas-nn/examples/regression_mlp.rs`, `ojas-nn/examples/image_classifier.rs`, `ojas-model/examples/first_training_step.rs`, and `go/example_test.go`).
 
@@ -14,18 +14,18 @@ The starter Rust and Go examples on this page are compiled and executed in CI (`
 | :--- | :--- | :--- |
 | Rust | stable, at least 1.100, with `clippy` and `rustfmt` | `Cargo.toml:35` (`rust-version = "1.100"`); CI installs stable with those components (`.github/workflows/test.yml:63-65`) |
 | Go | at least 1.27; CI uses the latest 1.27.x | `go/go.mod:3`; `.github/workflows/test.yml:42` (`GO_VERSION: "1.27.x"`) |
-| macOS, for Metal | Apple silicon, macOS 26 or later, Xcode 26 with the Metal Toolchain component so that `xcrun -f metal` resolves; kernels compile with `-std=metal4.0` | `README.md:495`; `ojas-metal/build.rs:55`, `:60`; `extensions/tessl/build.rs:8` names `xcodebuild -downloadComponent MetalToolchain` |
+| macOS, for Metal | Apple silicon, macOS 26 or later, Xcode 26 with the Metal Toolchain component so that `xcrun -f metal` resolves; kernels compile with `-std=metal4.0` (built in `github.com/bharathvbcr/tessl`) | `README.md:495`; `ojas-metal/build.rs` and `build.rs` in `github.com/bharathvbcr/tessl` (`xcodebuild -downloadComponent MetalToolchain`) |
 | Linux, wgpu without a GPU | `mesa-vulkan-drivers` and `libvulkan1` (lavapipe), plus `OJAS_WGPU_ALLOW_CPU_ADAPTER=1` | `README.md:467`; `ojas-wgpu/src/context.rs:227-229` |
 | HIP (optional) | `hip` feature, off by default because the `hip-runtime-sys` build script panics without the HIP headers | `ojas-hip/src/lib.rs:11-12` |
 | cargo-deny (optional) | only for `cargo deny check` | `README.md:468` |
 
 - The Rust floor was 1.97 and the owner raised it to 1.100 on 2026-11-12, for ojas and tessl together (`AGENTS.md:166-169`, `Cargo.toml:30-35`).
-- The Metal backend is macOS-only. Off macOS, or with the `metal` feature off, `ojas-metal` builds a stub whose `MetalBackend::new` returns `OjasError::Unsupported` (`ojas-metal/Cargo.toml:11-14`). `ojas-qwen35` compiles on all platforms; on macOS, `config` additionally cross-checks its parsed fields against `tessl`'s reader (`ojas-qwen35/src/lib.rs:25-26`).
+- The Metal backend (`ojas-metal`) lives in the external `github.com/bharathvbcr/tessl` repository and is macOS-only (target-gated stub off macOS). `ojas-qwen35` in `ojas` is host-neutral and compiles on all platforms; `ojas-qwen35-metal` lives in `github.com/bharathvbcr/tessl` (`AGENTS.md:25-34`, `docs/modular-extensions.md`).
 - The versions above are read from manifests and CI, not from an installed compiler.
 
 ## 2. Checkout layout
 
-`ojas`, `extensions/tessl`, and `ffi/gusset` live in one unified repository and Cargo workspace (`Cargo.toml`). No external sibling checkouts are required to build or test the public stack:
+`ojas` and `ffi/gusset` live in this repository and Cargo workspace (`Cargo.toml`). No external sibling checkouts are required to build or test `ojas`:
 
 ```bash
 git clone https://github.com/bharathvbcr/ojas.git
@@ -33,10 +33,10 @@ cd ojas
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-- **`extensions/tessl`:** Apple Silicon Metal 4 extension, registered in the root workspace and target-gated via `cfg(target_os = "macos")` so Linux builds compile stubs cleanly without Xcode.
 - **`ffi/gusset`:** In-process Rust/Go FFI runtime contract, registered in the root workspace (`ffi/gusset/crates/gusset`) and referenced by `go/go.mod` (`replace => ../ffi/gusset`) and generated pkg-config (`go/gen-pkgconfig.sh`).
+- **`tessl` (external):** `github.com/bharathvbcr/tessl` — dedicated Apple Silicon Metal 4 extension (`tessl`, `ojas-metal`, `ojas-cluster-metal`, `ojas-qwen35-metal`) that depends one-way on `ojas` crates (`gusset <- ojas <- tessl`); no `ojas` manifest depends on it.
 - **`sparsl` (optional, external):** `github.com/bharathvbcr/sparsl`. No ojas manifest depends on it.
-- **Git worktrees:** Because every Cargo and Go path dependency stays inside the repository root, `git worktree add` works natively for all workspace members including `tessl`, `ojas-metal`, and `ojas-qwen35`.
+- **Git worktrees:** Because every Cargo and Go path dependency in `ojas` stays inside the repository root (`ojas-*` and `ffi/gusset`), `git worktree add` works natively without external sibling checkouts (`AGENTS.md:39-43`).
 
 ## 3. First build and first test
 
@@ -67,7 +67,7 @@ The examples are the script's own header (`scripts/dev_fast_check.sh:6-15`). It 
 | :--- | :--- | :--- |
 | One crate, as the status counts are taken | `cargo test -p ojas-model --release --no-fail-fast -- --test-threads=1` | `README.md:567` |
 | Whole workspace | `cargo test --workspace --release --no-fail-fast -- --test-threads=1` | `AGENTS.md:120` |
-| macOS without a Metal 4 GPU (what the macOS CI job runs) | `OJAS_ALLOW_NO_GPU=1 cargo test --workspace --release --exclude ojas-metal --no-fail-fast -- --test-threads=1` | `README.md:534` |
+| macOS without a GPU (what the macOS CI job runs) | `OJAS_ALLOW_NO_GPU=1 cargo test --workspace --release --no-fail-fast -- --test-threads=1` | `.github/workflows/test.yml` (`macos` job) |
 | Linux without a GPU (what the Linux CI job runs) | `OJAS_WGPU_ALLOW_CPU_ADAPTER=1 cargo test --workspace --release --no-fail-fast -- --test-threads=1` | `README.md:536` |
 | Format | `./scripts/fmt_check.sh` (`--fix` to apply) to format all workspace members consistently | `scripts/fmt_check.sh:6`, `:21`; `AGENTS.md:149`, `:159` |
 | Other guards | `./scripts/check_tracked_targets.sh`, `./scripts/check_ignore_reasons.sh` | `AGENTS.md:150-151` |
@@ -81,7 +81,7 @@ The full suites take tens of minutes; the README says CI gives them 60 to 90 min
 - On macOS, if `OJAS_MAC_HEAVY` is set to an absolute path to an executable wrapper, `ci_local.sh` runs under that machine lock. When `OJAS_MAC_HEAVY` is unset, it runs the gates directly without requiring an external `Lappi-decision` checkout. Set `OJAS_HEAVY_LOCK=off` to explicitly bypass a configured `OJAS_MAC_HEAVY` wrapper.
 - `MAC_HEAVY_MAX_LOAD` defaults to 12 and the lock's wait is 4 h, after which it exits 76 (`:36-37`).
 - Exit 0 means every gate ran and passed. **Exit 3 means a gate could not run** (gotip, the dated nightly or the MSRV toolchain is absent) and is not a pass. 64 is bad usage; otherwise a failed gate's own code (`:6-19`). The waiver variable is `OJAS_CI_LOCAL_ALLOW_NOT_RUN`, with exact names `gotip`, `nightly`, `msrv` (`:26-28`, `:55`).
-- On a Mac with a Metal 4 GPU it also runs the real `ojas-metal` tests, which no CI job runs (`AGENTS.md:144-146`).
+- The Metal backend's tests (`ojas-metal`) run in the external `github.com/bharathvbcr/tessl` repository (`AGENTS.md:142`).
 - Its MSRV step adds a second artifact set to the target directory (`scripts/ci_local.sh:45-46`); check free disk first.
 
 For a quick check use `dev_fast_check.sh` instead.
@@ -94,7 +94,7 @@ A backend is a value implementing `ojas_core::Backend`. You choose by constructi
 | :--- | :--- | :--- | :--- | :--- |
 | CPU, serial | `ojas-cpu` | `CpuBackend::new(budget)` (`ojas-cpu/src/backend.rs:116`) | nothing | reference backend |
 | CPU, parallel | `ojas-cpu` | `CpuBackend::with_threads(budget, n)` (`:126`); 0 and over 1024 are refused | nothing | workers spawn on the first op large enough to split |
-| Metal | `ojas-metal` | `MetalBackend::new(budget)` (`ojas-metal/src/backend.rs:283`) | macOS, a Metal 4 GPU, the Metal Toolchain at build | stub off macOS |
+| Metal | `ojas-metal` (external: `github.com/bharathvbcr/tessl`) | `MetalBackend::new(budget)` | macOS, a Metal 4 GPU, the Metal Toolchain at build | external extension; stub off macOS |
 | wgpu | `ojas-wgpu` | `WgpuBackend::open(budget)` (`ojas-wgpu/src/backend.rs:587`) | a Vulkan, Metal or DX12 adapter | refuses a CPU adapter unless opted in |
 | HIP | `ojas-hip` | `HipDevice::open` | the `hip` feature and ROCm | a copy probe, not a `Backend` (`ojas-hip/src/lib.rs:14-15`) |
 
@@ -126,7 +126,7 @@ Found with `RIPGREP_CONFIG_PATH= rg -uu` over `*.rs`, `*.go`, `*.sh`, excluding 
 | `OJAS_WGPU_ALLOW_CPU_ADAPTER` | `WgpuContext::open` (library) | Exactly `1` lets wgpu take a CPU adapter (lavapipe, SwiftShader). Unset or any other value refuses one. For GPU-less CI only | `ojas-wgpu/src/context.rs:228-230`, `:701-703`, `:1088-1095` |
 | `OJAS_MAC_HEAVY`, `MAC_HEAVY_MAX_LOAD`, `OJAS_CI_LOCAL_ALLOW_NOT_RUN` | `scripts/ci_local.sh` | see section 3 | `scripts/ci_local.sh:26-37` |
 | `TESSL_EVENT_WAIT_MS` | tessl's Metal wait budget (30 s by default) | surfaces in Go as `ErrTimeout` | `go/api.go:140-143` (quoted from that comment; tessl's code was not read, unverified) |
-| `TESSL_SKIP_AOT`, `TESSL_PREBUILT_METALLIB`, `TESSL_METAL_WERROR` | tessl's build script | offline escape hatch for the Metal ahead-of-time compile, and a strict-warnings mode | `extensions/tessl/build.rs:16-24` |
+| `TESSL_SKIP_AOT`, `TESSL_PREBUILT_METALLIB`, `TESSL_METAL_WERROR` | tessl's build script (in `github.com/bharathvbcr/tessl`) | offline escape hatch for the Metal ahead-of-time compile, and a strict-warnings mode | `build.rs` in `github.com/bharathvbcr/tessl` |
 
 The other `OJAS_*` variables found (`OJAS_BENCH_*`, `OJAS_SAM_*`, `OJAS_GPT2_DIR`, `OJAS_BLESS_FIXTURE`, ...) are benchmark and fixture inputs for individual tests; they are not needed for set-up. See [using-ojas.md](using-ojas.md) and the bench docs.
 
@@ -309,7 +309,7 @@ Each row names where the message or behavior comes from. Rows marked (inferred) 
 | :--- | :--- | :--- | :--- |
 | Build errors on an older compiler | The workspace needs Rust 1.100 or newer | Update stable (inferred); compare `rustc --version` with `Cargo.toml:35` | `Cargo.toml:30-35`; CI's msrv job reads that field (`.github/workflows/test.yml:234-248`) |
 | A script or tool finds no test binary under `target/<profile>/deps/` | Rust 1.100 moved cargo's build-dir layout: test and bench binaries are `target/<profile>/build/<pkg>/<hash>/out/<name>-<hash>` with no `deps/`; build-script output is `build/<pkg>/<hash>/run/{stdout,stderr}` | Find binaries with `--message-format=json` or the `Executable ... (path)` lines, never a `deps/` glob | `AGENTS.md:170-173` |
-| The tessl or ojas-metal build fails at the Metal compile | The Metal Toolchain component is missing, or `xcrun -sdk macosx metal` was used | `xcodebuild -downloadComponent MetalToolchain`; use `xcrun metal` with an explicit `-isysroot` | `extensions/tessl/build.rs:8-12`; `ojas-metal/build.rs:6-7`, `:54-56` |
+| The tessl or ojas-metal build fails at the Metal compile (in `github.com/bharathvbcr/tessl`) | The Metal Toolchain component is missing, or `xcrun -sdk macosx metal` was used | `xcodebuild -downloadComponent MetalToolchain`; use `xcrun metal` with an explicit `-isysroot` | `build.rs` and `ojas-metal/build.rs` in `github.com/bharathvbcr/tessl` |
 | A test panics "Metal device did not open (set OJAS_ALLOW_NO_GPU=1 to skip)" | No Metal device (a VM or hosted runner) | Run on a GPU Mac, or set the variable only if you are not claiming GPU results | `ojas-model/tests/common/mod.rs:57`, `:66-68` |
 | wgpu: "refusing CPU adapter <name>; set OJAS_WGPU_ALLOW_CPU_ADAPTER=1 to allow one (GPU-less CI only)" | The only adapter is software (lavapipe, SwiftShader) | Install a real driver, or set the variable to exactly `1` in CI | `ojas-wgpu/src/context.rs:1088-1095`; rule at `:701-703` |
 | wgpu: `request_adapter: ...` | No adapter at all | `WgpuBackend::open` returns `DeviceError::NoDevice` (`kind: Vulkan`); on Linux install `mesa-vulkan-drivers` and `libvulkan1` | `ojas-wgpu/src/lib.rs:91-96`; `ojas-wgpu/src/context.rs:1086`; `README.md:467` |
