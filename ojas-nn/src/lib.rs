@@ -75,7 +75,7 @@ pub use decision::{
     binary_focal_loss_with_logits, binary_margin_loss, BinaryDecisionHead, FocalLossConfig,
     MarginLossConfig,
 };
-pub use dense_step_provider::DenseLmStepProvider;
+pub use dense_step_provider::{DenseLmStepProvider, RebindHook, RowFit, DEFAULT_CE_CHUNK};
 pub use exec::{Eval, Executor};
 pub use layers::{
     BatchNorm2d, Conv2d, Dropout, Embedding, EvalSequential, Flatten, Gelu, GroupNorm, LayerNorm,
@@ -92,6 +92,6 @@ pub use train::{
     STATE_FORMAT,
 };
 pub use transformer::{
-    DenseArchitecture, DenseCausalLm, DenseCausalLmConfig, DenseLoraConfig, DenseLoraTargets,
-    GroupedQueryAttention, RotaryEmbedding, SwiGluMlp, TransformerBlock,
+    ActivationCheckpoint, DenseArchitecture, DenseCausalLm, DenseCausalLmConfig, DenseLoraConfig,
+    DenseLoraTargets, GroupedQueryAttention, RotaryEmbedding, SwiGluMlp, TransformerBlock,
 };

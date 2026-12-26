@@ -6,24 +6,100 @@
 //! preference-pair hook [`StepProvider::accumulate_preference_pair`] /
 //! [`StepProvider::finish_preference_step`]).
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use ojas_autograd::Tape;
+use ojas_autograd::{Tape, Var};
 use ojas_core::step::{
-    check_per_entry, AdamWConfig, AdapterMode, BankMode, HiddenGrad, ParamSpec, PreferencePairJob,
-    PreferencePairReport, SequenceJob, StepError, StepProvider, StorageDtype,
+    accumulate_rows, check_batch, check_batch_request, check_per_entry, AdamWConfig, AdapterMode,
+    BankMode, HiddenGrad, PackedSequenceJob, ParamSpec, PreferencePairJob, PreferencePairReport,
+    RowBatch, RowTargets, SequenceJob, StepError, StepProvider, StorageDtype,
 };
-use ojas_core::{AdamWBatchEntry, Backend, DType, OjasError, Tensor};
+use ojas_core::{
+    AdamWBatchEntry, AutocastMode, Backend, Budget, CeChunk, DType, OjasError, Tensor,
+};
 use ojas_io::{open_nofollow, write_safetensors, SafeTensors, StDtype, TensorOut, TensorSource};
 
+use crate::exec::Executor;
 use crate::optim::extract_grads_and_clear;
 use crate::param::{ParamStore, Parameter};
-use crate::transformer::{DenseCausalLm, DenseCausalLmConfig, DenseLoraConfig};
+use crate::transformer::{
+    ActivationCheckpoint, DenseCausalLm, DenseCausalLmConfig, DenseLoraConfig,
+};
 
 const TRAINABLE_PARAMS_FILE: &str = "trainable_params.safetensors";
 const MOMENTS_FILE: &str = "moments.safetensors";
 const STATE_META_FILE: &str = "state.txt";
+
+/// Default chunking geometry for fused [`Tape::linear_cross_entropy`].
+pub const DEFAULT_CE_CHUNK: CeChunk = CeChunk {
+    rows: 128,
+    cols: 8192,
+};
+
+/// Maximum number of dry-run probes per width in [`DenseLmStepProvider::batch_rows`].
+const MAX_FIT_TRIES: usize = 40;
+
+/// One measurement of a multi-row pass ([`StepProvider::batch_rows`]): a dry run of
+/// `rows` sequences of `width` tokens under a child budget capped at the room left by
+/// the pre-flight cap, and whether it fit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RowFit {
+    /// Sequence width in tokens (`width`).
+    pub width: usize,
+    /// Number of sequences in the measured pass (`rows`).
+    pub rows: usize,
+    /// Whether the pass fit within `room_bytes` (`fits`).
+    pub fits: bool,
+    /// Peak bytes charged to the child budget during the dry run (`peak_bytes`).
+    pub peak_bytes: u64,
+    /// Child budget cap: pre-flight cap minus live bytes (`room_bytes`).
+    pub room_bytes: u64,
+}
+
+/// Rebind hook producing a backend handle on the same device charged to a child [`Budget`].
+pub type RebindHook<B> = Box<dyn Fn(&B, Budget) -> B>;
+
+enum PassMode<'a, 'b> {
+    Unpacked(&'a [SequenceJob<'b>]),
+    Packed(&'a PackedSequenceJob<'b>),
+}
+
+impl<'a, 'b> PassMode<'a, 'b> {
+    fn row(&self, r: usize) -> (&RowTargets<'b>, &'b [u32]) {
+        match self {
+            Self::Unpacked(jobs) => (&jobs[r].rows, jobs[r].hidden_at),
+            Self::Packed(job) => (&job.rows, job.hidden_at),
+        }
+    }
+}
+
+enum PassErr {
+    Core(OjasError),
+    Step(StepError),
+}
+
+impl From<OjasError> for PassErr {
+    fn from(e: OjasError) -> Self {
+        Self::Core(e)
+    }
+}
+
+impl From<StepError> for PassErr {
+    fn from(e: StepError) -> Self {
+        Self::Step(e)
+    }
+}
+
+impl PassErr {
+    fn into_step(self) -> StepError {
+        match self {
+            Self::Core(e) => core_err(e),
+            Self::Step(e) => e,
+        }
+    }
+}
 
 fn core_err(err: OjasError) -> StepError {
     StepError::Backend(err.to_string())
@@ -81,7 +157,7 @@ fn read_scalar_f32<B: Backend>(backend: &B, tensor: &Tensor) -> Result<f32, Step
 }
 
 /// Reusable [`StepProvider`] over [`DenseCausalLm`] supporting Llama, Qwen2,
-/// and Mistral in either full-parameter or single-model LoRA mode.
+/// Qwen3, and Mistral in either full-parameter or single-model LoRA mode.
 pub struct DenseLmStepProvider<B: Backend> {
     backend: B,
     model: DenseCausalLm,
@@ -94,6 +170,15 @@ pub struct DenseLmStepProvider<B: Backend> {
     moments: Vec<(Tensor, Tensor)>,
     step: u64,
     pending_dpo: Vec<PendingDpoPair>,
+    autocast: AutocastMode,
+    activations: ActivationCheckpoint,
+    ce_chunk: CeChunk,
+    rebind: Option<RebindHook<B>>,
+    row_batch: RowBatch,
+    pass_cap: Option<u64>,
+    row_limits: BTreeMap<usize, (usize, Option<usize>)>,
+    row_fits: Vec<RowFit>,
+    multi_row_passes: u64,
 }
 
 impl<B: Backend> DenseLmStepProvider<B> {
@@ -115,7 +200,11 @@ impl<B: Backend> DenseLmStepProvider<B> {
                 trainable.push(p.clone());
                 trainable_names.push(name);
             } else {
-                specs.push(ParamSpec::frozen(name, &shape, StorageDtype::F32));
+                let storage = match p.dtype() {
+                    DType::Bf16 => StorageDtype::Bf16,
+                    _ => StorageDtype::F32,
+                };
+                specs.push(ParamSpec::frozen(name, &shape, storage));
             }
         }
         if trainable.is_empty() {
@@ -143,7 +232,292 @@ impl<B: Backend> DenseLmStepProvider<B> {
             moments,
             step: 0,
             pending_dpo: Vec::new(),
+            autocast: AutocastMode::Off,
+            activations: ActivationCheckpoint::Off,
+            ce_chunk: DEFAULT_CE_CHUNK,
+            rebind: None,
+            row_batch: RowBatch::Off,
+            pass_cap: None,
+            row_limits: BTreeMap::new(),
+            row_fits: Vec::new(),
+            multi_row_passes: 0,
         })
+    }
+
+    /// Configure [`AutocastMode`] (for example [`AutocastMode::Bf16`]) for forward
+    /// and backward tape passes.
+    pub fn with_autocast(mut self, mode: AutocastMode) -> Self {
+        self.autocast = mode;
+        self
+    }
+
+    /// Set the active [`AutocastMode`].
+    pub fn set_autocast(&mut self, mode: AutocastMode) {
+        self.autocast = mode;
+    }
+
+    /// Return the active [`AutocastMode`].
+    pub fn autocast(&self) -> AutocastMode {
+        self.autocast
+    }
+
+    /// Configure [`ActivationCheckpoint`] for transformer blocks.
+    pub fn with_activations(mut self, activations: ActivationCheckpoint) -> Self {
+        self.activations = activations;
+        self
+    }
+
+    /// Set [`ActivationCheckpoint`] for transformer blocks, clearing any cached
+    /// per-width row-batch measurements.
+    pub fn set_activations(&mut self, activations: ActivationCheckpoint) {
+        if activations != self.activations {
+            self.activations = activations;
+            self.row_limits.clear();
+        }
+    }
+
+    /// Return the active [`ActivationCheckpoint`].
+    pub fn activations(&self) -> ActivationCheckpoint {
+        self.activations
+    }
+
+    /// Configure chunk geometry for fused [`Tape::linear_cross_entropy`].
+    pub fn with_ce_chunk(mut self, chunk: CeChunk) -> Self {
+        self.ce_chunk = chunk;
+        self
+    }
+
+    /// Set chunk geometry for fused [`Tape::linear_cross_entropy`].
+    pub fn set_ce_chunk(&mut self, chunk: CeChunk) {
+        self.ce_chunk = chunk;
+    }
+
+    /// Return the configured [`CeChunk`].
+    pub fn ce_chunk(&self) -> CeChunk {
+        self.ce_chunk
+    }
+
+    /// Install a [`RebindHook`] so [`Self::preflight_dry_run`] and
+    /// [`StepProvider::batch_rows`] can run dry-run passes against a child [`Budget`].
+    pub fn with_rebind(mut self, rebind: impl Fn(&B, Budget) -> B + 'static) -> Self {
+        self.rebind = Some(Box::new(rebind));
+        self
+    }
+
+    /// Replace or clear the [`RebindHook`].
+    pub fn set_rebind(&mut self, rebind: Option<RebindHook<B>>) {
+        self.rebind = rebind;
+    }
+
+    /// Select the [`RowBatch`] policy for [`StepProvider::batch_rows`] and
+    /// [`StepProvider::accumulate_batch`].
+    pub fn set_row_batch(&mut self, row_batch: RowBatch) {
+        if row_batch != self.row_batch {
+            self.row_batch = row_batch;
+            self.row_limits.clear();
+        }
+    }
+
+    /// Return the active [`RowBatch`] policy.
+    pub fn row_batch(&self) -> RowBatch {
+        self.row_batch
+    }
+
+    /// Every multi-row dry run executed by [`StepProvider::batch_rows`], in order.
+    pub fn row_fits(&self) -> &[RowFit] {
+        &self.row_fits
+    }
+
+    /// Number of multi-row (`>= 2` sequences) passes executed by
+    /// [`StepProvider::accumulate_batch`].
+    pub fn multi_row_passes(&self) -> u64 {
+        self.multi_row_passes
+    }
+
+    /// Run a pre-flight dry run of one sequence of `widest_tokens` tokens under a
+    /// child [`Budget`] capped at `cap_bytes - external_live_bytes - live_bytes`,
+    /// returning the measured total peak bytes (`live_bytes + child.peak_bytes()`).
+    ///
+    /// On success, records `cap_bytes - external_live_bytes` as the pass cap used by
+    /// [`StepProvider::batch_rows`] dry runs. Refuses when `rebind` is not installed
+    /// or when the dry run exceeds the child budget.
+    pub fn preflight_dry_run(
+        &mut self,
+        widest_tokens: usize,
+        cap_bytes: u64,
+        external_live_bytes: u64,
+    ) -> Result<u64, StepError> {
+        self.pass_cap = None;
+        self.row_limits.clear();
+        if widest_tokens == 0 {
+            return Err(contract("preflight_dry_run requires widest_tokens > 0"));
+        }
+        let max_len = self.model.config().max_position_embeddings;
+        if widest_tokens > max_len {
+            return Err(contract(format!(
+                "preflight widest_tokens ({widest_tokens}) exceeds max_position_embeddings ({max_len})"
+            )));
+        }
+        let rebind = self.rebind.as_ref().ok_or_else(|| {
+            StepError::Unsupported(
+                "preflight_dry_run requires a rebind hook to measure against a child budget".into(),
+            )
+        })?;
+        let parent = self.backend.budget();
+        let live = parent.live_bytes().map_err(core_err)?;
+        let pass_cap = cap_bytes.saturating_sub(external_live_bytes);
+        if live > pass_cap {
+            return Err(StepError::Backend(format!(
+                "preflight refused: resident live bytes ({live}) exceed effective cap ({pass_cap})"
+            )));
+        }
+        let room = pass_cap - live;
+        let child = parent.child(room);
+        let scratch = rebind(&self.backend, child.clone());
+
+        let vocab = self.vocab_size() as u32;
+        let tokens: Vec<u32> = (0..widest_tokens).map(|i| (i as u32) % vocab).collect();
+        let last = [(widest_tokens - 1) as u32];
+        let target = [tokens[0]];
+        let job = SequenceJob {
+            tokens: &tokens,
+            rows: RowTargets {
+                positions: &last,
+                targets: &target,
+                scale: 1.0,
+            },
+            hidden_at: &last,
+        };
+        let mut zero =
+            |_: &[u32], h: &[f32]| -> Result<Vec<f32>, StepError> { Ok(vec![0.0; h.len()]) };
+        let ran =
+            self.run_pass_on_backend(&scratch, PassMode::Unpacked(&[job]), Some(&mut zero), false);
+        drop(scratch);
+        match ran {
+            Ok((_vals, grads)) => {
+                drop(grads);
+                self.pass_cap = Some(pass_cap);
+                Ok(live.saturating_add(child.peak_bytes()))
+            }
+            Err(PassErr::Core(OjasError::CapacityExceeded { .. }))
+            | Err(PassErr::Core(OjasError::OutOfRange {
+                op: "Budget::try_reserve",
+                ..
+            })) => Err(StepError::Backend(format!(
+                "preflight refused: dry run at {widest_tokens} tokens exceeded room {room} bytes \
+                 (measured peak before refusal {} bytes, live {live} bytes, cap {pass_cap} bytes)",
+                child.peak_bytes()
+            ))),
+            Err(other) => Err(other.into_step()),
+        }
+    }
+
+    fn measure_pass(
+        &mut self,
+        width: usize,
+        rows: usize,
+        pass_cap: u64,
+    ) -> Result<bool, StepError> {
+        let rebind = self.rebind.as_ref().ok_or_else(|| {
+            StepError::Unsupported(
+                "measuring a multi-row pass requires a rebind hook to charge a child budget".into(),
+            )
+        })?;
+        let vocab = self.vocab_size() as u32;
+        let token_bufs: Vec<Vec<u32>> = (0..rows)
+            .map(|r| {
+                (0..width)
+                    .map(|i| ((r * width + i) as u32) % vocab)
+                    .collect()
+            })
+            .collect();
+        let last = [(width - 1) as u32];
+        let targets: Vec<[u32; 1]> = token_bufs.iter().map(|t| [t[0]]).collect();
+        let jobs: Vec<SequenceJob<'_>> = token_bufs
+            .iter()
+            .zip(&targets)
+            .map(|(tokens, target)| SequenceJob {
+                tokens,
+                rows: RowTargets {
+                    positions: &last,
+                    targets: target,
+                    scale: 1.0,
+                },
+                hidden_at: &last,
+            })
+            .collect();
+
+        let parent = self.backend.budget();
+        let live = parent.live_bytes().map_err(core_err)?;
+        let room = pass_cap.saturating_sub(live);
+        let child = parent.child(room);
+        let scratch = rebind(&self.backend, child.clone());
+        let mut zero =
+            |_: &[u32], h: &[f32]| -> Result<Vec<f32>, StepError> { Ok(vec![0.0; h.len()]) };
+        let ran =
+            self.run_pass_on_backend(&scratch, PassMode::Unpacked(&jobs), Some(&mut zero), false);
+        drop(scratch);
+        let fits = match ran {
+            Ok((_vals, grads)) => {
+                drop(grads);
+                true
+            }
+            Err(PassErr::Core(OjasError::CapacityExceeded { .. }))
+            | Err(PassErr::Core(OjasError::OutOfRange {
+                op: "Budget::try_reserve",
+                ..
+            })) => false,
+            Err(other) => return Err(other.into_step()),
+        };
+        self.row_fits.push(RowFit {
+            width,
+            rows,
+            fits,
+            peak_bytes: child.peak_bytes(),
+            room_bytes: room,
+        });
+        Ok(fits)
+    }
+
+    fn fit_rows(
+        &mut self,
+        width: usize,
+        want: usize,
+        pass_cap: u64,
+        exact: bool,
+    ) -> Result<usize, StepError> {
+        let (mut lo, mut hi) = self.row_limits.get(&width).copied().unwrap_or((1, None));
+        let mut tries = 0usize;
+        loop {
+            let top = hi.map_or(want, |h| want.min(h - 1));
+            if lo >= top || (exact && top < want) {
+                break;
+            }
+            let probe = if exact || lo + 1 == top {
+                top
+            } else if hi.is_none() {
+                want
+            } else {
+                lo + (top - lo).div_ceil(2)
+            };
+            tries += 1;
+            if tries > MAX_FIT_TRIES {
+                return Err(StepError::Backend(format!(
+                    "the pass search at {width} tokens ran {MAX_FIT_TRIES} dry runs without \
+                     settling ({lo} fit, {hi:?} did not)"
+                )));
+            }
+            if self.measure_pass(width, probe, pass_cap)? {
+                lo = probe;
+            } else {
+                hi = Some(probe);
+            }
+            if exact {
+                break;
+            }
+        }
+        self.row_limits.insert(width, (lo, hi));
+        Ok(lo.min(want))
     }
 
     /// Construct a [`DenseCausalLm`] from `config`, optionally attach LoRA
@@ -252,6 +626,10 @@ impl<B: Backend> DenseLmStepProvider<B> {
             return self.backend.fill(&[1], DType::F32, 0.0).map_err(core_err);
         }
         let _guard = AdapterModeGuard::set(&self.model, adapters);
+        let _ac = (self.autocast != AutocastMode::Off)
+            .then(|| self.backend.autocast_region(self.autocast))
+            .transpose()
+            .map_err(core_err)?;
         let budget = self.backend.budget().clone();
         let t = job.tokens.len();
         let n = job.rows.positions.len();
@@ -272,14 +650,27 @@ impl<B: Backend> DenseLmStepProvider<B> {
 
         let mut tape = Tape::new(&self.backend);
         let res = (|| -> Result<Tensor, OjasError> {
-            let h = self.model.forward_hidden(&mut tape, &ids)?;
+            let h = self.model.forward_hidden_with_options(
+                &mut tape,
+                &ids,
+                None,
+                ActivationCheckpoint::Off,
+            )?;
             let h_2d = tape.reshape(h, &[t, d])?;
             let h_sel = tape.embedding(h_2d, pos_t)?;
-            let logits = self.model.forward_logits_from_hidden(&mut tape, h_sel)?;
-            let lps = tape.sequence_log_probs(logits, tgt_t, None)?;
-            let sum_lp = tape.reduce_sum(lps, 0)?;
-            let sum_lp_1d = tape.reshape(sum_lp, &[1])?;
-            Ok(tape.value(sum_lp_1d)?.clone())
+            if let Some(head_param) = self.model.chunked_lm_head_weight() {
+                let lm_head_v = Executor::param(&mut tape, head_param)?;
+                let ce_mean =
+                    tape.linear_cross_entropy_value(h_sel, lm_head_v, &tgt_t, None, self.ce_chunk)?;
+                let sum_lp = self.backend.scale_forward(&ce_mean, -(n as f32))?;
+                sum_lp.reshape(&[1])
+            } else {
+                let logits = self.model.forward_logits_from_hidden(&mut tape, h_sel)?;
+                let lps = tape.sequence_log_probs(logits, tgt_t, None)?;
+                let sum_lp = tape.reduce_sum(lps, 0)?;
+                let sum_lp_1d = tape.reshape(sum_lp, &[1])?;
+                Ok(tape.value(sum_lp_1d)?.clone())
+            }
         })();
         drop(tape);
         self.clear_bound_vars();
@@ -298,6 +689,10 @@ impl<B: Backend> DenseLmStepProvider<B> {
             return Ok(vec![None; self.trainable.len()]);
         }
         let _guard = AdapterModeGuard::set(&self.model, AdapterMode::Enabled);
+        let _ac = (self.autocast != AutocastMode::Off)
+            .then(|| self.backend.autocast_region(self.autocast))
+            .transpose()
+            .map_err(core_err)?;
         let budget = self.backend.budget().clone();
         let t = job.tokens.len();
         let n = job.rows.positions.len();
@@ -318,21 +713,242 @@ impl<B: Backend> DenseLmStepProvider<B> {
 
         let mut tape = Tape::new(&self.backend);
         let res = (|| -> Result<Vec<Option<Tensor>>, OjasError> {
-            let h = self.model.forward_hidden(&mut tape, &ids)?;
+            let h =
+                self.model
+                    .forward_hidden_with_options(&mut tape, &ids, None, self.activations)?;
             let h_2d = tape.reshape(h, &[t, d])?;
             let h_sel = tape.embedding(h_2d, pos_t)?;
-            let logits = self.model.forward_logits_from_hidden(&mut tape, h_sel)?;
-            let lps = tape.sequence_log_probs(logits, tgt_t, None)?;
-            let sum_lp = tape.reduce_sum(lps, 0)?;
-            let sum_lp_1d = tape.reshape(sum_lp, &[1])?;
-            let w_leaf = tape.frozen_leaf(lp_weight)?;
-            let objective = tape.mul(w_leaf, sum_lp_1d)?;
-            tape.backward(objective)?;
+            if let Some(head_param) = self.model.chunked_lm_head_weight() {
+                let lm_head_v = Executor::param(&mut tape, head_param)?;
+                let ce_mean =
+                    tape.linear_cross_entropy(h_sel, lm_head_v, tgt_t, None, self.ce_chunk)?;
+                let ce_1d = tape.reshape(ce_mean, &[1])?;
+                let ce_weight = self.backend.scale_forward(&lp_weight, -(n as f32))?;
+                let w_leaf = tape.frozen_leaf(ce_weight)?;
+                let objective = tape.mul(w_leaf, ce_1d)?;
+                tape.backward(objective)?;
+            } else {
+                let logits = self.model.forward_logits_from_hidden(&mut tape, h_sel)?;
+                let lps = tape.sequence_log_probs(logits, tgt_t, None)?;
+                let sum_lp = tape.reduce_sum(lps, 0)?;
+                let sum_lp_1d = tape.reshape(sum_lp, &[1])?;
+                let w_leaf = tape.frozen_leaf(lp_weight)?;
+                let objective = tape.mul(w_leaf, sum_lp_1d)?;
+                tape.backward(objective)?;
+            }
             extract_grads_and_clear(&mut tape, &self.trainable)
         })();
         drop(tape);
         self.clear_bound_vars();
         res.map_err(core_err)
+    }
+
+    /// Execute one unpacked `[B, T]` or packed `[1, T_total]` forward and backward
+    /// pass on `backend` with zero explicit `backend.sync()` barriers.
+    fn run_pass_on_backend(
+        &self,
+        backend: &B,
+        mode: PassMode<'_, '_>,
+        external: Option<&mut HiddenGrad<'_>>,
+        allow_negative_scale: bool,
+    ) -> Result<(Vec<f64>, Vec<Option<Tensor>>), PassErr> {
+        let vocab = self.vocab_size();
+        let max_len = self.model.config().max_position_embeddings;
+        match mode {
+            PassMode::Unpacked(jobs) => {
+                let width = check_batch(jobs)?;
+                if width > max_len {
+                    return Err(contract(format!(
+                        "sequence length {width} exceeds max_position_embeddings {max_len}"
+                    ))
+                    .into());
+                }
+                for job in jobs {
+                    if allow_negative_scale {
+                        job.validate_signed(vocab)?;
+                    } else {
+                        job.validate(vocab)?;
+                    }
+                }
+            }
+            PassMode::Packed(job) => {
+                job.validate(vocab)?;
+                let max_seg = job.max_segment_len();
+                if max_seg > max_len {
+                    return Err(contract(format!(
+                        "packed segment length {max_seg} exceeds max_position_embeddings {max_len}"
+                    ))
+                    .into());
+                }
+            }
+        }
+
+        let _guard = AdapterModeGuard::set(&self.model, AdapterMode::Enabled);
+        let _ac = (self.autocast != AutocastMode::Off)
+            .then(|| backend.autocast_region(self.autocast))
+            .transpose()?;
+        let budget = backend.budget().clone();
+        let d = self.model.config().hidden_size;
+
+        let (n_rows, t, ids, cu_seqlens) = match mode {
+            PassMode::Unpacked(jobs) => {
+                let n_rows = jobs.len();
+                let t = jobs[0].tokens.len();
+                let all_tokens: Vec<u32> =
+                    jobs.iter().flat_map(|j| j.tokens.iter().copied()).collect();
+                let ids = backend.upload(&Tensor::from_u32(&all_tokens, &[n_rows, t], &budget)?)?;
+                (n_rows, t, ids, None)
+            }
+            PassMode::Packed(job) => {
+                let t = job.tokens.len();
+                let ids = backend.upload(&Tensor::from_u32(job.tokens, &[1, t], &budget)?)?;
+                (1, t, ids, Some(job.cu_seqlens))
+            }
+        };
+
+        let any_hidden = (0..n_rows).any(|r| !mode.row(r).1.is_empty());
+        if any_hidden && external.is_none() {
+            return Err(
+                contract("hidden positions were requested without a gradient callback").into(),
+            );
+        }
+
+        let mut tape = Tape::new(backend);
+        type PassRes = (Vec<(usize, usize, Tensor, bool)>, Vec<Option<Tensor>>);
+        let pass_res: Result<PassRes, PassErr> = (|| {
+            let h = self.model.forward_hidden_with_options(
+                &mut tape,
+                &ids,
+                cu_seqlens,
+                self.activations,
+            )?;
+            let h_2d = tape.reshape(h, &[n_rows * t, d])?;
+
+            let any_targets = (0..n_rows).any(|r| !mode.row(r).0.positions.is_empty());
+            let lm_head_var = if any_targets {
+                match self.model.chunked_lm_head_weight() {
+                    Some(head_param) => Some(Executor::param(&mut tape, head_param)?),
+                    None => None,
+                }
+            } else {
+                None
+            };
+
+            let mut losses: Vec<(usize, usize, Tensor, bool)> = Vec::new();
+            let mut ce_roots: Vec<(Var, f32)> = Vec::new();
+            for r in 0..n_rows {
+                let (rows, _) = mode.row(r);
+                let n = rows.positions.len();
+                if n == 0 {
+                    continue;
+                }
+                let base = (r * t) as u32;
+                let flat_pos: Vec<u32> = rows.positions.iter().map(|&p| base + p).collect();
+                let pos_t = backend.upload(&Tensor::from_u32(&flat_pos, &[n], &budget)?)?;
+                let tgt_t = backend.upload(&Tensor::from_u32(rows.targets, &[n], &budget)?)?;
+                let h_sel = tape.embedding(h_2d, pos_t)?;
+
+                if let Some(lm_head_v) = lm_head_var {
+                    if rows.scale != 0.0 {
+                        let loss_var = tape.linear_cross_entropy(
+                            h_sel,
+                            lm_head_v,
+                            tgt_t,
+                            None,
+                            self.ce_chunk,
+                        )?;
+                        losses.push((r, n, tape.value(loss_var)?.clone(), true));
+                        ce_roots.push((loss_var, rows.scale * (n as f32)));
+                    } else {
+                        let loss_t = tape.linear_cross_entropy_value(
+                            h_sel,
+                            lm_head_v,
+                            &tgt_t,
+                            None,
+                            self.ce_chunk,
+                        )?;
+                        losses.push((r, n, loss_t, true));
+                    }
+                } else {
+                    let logits = self.model.forward_logits_from_hidden(&mut tape, h_sel)?;
+                    let lps = tape.sequence_log_probs(logits, tgt_t, None)?;
+                    let sum_lp = tape.reduce_sum(lps, 0)?;
+                    let sum_lp_1d = tape.reshape(sum_lp, &[1])?;
+                    let ce_sum_var = tape.scale(sum_lp_1d, -1.0)?;
+                    losses.push((r, n, tape.value(ce_sum_var)?.clone(), false));
+                    if rows.scale != 0.0 {
+                        ce_roots.push((ce_sum_var, rows.scale));
+                    }
+                }
+            }
+
+            let hidden_flat: Vec<u32> = (0..n_rows)
+                .flat_map(|r| {
+                    let (_, hidden_at) = mode.row(r);
+                    let base = (r * t) as u32;
+                    hidden_at.iter().map(move |&p| base + p)
+                })
+                .collect();
+            let ext_root: Option<(Var, Tensor)> = if hidden_flat.is_empty() {
+                None
+            } else {
+                let callback = external.ok_or_else(|| {
+                    contract("hidden positions were requested without a gradient callback")
+                })?;
+                let m = hidden_flat.len();
+                let pos_t = backend.upload(&Tensor::from_u32(&hidden_flat, &[m], &budget)?)?;
+                let hv = tape.embedding(h_2d, pos_t)?;
+                let hv_tensor = tape.value(hv)?.clone();
+                let host_hv = backend.download(&hv_tensor)?;
+                let dh = callback(&hidden_flat, host_hv.f32_slice()?)?;
+                if dh.len() != m * d {
+                    return Err(contract(format!(
+                        "outside loss returned {} values for {m} positions of width {d}",
+                        dh.len()
+                    ))
+                    .into());
+                }
+                if let Some(i) = dh.iter().position(|x| !x.is_finite()) {
+                    return Err(contract(format!(
+                        "outside loss gradient is {} at element {i}",
+                        dh[i]
+                    ))
+                    .into());
+                }
+                let dh_t = backend.upload(&Tensor::from_f32(&dh, &[m, d], &budget)?)?;
+                Some((hv, dh_t))
+            };
+
+            let mut roots: Vec<(Var, Tensor)> =
+                Vec::with_capacity(ce_roots.len() + usize::from(ext_root.is_some()));
+            for (var, seed) in ce_roots {
+                let shape = tape.value(var)?.shape().to_vec();
+                let seed_t = backend.fill(&shape, DType::F32, seed)?;
+                roots.push((var, seed_t));
+            }
+            if let Some(ext) = ext_root {
+                roots.push(ext);
+            }
+
+            let grads = if !roots.is_empty() {
+                tape.backward_with_grads(roots)?;
+                extract_grads_and_clear(&mut tape, &self.trainable)?
+            } else {
+                vec![None; self.trainable.len()]
+            };
+            Ok((losses, grads))
+        })();
+        drop(tape);
+        drop(_guard);
+        self.clear_bound_vars();
+
+        let (losses, grads) = pass_res?;
+        let mut values = vec![0.0f64; n_rows];
+        for (r, n, loss_t, is_mean) in losses {
+            let v = f64::from(read_scalar_f32(backend, &loss_t)?);
+            values[r] = if is_mean { v * (n as f64) } else { v };
+        }
+        Ok((values, grads))
     }
 
     fn accumulate_inner(
@@ -342,172 +958,96 @@ impl<B: Backend> DenseLmStepProvider<B> {
         external: Option<&mut HiddenGrad<'_>>,
         allow_negative_scale: bool,
     ) -> Result<f64, StepError> {
-        let vocab = self.vocab_size();
-        if allow_negative_scale {
-            job.validate_signed(vocab)?;
-        } else {
-            job.validate(vocab)?;
-        }
-        let max_len = self.model.config().max_position_embeddings;
-        if job.tokens.len() > max_len {
-            return Err(contract(format!(
-                "sequence length {} exceeds max_position_embeddings {max_len}",
-                job.tokens.len()
-            )));
-        }
-        if !job.hidden_at.is_empty() && external.is_none() {
-            return Err(contract(
-                "hidden positions were requested without a gradient callback",
-            ));
-        }
-
-        let _guard = AdapterModeGuard::set(&self.model, AdapterMode::Enabled);
-        let budget = self.backend.budget().clone();
-        let t = job.tokens.len();
-        let d = self.model.config().hidden_size;
-
-        let ids = self
-            .backend
-            .upload(&Tensor::from_u32(job.tokens, &[1, t], &budget).map_err(core_err)?)
-            .map_err(core_err)?;
-
-        let mut tape = Tape::new(&self.backend);
-        let h = self.model.forward_hidden(&mut tape, &ids).map_err(|e| {
-            self.clear_bound_vars();
-            core_err(e)
-        })?;
-        let h_2d = tape.reshape(h, &[t, d]).map_err(|e| {
-            self.clear_bound_vars();
-            core_err(e)
-        })?;
-
-        // 1. Cross-entropy sum over supervised row positions (unscaled).
-        let (ce_var, ce_sum_val) = if job.rows.positions.is_empty() {
-            (None, 0.0f64)
-        } else {
-            let n = job.rows.positions.len();
-            let pos_t = self
-                .backend
-                .upload(&Tensor::from_u32(job.rows.positions, &[n], &budget).map_err(core_err)?)
-                .map_err(core_err)?;
-            let tgt_t = self
-                .backend
-                .upload(&Tensor::from_u32(job.rows.targets, &[n], &budget).map_err(core_err)?)
-                .map_err(core_err)?;
-            let h_sel = tape.embedding(h_2d, pos_t).map_err(|e| {
-                self.clear_bound_vars();
-                core_err(e)
-            })?;
-            let logits = self
-                .model
-                .forward_logits_from_hidden(&mut tape, h_sel)
-                .map_err(|e| {
-                    self.clear_bound_vars();
-                    core_err(e)
-                })?;
-            let lps = tape.sequence_log_probs(logits, tgt_t, None).map_err(|e| {
-                self.clear_bound_vars();
-                core_err(e)
-            })?;
-            let sum_lp = tape.reduce_sum(lps, 0).map_err(|e| {
-                self.clear_bound_vars();
-                core_err(e)
-            })?;
-            let sum_lp_1d = tape.reshape(sum_lp, &[1]).map_err(|e| {
-                self.clear_bound_vars();
-                core_err(e)
-            })?;
-            let ce_sum_var = tape.scale(sum_lp_1d, -1.0).map_err(|e| {
-                self.clear_bound_vars();
-                core_err(e)
-            })?;
-            let ce_tensor = tape.value(ce_sum_var).map_err(core_err)?.clone();
-            self.backend.sync().map_err(core_err)?;
-            let val = f64::from(read_scalar_f32(&self.backend, &ce_tensor)?);
-            (Some(ce_sum_var), val)
-        };
-
-        // 2. Optional outside loss at `job.hidden_at`.
-        let ext_var = if job.hidden_at.is_empty() {
-            None
-        } else {
-            let callback = external.ok_or_else(|| {
-                contract("hidden positions were requested without a gradient callback")
-            })?;
-            let m = job.hidden_at.len();
-            let pos_t = self
-                .backend
-                .upload(&Tensor::from_u32(job.hidden_at, &[m], &budget).map_err(core_err)?)
-                .map_err(core_err)?;
-            let hv = tape.embedding(h_2d, pos_t).map_err(|e| {
-                self.clear_bound_vars();
-                core_err(e)
-            })?;
-            let hv_tensor = tape.value(hv).map_err(core_err)?.clone();
-            self.backend.sync().map_err(core_err)?;
-            let host_hv = self.backend.download(&hv_tensor).map_err(core_err)?;
-            let dh = callback(job.hidden_at, host_hv.f32_slice().map_err(core_err)?)?;
-            if dh.len() != m * d {
-                self.clear_bound_vars();
-                return Err(contract(format!(
-                    "outside loss returned {} values for {m} positions of width {d}",
-                    dh.len()
-                )));
-            }
-            if let Some(i) = dh.iter().position(|x| !x.is_finite()) {
-                self.clear_bound_vars();
-                return Err(contract(format!(
-                    "outside loss gradient is {} at element {i}",
-                    dh[i]
-                )));
-            }
-            let dh_t = self
-                .backend
-                .upload(&Tensor::from_f32(&dh, &[1, m * d], &budget).map_err(core_err)?)
-                .map_err(core_err)?;
-            let w = tape.frozen_leaf(dh_t).map_err(core_err)?;
-            let x = tape.reshape(hv, &[1, m * d]).map_err(core_err)?;
-            let dot = tape.linear(x, w).map_err(core_err)?;
-            Some(tape.reshape(dot, &[1]).map_err(core_err)?)
-        };
-
-        // 3. Build combined root and run backward when needed.
-        let ce_term = match ce_var {
-            Some(c) if job.rows.scale != 0.0 => {
-                let s_t = self
-                    .backend
-                    .upload(&Tensor::from_f32(&[job.rows.scale], &[1], &budget).map_err(core_err)?)
-                    .map_err(core_err)?;
-                let s_leaf = tape.frozen_leaf(s_t).map_err(core_err)?;
-                Some(tape.mul(s_leaf, c).map_err(core_err)?)
-            }
-            _ => None,
-        };
-        let root = match (ce_term, ext_var) {
-            (Some(a), Some(b)) => Some(tape.add(a, b).map_err(core_err)?),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        };
-
-        let grads = if let Some(r) = root {
-            tape.backward(r).map_err(|e| {
-                self.clear_bound_vars();
-                core_err(e)
-            })?;
-            extract_grads_and_clear(&mut tape, &self.trainable).map_err(|e| {
-                self.clear_bound_vars();
-                core_err(e)
-            })?
-        } else {
-            vec![None; self.trainable.len()]
-        };
-        drop(tape);
-        drop(_guard);
-        self.clear_bound_vars();
-        self.backend.sync().map_err(core_err)?;
+        let (values, grads) = self
+            .run_pass_on_backend(
+                &self.backend,
+                PassMode::Unpacked(std::slice::from_ref(job)),
+                external,
+                allow_negative_scale,
+            )
+            .map_err(PassErr::into_step)?;
         self.fold_grads(grads, mode)?;
-        Ok(ce_sum_val)
+        Ok(values.first().copied().unwrap_or(0.0))
+    }
+
+    /// Save trainable parameters, AdamW moments, and step metadata to `dir`,
+    /// returning both the written file paths and the downloaded host `f32`
+    /// trainable parameter buffers (in trainable parameter order) so wrappers
+    /// can emit additional adapter metadata files without a second GPU readback.
+    pub fn save_state_returning_params(
+        &mut self,
+        dir: &Path,
+    ) -> Result<(Vec<PathBuf>, Vec<Vec<f32>>), StepError> {
+        self.backend.sync().map_err(core_err)?;
+        fs::create_dir_all(dir).map_err(io_err)?;
+
+        let params_path = dir.join(TRAINABLE_PARAMS_FILE);
+        let moments_path = dir.join(MOMENTS_FILE);
+        let meta_path = dir.join(STATE_META_FILE);
+
+        // 1. Download and save trainable parameter tensors once.
+        let mut param_values: Vec<Vec<f32>> = Vec::with_capacity(self.trainable.len());
+        let mut param_bytes: Vec<(String, Vec<u64>, Vec<u8>)> =
+            Vec::with_capacity(self.trainable.len());
+        for (name, p) in self.trainable_names.iter().zip(&self.trainable) {
+            let t = p.tensor();
+            let host = self.backend.download(&t).map_err(core_err)?;
+            let slice = host.f32_slice().map_err(core_err)?;
+            let mut bytes = Vec::with_capacity(slice.len() * 4);
+            for &v in slice {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            let shape_u64: Vec<u64> = host.shape().iter().map(|&d| d as u64).collect();
+            param_values.push(slice.to_vec());
+            param_bytes.push((name.clone(), shape_u64, bytes));
+        }
+        let param_outs: Vec<TensorOut<'_>> = param_bytes
+            .iter()
+            .map(|(name, shape, bytes)| TensorOut {
+                name: name.as_str(),
+                dtype: StDtype::F32,
+                shape: shape.as_slice(),
+                data: bytes.as_slice(),
+            })
+            .collect();
+        write_safetensors(&params_path, &param_outs, &[]).map_err(io_err)?;
+
+        // 2. Save AdamW moments.
+        let mut moment_bytes: Vec<(String, Vec<u64>, Vec<u8>)> =
+            Vec::with_capacity(self.trainable.len() * 2);
+        for (name, (m1, m2)) in self.trainable_names.iter().zip(&self.moments) {
+            for (suffix, tensor) in [("m1", m1), ("m2", m2)] {
+                let host = self.backend.download(tensor).map_err(core_err)?;
+                let slice = host.f32_slice().map_err(core_err)?;
+                let mut bytes = Vec::with_capacity(slice.len() * 4);
+                for &v in slice {
+                    bytes.extend_from_slice(&v.to_le_bytes());
+                }
+                let shape_u64: Vec<u64> = host.shape().iter().map(|&d| d as u64).collect();
+                moment_bytes.push((format!("{name}.{suffix}"), shape_u64, bytes));
+            }
+        }
+        let moment_outs: Vec<TensorOut<'_>> = moment_bytes
+            .iter()
+            .map(|(name, shape, bytes)| TensorOut {
+                name: name.as_str(),
+                dtype: StDtype::F32,
+                shape: shape.as_slice(),
+                data: bytes.as_slice(),
+            })
+            .collect();
+        write_safetensors(&moments_path, &moment_outs, &[]).map_err(io_err)?;
+
+        // 3. Save step and mode metadata.
+        let meta = format!(
+            "step={}\nhas_lora={}\ntrainable_count={}\n",
+            self.step,
+            self.model.has_lora(),
+            self.trainable.len()
+        );
+        fs::write(&meta_path, meta).map_err(io_err)?;
+
+        Ok((vec![params_path, moments_path, meta_path], param_values))
     }
 }
 
@@ -734,6 +1274,87 @@ impl<B: Backend> StepProvider for DenseLmStepProvider<B> {
         Ok(reports)
     }
 
+    fn supports_packed(&self) -> bool {
+        true
+    }
+
+    fn accumulate_packed(
+        &mut self,
+        job: &PackedSequenceJob<'_>,
+        mode: BankMode,
+        external: Option<&mut HiddenGrad<'_>>,
+    ) -> Result<f64, StepError> {
+        let res = self
+            .run_pass_on_backend(&self.backend, PassMode::Packed(job), external, false)
+            .map_err(PassErr::into_step)
+            .and_then(|(values, grads)| {
+                self.fold_grads(grads, mode)?;
+                Ok(values.first().copied().unwrap_or(0.0))
+            });
+        if res.is_err() && mode == BankMode::Overwrite {
+            self.clear_bank();
+        }
+        res
+    }
+
+    fn batch_rows(&mut self, width: usize, want: usize) -> Result<usize, StepError> {
+        check_batch_request(width, want)?;
+        let max_len = self.model.config().max_position_embeddings;
+        if width > max_len {
+            return Err(contract(format!(
+                "a pass of {width} tokens exceeds max_position_embeddings {max_len}"
+            )));
+        }
+        let (count, exact) = match self.row_batch {
+            RowBatch::Off => return Ok(1),
+            RowBatch::Auto => (want, false),
+            RowBatch::Rows(n) => (n.get().min(want), true),
+        };
+        if count == 1 {
+            return Ok(1);
+        }
+        let Some(pass_cap) = self.pass_cap else {
+            return Ok(count);
+        };
+        let fit = self.fit_rows(width, count, pass_cap, exact)?;
+        if exact && fit < count {
+            return Err(contract(format!(
+                "row batch {}: a pass of {count} sequences of {width} tokens does not fit the \
+                 pre-flight's {pass_cap} bytes (dry run: {:?}); budgets refuse, so the run is \
+                 refused rather than run with fewer",
+                self.row_batch.as_string(),
+                self.row_fits.last()
+            )));
+        }
+        Ok(fit)
+    }
+
+    fn accumulate_batch(
+        &mut self,
+        jobs: &[SequenceJob<'_>],
+        mode: BankMode,
+        external: Option<&mut HiddenGrad<'_>>,
+    ) -> Result<Vec<f64>, StepError> {
+        if let [job] = jobs {
+            return self.accumulate(job, mode, external).map(|v| vec![v]);
+        }
+        if self.row_batch == RowBatch::Off {
+            return accumulate_rows(self, jobs, mode, external);
+        }
+        let res = self
+            .run_pass_on_backend(&self.backend, PassMode::Unpacked(jobs), external, false)
+            .map_err(PassErr::into_step)
+            .and_then(|(values, grads)| {
+                self.fold_grads(grads, mode)?;
+                self.multi_row_passes += 1;
+                Ok(values)
+            });
+        if res.is_err() && mode == BankMode::Overwrite {
+            self.clear_bank();
+        }
+        res
+    }
+
     fn grad_sq_norm(&mut self) -> Result<f64, StepError> {
         if !self.bank_populated {
             return Err(contract(
@@ -840,7 +1461,6 @@ impl<B: Backend> StepProvider for DenseLmStepProvider<B> {
         self.backend
             .adamw_step_batch(&mut entries, step, scale)
             .map_err(core_err)?;
-        self.backend.sync().map_err(core_err)?;
         drop(entries);
         drop(guards);
         self.step = step;
@@ -872,74 +1492,8 @@ impl<B: Backend> StepProvider for DenseLmStepProvider<B> {
     }
 
     fn save_state(&mut self, dir: &Path) -> Result<Vec<PathBuf>, StepError> {
-        self.backend.sync().map_err(core_err)?;
-        fs::create_dir_all(dir).map_err(io_err)?;
-
-        let params_path = dir.join(TRAINABLE_PARAMS_FILE);
-        let moments_path = dir.join(MOMENTS_FILE);
-        let meta_path = dir.join(STATE_META_FILE);
-
-        // 1. Save trainable parameter tensors.
-        let mut param_bytes: Vec<(String, Vec<u64>, Vec<u8>)> =
-            Vec::with_capacity(self.trainable.len());
-        for (name, p) in self.trainable_names.iter().zip(&self.trainable) {
-            let t = p.tensor();
-            let host = self.backend.download(&t).map_err(core_err)?;
-            let slice = host.f32_slice().map_err(core_err)?;
-            let mut bytes = Vec::with_capacity(slice.len() * 4);
-            for &v in slice {
-                bytes.extend_from_slice(&v.to_le_bytes());
-            }
-            let shape_u64: Vec<u64> = host.shape().iter().map(|&d| d as u64).collect();
-            param_bytes.push((name.clone(), shape_u64, bytes));
-        }
-        let param_outs: Vec<TensorOut<'_>> = param_bytes
-            .iter()
-            .map(|(name, shape, bytes)| TensorOut {
-                name: name.as_str(),
-                dtype: StDtype::F32,
-                shape: shape.as_slice(),
-                data: bytes.as_slice(),
-            })
-            .collect();
-        write_safetensors(&params_path, &param_outs, &[]).map_err(io_err)?;
-
-        // 2. Save AdamW moments.
-        let mut moment_bytes: Vec<(String, Vec<u64>, Vec<u8>)> =
-            Vec::with_capacity(self.trainable.len() * 2);
-        for (name, (m1, m2)) in self.trainable_names.iter().zip(&self.moments) {
-            for (suffix, tensor) in [("m1", m1), ("m2", m2)] {
-                let host = self.backend.download(tensor).map_err(core_err)?;
-                let slice = host.f32_slice().map_err(core_err)?;
-                let mut bytes = Vec::with_capacity(slice.len() * 4);
-                for &v in slice {
-                    bytes.extend_from_slice(&v.to_le_bytes());
-                }
-                let shape_u64: Vec<u64> = host.shape().iter().map(|&d| d as u64).collect();
-                moment_bytes.push((format!("{name}.{suffix}"), shape_u64, bytes));
-            }
-        }
-        let moment_outs: Vec<TensorOut<'_>> = moment_bytes
-            .iter()
-            .map(|(name, shape, bytes)| TensorOut {
-                name: name.as_str(),
-                dtype: StDtype::F32,
-                shape: shape.as_slice(),
-                data: bytes.as_slice(),
-            })
-            .collect();
-        write_safetensors(&moments_path, &moment_outs, &[]).map_err(io_err)?;
-
-        // 3. Save step and mode metadata.
-        let meta = format!(
-            "step={}\nhas_lora={}\ntrainable_count={}\n",
-            self.step,
-            self.model.has_lora(),
-            self.trainable.len()
-        );
-        fs::write(&meta_path, meta).map_err(io_err)?;
-
-        Ok(vec![params_path, moments_path, meta_path])
+        self.save_state_returning_params(dir)
+            .map(|(files, _)| files)
     }
 
     fn load_state(&mut self, dir: &Path) -> Result<(), StepError> {
