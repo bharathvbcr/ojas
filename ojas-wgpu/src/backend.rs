@@ -9301,3 +9301,43 @@ mod wgf;
 
 #[cfg(test)]
 mod wgfadv;
+
+#[cfg(test)]
+mod paged_kv_wgsl_tests {
+    use ojas_kernels::{wgsl_module, WgslModule};
+
+    #[test]
+    fn paged_kv_block_wgsl_validates_with_naga_and_uses_raise_range() {
+        let src = wgsl_module(WgslModule::PagedKvBlock).expect("PagedKvBlock source");
+        let module = wgpu::naga::front::wgsl::parse_str(&src)
+            .unwrap_or_else(|e| panic!("WGSL parse failed:\n{}", e.emit_to_string(&src)));
+        let mut validator = wgpu::naga::valid::Validator::new(
+            wgpu::naga::valid::ValidationFlags::all(),
+            wgpu::naga::valid::Capabilities::all(),
+        );
+        validator
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("WGSL validation failed: {e:?}"));
+
+        // Ensure all required entry points exist.
+        for ep in [
+            "paged_kv_write_f32",
+            "paged_kv_write_bf16",
+            "paged_kv_write_q8",
+            "paged_attn_fwd",
+        ] {
+            assert!(
+                module.entry_points.iter().any(|e| e.name == ep),
+                "missing WGSL entry point {ep}"
+            );
+        }
+
+        // Verify range checks use raise_range() and not raise().
+        let body = &src[src.find("fn paged_kv_write_f32").unwrap()..];
+        assert!(body.contains("raise_range()"));
+        assert!(!body.contains("if (slot >= total_slots) { raise();"));
+        assert!(!body.contains("if (sl < tq) { raise();"));
+        assert!(!body.contains("if (lb >= max_blocks) { raise();"));
+        assert!(!body.contains("if (phys >= num_blocks) { raise();"));
+    }
+}

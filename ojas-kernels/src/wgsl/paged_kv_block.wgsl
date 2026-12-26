@@ -198,18 +198,20 @@ fn paged_attn_fwd(
     let group = heads / hkv;
     let kv_h = h / group;
 
+    // Check q and zero the output before the bounds guards, so a bad row cannot
+    // hide a non-finite q (NonFinite outranks OutOfRange; see common.wgsl).
+    let q_off = row * d;
+    for (var k = 0u; k < d; k = k + 1u) {
+        report(pkv_src[q_off + k]);
+        pkv_out[q_off + k] = 0.0;
+    }
+
     let sl = pkv_idx1[b];
     if (sl < tq) { raise_range(); return; }
     let pos = sl - tq + i;
     var start = 0u;
     if (window > 0u && window <= pos) {
         start = pos + 1u - window;
-    }
-
-    let q_off = row * d;
-    for (var k = 0u; k < d; k = k + 1u) {
-        report(pkv_src[q_off + k]);
-        pkv_out[q_off + k] = 0.0;
     }
 
     // Pass 1: find max score for numerical stability.
