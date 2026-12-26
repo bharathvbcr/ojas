@@ -1190,4 +1190,114 @@ mod tests {
             ln_bwd_ex.bias.bf16_slice().unwrap()
         );
     }
+
+    // From #373: F16 movement ops copy bits and refuse non-finite payloads.
+    #[test]
+    fn f16_data_movement_ops_copy_bits_and_refuse_nonfinite() {
+        use ojas_core::{f16_to_f32, f32_to_f16, OjasError};
+
+        let budget = Budget::new(1 << 20);
+        let cpu = CpuBackend::new(budget.clone());
+
+        let vals: Vec<f32> = (0..24).map(|i| (i as f32 - 12.0) * 0.25).collect();
+        let bits: Vec<u16> = vals.iter().map(|&v| f32_to_f16(v)).collect();
+        let x_f16 = Tensor::from_f16_bits(&bits, &[2, 3, 4], &budget).unwrap();
+        let x_f32 = Tensor::from_f32(
+            &bits.iter().map(|&b| f16_to_f32(b)).collect::<Vec<_>>(),
+            &[2, 3, 4],
+            &budget,
+        )
+        .unwrap();
+
+        let p_f16 = cpu.permute(&x_f16, &[0, 2, 1]).unwrap();
+        let p_f32 = cpu.permute(&x_f32, &[0, 2, 1]).unwrap();
+        assert_eq!(p_f16.dtype(), DType::F16);
+        assert_eq!(p_f16.shape(), p_f32.shape());
+        assert_eq!(
+            p_f16.f16_slice().unwrap(),
+            &p_f32
+                .to_f32_vec()
+                .unwrap()
+                .iter()
+                .map(|&v| f32_to_f16(v))
+                .collect::<Vec<_>>()[..]
+        );
+
+        let s_f16 = cpu.slice(&x_f16, 1, 1, 2).unwrap();
+        let s_f32 = cpu.slice(&x_f32, 1, 1, 2).unwrap();
+        assert_eq!(s_f16.dtype(), DType::F16);
+        assert_eq!(s_f16.shape(), s_f32.shape());
+        assert_eq!(
+            s_f16.f16_slice().unwrap(),
+            &s_f32
+                .to_f32_vec()
+                .unwrap()
+                .iter()
+                .map(|&v| f32_to_f16(v))
+                .collect::<Vec<_>>()[..]
+        );
+
+        let sb_f16 = cpu.slice_backward(&s_f16, &[2, 3, 4], 1, 1).unwrap();
+        let sb_f32 = cpu.slice_backward(&s_f32, &[2, 3, 4], 1, 1).unwrap();
+        assert_eq!(sb_f16.dtype(), DType::F16);
+        assert_eq!(sb_f16.shape(), sb_f32.shape());
+        assert_eq!(
+            sb_f16.f16_slice().unwrap(),
+            &sb_f32
+                .to_f32_vec()
+                .unwrap()
+                .iter()
+                .map(|&v| f32_to_f16(v))
+                .collect::<Vec<_>>()[..]
+        );
+
+        let c_f16 = cpu.concat(&[&x_f16, &x_f16], 1).unwrap();
+        let c_f32 = cpu.concat(&[&x_f32, &x_f32], 1).unwrap();
+        assert_eq!(c_f16.dtype(), DType::F16);
+        assert_eq!(c_f16.shape(), c_f32.shape());
+        assert_eq!(
+            c_f16.f16_slice().unwrap(),
+            &c_f32
+                .to_f32_vec()
+                .unwrap()
+                .iter()
+                .map(|&v| f32_to_f16(v))
+                .collect::<Vec<_>>()[..]
+        );
+
+        // Non-finite F16 payloads (+Inf = 0x7c00, qNaN = 0x7e00) are refused with NonFinite.
+        for bad_bits in [0x7c00u16, 0x7e00u16] {
+            let mut bad = bits.clone();
+            bad[5] = bad_bits;
+            let bad_t = Tensor::from_f16_bits(&bad, &[2, 3, 4], &budget).unwrap();
+            assert!(matches!(
+                cpu.permute(&bad_t, &[0, 2, 1]),
+                Err(OjasError::NonFinite { op: "permute" })
+            ));
+            assert!(matches!(
+                cpu.slice(&bad_t, 1, 0, 2),
+                Err(OjasError::NonFinite { op: "slice" })
+            ));
+            assert!(matches!(
+                cpu.slice_backward(&bad_t, &[2, 4, 4], 1, 0),
+                Err(OjasError::NonFinite {
+                    op: "slice_backward"
+                })
+            ));
+            assert!(matches!(
+                cpu.concat(&[&x_f16, &bad_t], 1),
+                Err(OjasError::NonFinite { op: "concat" })
+            ));
+        }
+
+        // Mixed F16 + F32 concat is refused with Dtype.
+        assert!(matches!(
+            cpu.concat(&[&x_f16, &x_f32], 1),
+            Err(OjasError::Dtype {
+                op: "concat",
+                expected: DType::F16,
+                got: DType::F32,
+            })
+        ));
+    }
 }
