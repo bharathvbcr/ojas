@@ -1348,6 +1348,7 @@ pub const AUTOCAST_DTYPE_BOUNDARY_POLICY: &[(&str, AutocastDtypeBoundary)] = &[
     ("cast_fp8_e5m2", AutocastDtypeBoundary::ControlOrCast),
     ("to_fp8_e4m3", AutocastDtypeBoundary::ControlOrCast),
     ("to_fp8_e5m2", AutocastDtypeBoundary::ControlOrCast),
+    ("to_fp8_e4m3_scaled", AutocastDtypeBoundary::ControlOrCast),
     ("autocast_region", AutocastDtypeBoundary::ControlOrCast),
 ];
 
@@ -1704,21 +1705,27 @@ impl<B: Backend> Autocast<B> {
     }
 
     /// An operand of a matmul-class op that requires `F32` storage: an
-    /// autocast-emitted `DType::Bf16`/`DType::F16` tensor is widened to `F32`
-    /// (preserving its compute tag) via `to_f32`; an already-rounded `F32`
-    /// tensor or an operand outside a region passes through as it is;
-    /// otherwise a rounded 4-byte `F32` copy (`cast_bf16`, `cast_f16`, or
-    /// delayed-scaled FP8 keyed by `key`).
+    /// autocast-emitted `DType::Bf16`/`DType::F16`/`DType::Fp8E4M3` tensor is
+    /// widened to `F32` (preserving its compute tag) via `to_f32`; an
+    /// already-rounded `F32` tensor or an operand outside a region passes
+    /// through as it is; otherwise a rounded 4-byte `F32` copy (`cast_bf16`,
+    /// `cast_f16`, or delayed-scaled FP8 keyed by `key`).
     fn prep_keyed<'a>(&self, key: &str, tensor: &'a Tensor) -> Result<Operand<'a>, OjasError> {
         let mode = self.active_mode()?;
-        if matches!(tensor.dtype(), DType::Bf16 | DType::F16) {
+        if matches!(tensor.dtype(), DType::Bf16 | DType::F16 | DType::Fp8E4M3) {
             return self.ensure_f32(tensor);
         }
         match HalfPrecision::from_mode(mode) {
             None => Ok(Operand::Same(tensor)),
             Some(HalfPrecision::Fp8E4M3) => {
-                if tensor.dtype() == DType::Fp8E4M3 || tensor.compute_tag() == COMPUTE_FP8_E4M3 {
+                if tensor.compute_tag() == COMPUTE_FP8_E4M3 {
                     return Ok(Operand::Same(tensor));
+                }
+                if self.native_compute(HalfPrecision::Fp8E4M3) {
+                    let quantized = self.round_fp8_native_scaled(key, tensor)?;
+                    let widened = self.inner.to_f32(&quantized)?;
+                    widened.set_compute_tag(COMPUTE_FP8_E4M3);
+                    return Ok(Operand::Rounded(widened));
                 }
                 Ok(Operand::Rounded(self.round_fp8_scaled(key, tensor)?))
             }
@@ -1731,16 +1738,28 @@ impl<B: Backend> Autocast<B> {
         }
     }
 
-    /// An operand of a matmul-class op that accepts 2-byte half storage
-    /// (`DType::Bf16` or `DType::F16`): inside a region, rounds to the region's
-    /// precision (routing [`AutocastMode::Fp8`] operands through delayed
-    /// per-tensor scaling keyed by `key`); outside one, as it is.
+    /// An operand of a matmul-class op that accepts native low-precision storage
+    /// (`DType::Bf16`, `DType::F16`, or 1-byte `DType::Fp8E4M3`): inside a
+    /// region, rounds to the region's precision (routing [`AutocastMode::Fp8`]
+    /// operands through device-resident scaled 1-byte FP8 quantization when
+    /// `native_fp8_compute()` is enabled, or host-emulated delayed scaling
+    /// otherwise); outside one, as it is.
     fn prep_bf16_keyed<'a>(&self, key: &str, tensor: &'a Tensor) -> Result<Operand<'a>, OjasError> {
         match HalfPrecision::from_mode(self.active_mode()?) {
             None => Ok(Operand::Same(tensor)),
-            // FP8 has no 2-byte storage path: the operand is prepared as
-            // `prep_keyed` prepares an F32-only operand.
-            Some(HalfPrecision::Fp8E4M3) => self.prep_keyed(key, tensor),
+            Some(HalfPrecision::Fp8E4M3) => {
+                if self.native_compute(HalfPrecision::Fp8E4M3) {
+                    if tensor.dtype() == DType::Fp8E4M3 {
+                        return Ok(Operand::Same(tensor));
+                    }
+                    let f32_src = self.ensure_f32(tensor)?;
+                    Ok(Operand::Rounded(
+                        self.round_fp8_native_scaled(key, &f32_src)?,
+                    ))
+                } else {
+                    self.prep_keyed(key, tensor)
+                }
+            }
             Some(p) => self.prep_rounded(p, tensor),
         }
     }
@@ -1749,8 +1768,7 @@ impl<B: Backend> Autocast<B> {
         match p {
             HalfPrecision::Bf16 => self.inner.native_bf16_compute(),
             HalfPrecision::F16 => self.inner.native_f16_compute(),
-            // FP8 compute is emulated: `F32` storage rounded by `cast_fp8_e4m3`.
-            HalfPrecision::Fp8E4M3 => false,
+            HalfPrecision::Fp8E4M3 => self.inner.native_fp8_compute(),
         }
     }
 
@@ -1784,6 +1802,15 @@ impl<B: Backend> Autocast<B> {
     ) -> Result<Operand<'a>, OjasError> {
         if p == HalfPrecision::Fp8E4M3 {
             self.pass()?;
+            if self.native_compute(HalfPrecision::Fp8E4M3) {
+                if tensor.dtype() == DType::Fp8E4M3 {
+                    return Ok(Operand::Same(tensor));
+                }
+                let f32_src = self.ensure_f32(tensor)?;
+                return Ok(Operand::Rounded(
+                    self.round_fp8_native_scaled(key, &f32_src)?,
+                ));
+            }
             if matches!(tensor.dtype(), DType::Bf16 | DType::F16) {
                 return self.ensure_f32(tensor);
             }
@@ -1793,6 +1820,15 @@ impl<B: Backend> Autocast<B> {
             return Ok(Operand::Rounded(self.round_fp8_scaled(key, tensor)?));
         }
         self.prep_rounded(p, tensor)
+    }
+
+    /// Quantize `tensor` to 1-byte `DType::Fp8E4M3` via the inner backend's
+    /// fused device-resident delayed scaling op (`to_fp8_e4m3_scaled`), tagging
+    /// the output with `COMPUTE_FP8_E4M3`.
+    fn round_fp8_native_scaled(&self, key: &str, tensor: &Tensor) -> Result<Tensor, OjasError> {
+        let quantized = self.inner.to_fp8_e4m3_scaled(key, tensor)?;
+        quantized.set_compute_tag(COMPUTE_FP8_E4M3);
+        Ok(quantized)
     }
 
     /// Measure `tensor`'s `amax` via `BackendCore::scan_f32_grads`, record it in
@@ -1863,7 +1899,8 @@ impl<B: Backend> Autocast<B> {
 
     /// Emit a matmul-class output in the active region's precision, routing
     /// [`AutocastMode::Fp8`] outputs through delayed per-tensor scaling keyed
-    /// by `key`.
+    /// by `key` (1-byte `DType::Fp8E4M3` with device-resident scale when
+    /// `native_fp8_compute()` is enabled, or host-emulated `F32` otherwise).
     fn emit_keyed(&self, key: &str, tensor: Tensor) -> Result<Tensor, OjasError> {
         match HalfPrecision::from_mode(self.active_mode()?) {
             None => Ok(tensor),
@@ -1871,6 +1908,9 @@ impl<B: Backend> Autocast<B> {
                 if tensor.dtype() == DType::Fp8E4M3 {
                     tensor.set_compute_tag(COMPUTE_FP8_E4M3);
                     return Ok(tensor);
+                }
+                if self.native_compute(HalfPrecision::Fp8E4M3) {
+                    return self.round_fp8_native_scaled(key, &tensor);
                 }
                 if tensor.compute_tag() == COMPUTE_FP8_E4M3 {
                     return Ok(tensor);
@@ -1881,13 +1921,12 @@ impl<B: Backend> Autocast<B> {
         }
     }
 
-    /// Emit a matmul-class output for an op with 2-byte half storage support,
-    /// routing [`AutocastMode::Fp8`] outputs through delayed per-tensor scaling
-    /// keyed by `key`.
+    /// Emit a matmul-class output for an op with native low-precision storage
+    /// support, routing [`AutocastMode::Fp8`] outputs through delayed
+    /// per-tensor scaling keyed by `key`.
     fn emit_bf16_keyed(&self, key: &str, tensor: Tensor) -> Result<Tensor, OjasError> {
         match HalfPrecision::from_mode(self.active_mode()?) {
             None => Ok(tensor),
-            // As `prep_bf16_keyed`: FP8 outputs are emitted via `emit_keyed`.
             Some(HalfPrecision::Fp8E4M3) => self.emit_keyed(key, tensor),
             Some(p) => self.emit_rounded(p, tensor),
         }
@@ -1922,6 +1961,9 @@ impl<B: Backend> Autocast<B> {
             if tensor.dtype() == DType::Fp8E4M3 {
                 tensor.set_compute_tag(COMPUTE_FP8_E4M3);
                 return Ok(tensor);
+            }
+            if self.native_compute(HalfPrecision::Fp8E4M3) {
+                return self.round_fp8_native_scaled(key, &tensor);
             }
             if tensor.compute_tag() == COMPUTE_FP8_E4M3 {
                 return Ok(tensor);
@@ -2101,6 +2143,10 @@ impl<B: Backend> BackendCore for Autocast<B> {
         self.inner.native_f16_compute()
     }
 
+    fn native_fp8_compute(&self) -> bool {
+        self.inner.native_fp8_compute()
+    }
+
     fn to_bf16(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
         self.pass()?;
         self.inner.to_bf16(tensor)
@@ -2145,9 +2191,29 @@ impl<B: Backend> BackendCore for Autocast<B> {
         self.inner.to_fp8_e5m2(tensor)
     }
 
+    fn to_fp8_e4m3_scaled(&self, key: &str, tensor: &Tensor) -> Result<Tensor, OjasError> {
+        self.pass()?;
+        self.inner.to_fp8_e4m3_scaled(key, tensor)
+    }
+
     fn autocast_region(&self, mode: AutocastMode) -> Result<AutocastGuard, OjasError> {
         if self.shared.depth.load(Ordering::Acquire) & POISON_BIT != 0 {
             return Err(OjasError::Poisoned);
+        }
+        if mode == AutocastMode::Fp8 {
+            let supported = self.inner.native_fp8_compute()
+                || (self.inner.id() == BackendId::Cpu
+                    && self.inner.capabilities().supports("cast_fp8_e4m3"));
+            if !supported {
+                return Err(OjasError::Unsupported {
+                    op: "autocast_region",
+                    detail: format!(
+                        "{:?} backend does not support AutocastMode::Fp8 \
+                         (missing native_fp8_compute / cast_fp8_e4m3 capability)",
+                        self.inner.id()
+                    ),
+                });
+            }
         }
         let thread = thread::current().id();
         let id = with_state(&self.shared, |state| {
@@ -5271,9 +5337,14 @@ mod tests {
         native_bf16: bool,
         native_f16: bool,
         validate_pointwise: bool,
+        native_fp8: bool,
+        backend_id: BackendId,
+        fp8_cast_cap: bool,
         to_bf16_calls: AtomicU64,
         to_f16_calls: AtomicU64,
         cast_f16_calls: AtomicU64,
+        to_fp8_scaled_calls: AtomicU64,
+        scan_f32_grads_calls: AtomicU64,
         to_f32_calls: AtomicU64,
     }
 
@@ -5298,9 +5369,18 @@ mod tests {
                 native_bf16: self.native_bf16,
                 native_f16: self.native_f16,
                 validate_pointwise: self.validate_pointwise,
+                native_fp8: self.native_fp8,
+                backend_id: self.backend_id,
+                fp8_cast_cap: self.fp8_cast_cap,
                 to_bf16_calls: AtomicU64::new(self.to_bf16_calls.load(Ordering::Relaxed)),
                 to_f16_calls: AtomicU64::new(self.to_f16_calls.load(Ordering::Relaxed)),
                 cast_f16_calls: AtomicU64::new(self.cast_f16_calls.load(Ordering::Relaxed)),
+                to_fp8_scaled_calls: AtomicU64::new(
+                    self.to_fp8_scaled_calls.load(Ordering::Relaxed),
+                ),
+                scan_f32_grads_calls: AtomicU64::new(
+                    self.scan_f32_grads_calls.load(Ordering::Relaxed),
+                ),
                 to_f32_calls: AtomicU64::new(self.to_f32_calls.load(Ordering::Relaxed)),
             }
         }
@@ -5327,9 +5407,14 @@ mod tests {
                 native_bf16: false,
                 native_f16: false,
                 validate_pointwise: false,
+                native_fp8: false,
+                backend_id: BackendId::Cpu,
+                fp8_cast_cap: true,
                 to_bf16_calls: AtomicU64::new(0),
                 to_f16_calls: AtomicU64::new(0),
                 cast_f16_calls: AtomicU64::new(0),
+                to_fp8_scaled_calls: AtomicU64::new(0),
+                scan_f32_grads_calls: AtomicU64::new(0),
                 to_f32_calls: AtomicU64::new(0),
             }
         }
@@ -5375,6 +5460,22 @@ mod tests {
             }
         }
 
+        /// Report [`crate::BackendCore::native_fp8_compute`].
+        fn with_native_fp8_compute(mut self) -> Self {
+            self.native_fp8 = true;
+            self
+        }
+
+        fn with_backend_id(mut self, id: BackendId) -> Self {
+            self.backend_id = id;
+            self
+        }
+
+        fn without_fp8_cast_capability(mut self) -> Self {
+            self.fp8_cast_cap = false;
+            self
+        }
+
         fn with_numerics(mut self, numerics: Numerics) -> Self {
             self.numerics = numerics;
             self
@@ -5396,6 +5497,14 @@ mod tests {
                 .ok()
                 .and_then(|values| values.first().copied())
                 .map(|b| f16_to_f32(b).to_bits())
+                .unwrap_or(0);
+        }
+        if tensor.dtype() == DType::Fp8E4M3 {
+            return tensor
+                .fp8_slice()
+                .ok()
+                .and_then(|values| values.first().copied())
+                .map(|b| crate::fp8_e4m3_to_f32(b).to_bits())
                 .unwrap_or(0);
         }
         tensor
@@ -5421,6 +5530,13 @@ mod tests {
         if tensor.dtype() == DType::F16 {
             let values = tensor.f16_slice()?;
             if values.iter().any(|&b| !f16_to_f32(b).is_finite()) {
+                return Err(OjasError::NonFinite { op });
+            }
+            return Ok(());
+        }
+        if tensor.dtype() == DType::Fp8E4M3 {
+            let values = tensor.fp8_slice()?;
+            if values.iter().any(|&b| !crate::fp8_e4m3_is_finite(b)) {
                 return Err(OjasError::NonFinite { op });
             }
             return Ok(());
@@ -5458,7 +5574,7 @@ mod tests {
 
     impl BackendCore for Rec {
         fn id(&self) -> BackendId {
-            BackendId::Cpu
+            self.backend_id
         }
 
         fn budget(&self) -> &Budget {
@@ -5467,6 +5583,28 @@ mod tests {
 
         fn numerics(&self) -> Numerics {
             self.numerics
+        }
+
+        fn capabilities(&self) -> crate::backend::BackendCapabilities {
+            if self.fp8_cast_cap {
+                crate::backend::BackendCapabilities {
+                    supported_ops: &["cast_fp8_e4m3"],
+                    exact_ops: &[],
+                    supported_dtypes: &[DType::F32, DType::Bf16, DType::F16],
+                    subnormals: crate::backend::SubnormalMode::Preserve,
+                }
+            } else {
+                crate::backend::BackendCapabilities::empty()
+            }
+        }
+
+        fn scan_f32_grads(
+            &self,
+            tensors: &[&Tensor],
+            norm: bool,
+        ) -> Result<Vec<crate::GradScanSummary>, OjasError> {
+            self.scan_f32_grads_calls.fetch_add(1, Ordering::Relaxed);
+            crate::lend::scan_f32_grads_by_lend(self, tensors, norm)
         }
 
         fn bf16_operands(&self) -> bool {
@@ -5479,6 +5617,20 @@ mod tests {
 
         fn native_f16_compute(&self) -> bool {
             self.native_f16
+        }
+
+        fn native_fp8_compute(&self) -> bool {
+            self.native_fp8
+        }
+
+        fn to_fp8_e4m3_scaled(&self, _key: &str, tensor: &Tensor) -> Result<Tensor, OjasError> {
+            self.to_fp8_scaled_calls.fetch_add(1, Ordering::Relaxed);
+            let bits: Vec<u8> = tensor
+                .f32_slice()?
+                .iter()
+                .map(|&v| crate::f32_to_fp8_e4m3(v))
+                .collect();
+            Tensor::from_fp8_bits(&bits, tensor.shape(), self.budget())
         }
 
         fn to_bf16(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
@@ -5516,6 +5668,11 @@ mod tests {
                     .map(|&b| bf16_to_f32(b))
                     .collect(),
                 DType::F16 => tensor.f16_slice()?.iter().map(|&b| f16_to_f32(b)).collect(),
+                DType::Fp8E4M3 => tensor
+                    .fp8_slice()?
+                    .iter()
+                    .map(|&b| crate::fp8_e4m3_to_f32(b))
+                    .collect(),
                 other => {
                     return Err(OjasError::Dtype {
                         op: "to_f32",
@@ -11049,6 +11206,85 @@ mod tests {
             ac.inner.to_f32_calls.load(Ordering::Relaxed),
             0,
             "untagged F16 operands must never be widened"
+        );
+    }
+
+    #[test]
+    fn native_fp8_compute_routes_linear_through_one_byte_fp8_without_host_scans() {
+        let budget = Budget::new(1 << 20);
+        let default_ac = Autocast::new(Rec::new(budget.clone()));
+        assert!(!default_ac.native_fp8_compute());
+        assert!(!default_ac.native_compute(HalfPrecision::Fp8E4M3));
+
+        let native_ac = Autocast::new(
+            Rec::new(budget.clone())
+                .with_backend_id(BackendId::Cuda)
+                .with_native_fp8_compute(),
+        );
+        assert!(native_ac.native_fp8_compute());
+        assert!(native_ac.native_compute(HalfPrecision::Fp8E4M3));
+
+        let x = Tensor::from_f32(&[1.0, 2.0, 3.0, 4.0], &[2, 2], &budget).unwrap();
+        let w = Tensor::from_f32(&[0.5, -0.5, 1.0, 0.25], &[2, 2], &budget).unwrap();
+        let dy = Tensor::from_f32(&[0.1, 0.2, 0.3, 0.4], &[2, 2], &budget).unwrap();
+
+        let _guard = native_ac.autocast_region(AutocastMode::Fp8).unwrap();
+        let y = native_ac.linear_forward(&x, &w).unwrap();
+        assert_eq!(y.dtype(), DType::Fp8E4M3);
+        assert_eq!(y.compute_tag(), COMPUTE_FP8_E4M3);
+
+        let (dx, dw) = native_ac.linear_backward(&x, &w, &dy).unwrap();
+        assert_eq!(dx.dtype(), DType::Fp8E4M3);
+        assert_eq!(dx.compute_tag(), COMPUTE_FP8_E4M3);
+        assert_eq!(dw.dtype(), DType::F32);
+        assert_eq!(dw.compute_tag(), COMPUTE_F32);
+
+        assert_eq!(
+            native_ac.inner.scan_f32_grads_calls.load(Ordering::Relaxed),
+            0,
+            "native FP8 compute must not call scan_f32_grads"
+        );
+        assert!(
+            native_ac.inner.to_fp8_scaled_calls.load(Ordering::Relaxed) >= 5,
+            "expected native FP8 quantization calls for linear forward + backward"
+        );
+    }
+
+    #[test]
+    fn autocast_region_fp8_fails_closed_without_capability() {
+        let budget = Budget::new(1 << 20);
+        for id in [BackendId::Metal, BackendId::Wgpu, BackendId::Cuda] {
+            let ac = Autocast::new(Rec::new(budget.clone()).with_backend_id(id));
+            let err = ac.autocast_region(AutocastMode::Fp8).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    OjasError::Unsupported {
+                        op: "autocast_region",
+                        ..
+                    }
+                ),
+                "{id:?} without native_fp8_compute must refuse AutocastMode::Fp8, got {err:?}"
+            );
+            assert_eq!(ac.autocast_mode().unwrap(), AutocastMode::Off);
+        }
+
+        // CPU backend without cast_fp8_e4m3 capability also fails closed.
+        let cpu_no_fp8 = Autocast::new(
+            Rec::new(budget.clone())
+                .with_backend_id(BackendId::Cpu)
+                .without_fp8_cast_capability(),
+        );
+        let err = cpu_no_fp8.autocast_region(AutocastMode::Fp8).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                OjasError::Unsupported {
+                    op: "autocast_region",
+                    ..
+                }
+            ),
+            "CPU without cast_fp8_e4m3 must refuse AutocastMode::Fp8, got {err:?}"
         );
     }
 }

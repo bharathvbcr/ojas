@@ -119,6 +119,9 @@ impl BackendCore for Reach {
     fn native_f16_compute(&self) -> bool {
         false
     }
+    fn native_fp8_compute(&self) -> bool {
+        false
+    }
 }
 
 impl BackendFloat for Reach {
@@ -475,6 +478,7 @@ pub fn call<B: Backend + ?Sized>(b: &B, name: &str) -> Option<Result<(), OjasErr
         "cast_fp8_e5m2" => b.cast_fp8_e5m2(&t).map(|_| ()),
         "to_fp8_e4m3" => b.to_fp8_e4m3(&t).map(|_| ()),
         "to_fp8_e5m2" => b.to_fp8_e5m2(&t).map(|_| ()),
+        "to_fp8_e4m3_scaled" => b.to_fp8_e4m3_scaled("k", &t).map(|_| ()),
         "adam_step_batch" => {
             let mut entries = [ojas_core::AdamBatchEntry {
                 param: &mut m,

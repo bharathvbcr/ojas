@@ -18,7 +18,7 @@
     "implementations": {
       "cpu": {
         "crate": "ojas-cpu",
-        "implemented": 198,
+        "implemented": 199,
         "refusing_defaults": [],
         "trait_defaults": [
           "argmax_rows",
@@ -31,6 +31,7 @@
           "linear_accumulate",
           "native_bf16_compute",
           "native_f16_compute",
+          "native_fp8_compute",
           "scan_f32_grads",
           "step_fp8_scaling",
           "sync",
@@ -68,6 +69,7 @@
           "reduce_min_backward",
           "rms_qkv_norm_forward",
           "to_fp8_e4m3",
+          "to_fp8_e4m3_scaled",
           "to_fp8_e5m2"
         ],
         "trait_defaults": [
@@ -97,6 +99,7 @@
           "matmul_forward",
           "native_bf16_compute",
           "native_f16_compute",
+          "native_fp8_compute",
           "neg_backward",
           "neg_forward",
           "reduce_max",
@@ -109,6 +112,7 @@
           "step_fp8_scaling",
           "to_f16",
           "to_fp8_e4m3",
+          "to_fp8_e4m3_scaled",
           "to_fp8_e5m2",
           "upload_from"
         ]
@@ -260,9 +264,10 @@
       "tanh_backward",
       "tanh_forward",
       "to_fp8_e4m3",
+      "to_fp8_e4m3_scaled",
       "to_fp8_e5m2"
     ],
-    "total_methods": 216
+    "total_methods": 218
   },
   "dtype": {
     "non_exhaustive": true,

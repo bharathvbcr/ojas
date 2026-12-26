@@ -674,6 +674,7 @@ fn matmul_operand(op: &'static str, tensor: &Tensor) -> Result<usize, OjasError>
     let dtype = match tensor.dtype() {
         DType::Bf16 => DType::Bf16,
         DType::F16 => DType::F16,
+        DType::Fp8E4M3 => DType::Fp8E4M3,
         _ => DType::F32,
     };
     operand(op, tensor, dtype)
