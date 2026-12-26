@@ -1303,3 +1303,137 @@ fn paged_kv_attention_decode_and_window_match_cpu() {
         }
     }
 }
+
+#[test]
+fn linear_quant_tiled_matches_cpu_at_partial_tiles() {
+    let g = gpu();
+    let c = cpu();
+    let hb = host_budget();
+
+    // 32 x 32 x 32 tiles: M and rows end mid-tile on both halves of the 2 x 2
+    // sub-tile split, and M crosses from the per-element kernel (M <= 4).
+    for (m, rows) in [(4usize, 33usize), (5, 1), (5, 17), (33, 15), (37, 45)] {
+        let schemes = [
+            (
+                QuantScheme::Affine(AffineSpec::new(4, 32).unwrap()),
+                96usize,
+            ),
+            (QuantScheme::Affine(AffineSpec::new(8, 128).unwrap()), 128),
+            (QuantScheme::GgufQ4K, 512),
+            (QuantScheme::GgufQ6K, 512),
+            (QuantScheme::Int8PerChannel, 76),
+        ];
+        for (scheme, cols) in schemes {
+            let hx = host(801 + m as u64, &[m, cols]);
+            let hw = host(802 + rows as u64, &[rows, cols]);
+            let src_w = match scheme {
+                QuantScheme::Affine(_) => {
+                    let bits: Vec<u16> = hw
+                        .f32_slice()
+                        .unwrap()
+                        .iter()
+                        .map(|&v| ojas_core::f32_to_bf16(v))
+                        .collect();
+                    Tensor::from_bf16_bits(&bits, &[rows, cols], hb).unwrap()
+                }
+                _ => hw,
+            };
+            let qw = QuantizedWeight::quantize(&src_w, scheme, hb).unwrap();
+            let want = c
+                .linear_quant_forward(
+                    &hx,
+                    qw.packed(),
+                    qw.scales(),
+                    qw.biases(),
+                    scheme,
+                    rows,
+                    cols,
+                )
+                .unwrap();
+            let ds = qw.scales().map(up);
+            let db = qw.biases().map(up);
+            let got = g
+                .linear_quant_forward(
+                    &up(&hx),
+                    &up(qw.packed()),
+                    ds.as_ref(),
+                    db.as_ref(),
+                    scheme,
+                    rows,
+                    cols,
+                )
+                .unwrap();
+            assert_close(
+                &format!("linear_quant_forward(m={m}, rows={rows}, cols={cols}, {scheme:?})"),
+                &got,
+                &want,
+                1e-3,
+            );
+        }
+    }
+}
+
+#[test]
+fn paged_kv_attention_covers_lane_counts_and_refuses_wide_heads() {
+    let g = gpu();
+    let c = cpu();
+    let (block_size, num_blocks, tokens) = (4usize, 3usize, 9usize);
+
+    // The kernel puts up to four elements on each of 64 lanes: cover a row
+    // narrower than the lanes, ones ending mid-lane-group, and the 256 limit.
+    for head_dim in [6usize, 64, 70, 130, 200, 256, 258] {
+        let hq = host(901, &[1, 2, 2, head_dim]);
+        let hk = host(902, &[tokens, 1, head_dim]);
+        let hv = host(903, &[tokens, 1, head_dim]);
+        let slots: Vec<u32> = (0..tokens as u32).collect();
+        let hs = host_u32(&slots, &[tokens]);
+        let bt = host_u32(&[0, 1, 2], &[1, 3]);
+        let sl = host_u32(&[tokens as u32], &[1]);
+        for dtype in [KvPageDType::F32, KvPageDType::Bf16, KvPageDType::Q8] {
+            let mut cp =
+                KvBlockPool::new(&c, 1, num_blocks, block_size, 1, head_dim, dtype).unwrap();
+            let mut gp =
+                KvBlockPool::new(g, 1, num_blocks, block_size, 1, head_dim, dtype).unwrap();
+            let (ck, cv) = cp.layer_mut(0).unwrap();
+            c.paged_kv_write(ck, &hk, &hs, block_size, dtype).unwrap();
+            c.paged_kv_write(cv, &hv, &hs, block_size, dtype).unwrap();
+            let (gk, gv) = gp.layer_mut(0).unwrap();
+            g.paged_kv_write(gk, &up(&hk), &up(&hs), block_size, dtype)
+                .unwrap();
+            g.paged_kv_write(gv, &up(&hv), &up(&hs), block_size, dtype)
+                .unwrap();
+            let got = g.paged_kv_attention_forward(
+                &up(&hq),
+                gk,
+                gv,
+                &up(&bt),
+                &up(&sl),
+                block_size,
+                dtype,
+                None,
+            );
+            if head_dim > 256 {
+                assert!(
+                    matches!(
+                        got,
+                        Err(OjasError::UnsupportedHeadDim {
+                            head_dim: 258,
+                            limit: 256
+                        })
+                    ),
+                    "{dtype:?}: expected UnsupportedHeadDim, got {got:?}"
+                );
+                continue;
+            }
+            let want = c
+                .paged_kv_attention_forward(&hq, ck, cv, &bt, &sl, block_size, dtype, None)
+                .unwrap();
+            assert_close(
+                &format!("paged_kv_attention(D={head_dim}, {dtype:?})"),
+                &got.unwrap(),
+                &want,
+                1e-3,
+            );
+        }
+    }
+}
