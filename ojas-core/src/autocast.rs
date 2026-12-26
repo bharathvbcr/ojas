@@ -1669,9 +1669,9 @@ impl<B: Backend> Autocast<B> {
         Ok(Operand::Same(tensor))
     }
 
-    /// For a 2-operand native-bf16 op: if both operands have the same dtype,
-    /// pass both through with zero `to_f32` calls. If mixed (`F32` and `Bf16`),
-    /// widen any autocast-emitted `Bf16` operand to `F32`.
+    /// For a 2-operand native-half op: if both operands have the same dtype
+    /// (`F32`, `Bf16`, or `F16`), pass both through with zero `to_f32` calls.
+    /// If mixed, widen any autocast-emitted half operand to `F32`.
     fn align_pointwise_2<'a>(
         &self,
         a: &'a Tensor,
@@ -1684,8 +1684,8 @@ impl<B: Backend> Autocast<B> {
         }
     }
 
-    /// For a 3-operand native-bf16 op: pass through when all dtypes match,
-    /// otherwise widen any autocast-emitted `Bf16` operand to `F32`.
+    /// For a 3-operand native-half op: pass through when all dtypes match,
+    /// otherwise widen any autocast-emitted half operand to `F32`.
     fn align_pointwise_3<'a>(
         &self,
         a: &'a Tensor,
@@ -5666,6 +5666,63 @@ mod tests {
             write_like(dtype, &vals, &[n], self.budget())
         }
 
+        fn slice(
+            &self,
+            input: &Tensor,
+            axis: usize,
+            start: usize,
+            len: usize,
+        ) -> Result<Tensor, OjasError> {
+            let d = crate::shapes::slice_dims(input, axis, start, len)?;
+            let vals = read_f32_or_bf16(input)?;
+            let n: usize = d.out_shape.iter().product();
+            write_like(input.dtype(), &vals[..n], &d.out_shape, self.budget())
+        }
+
+        fn slice_backward(
+            &self,
+            grad_output: &Tensor,
+            in_shape: &[usize],
+            axis: usize,
+            start: usize,
+        ) -> Result<Tensor, OjasError> {
+            let d = crate::shapes::slice_backward_dims(grad_output, in_shape, axis, start)?;
+            let _ = read_f32_or_bf16(grad_output)?;
+            let n: usize = d.out_shape.iter().product();
+            write_like(
+                grad_output.dtype(),
+                &vec![0.0; n],
+                &d.out_shape,
+                self.budget(),
+            )
+        }
+
+        fn gelu_erf_backward(
+            &self,
+            input: &Tensor,
+            grad_output: &Tensor,
+        ) -> Result<Tensor, OjasError> {
+            let _ = read_f32_or_bf16(input)?;
+            let g = read_f32_or_bf16(grad_output)?;
+            write_like(input.dtype(), &g, input.shape(), self.budget())
+        }
+
+        fn gelu_tanh_backward(
+            &self,
+            input: &Tensor,
+            grad_output: &Tensor,
+        ) -> Result<Tensor, OjasError> {
+            let _ = read_f32_or_bf16(input)?;
+            let g = read_f32_or_bf16(grad_output)?;
+            write_like(input.dtype(), &g, input.shape(), self.budget())
+        }
+
+        fn relu_backward(&self, input: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
+            let _ = read_f32_or_bf16(input)?;
+            let g = read_f32_or_bf16(grad_output)?;
+            write_like(input.dtype(), &g, input.shape(), self.budget())
+        }
+
         fn sigmoid_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
             f32_mix_out("sigmoid_forward", &[input], input.shape(), self.budget())
         }
@@ -6195,6 +6252,28 @@ mod tests {
     }
 
     impl BackendModule for Rec {
+        fn swiglu_forward(&self, gate: &Tensor, up: &Tensor) -> Result<Tensor, OjasError> {
+            let g = read_f32_or_bf16(gate)?;
+            let u = read_f32_or_bf16(up)?;
+            let vals: Vec<f32> = g.iter().zip(u.iter()).map(|(a, b)| a * b).collect();
+            write_like(gate.dtype(), &vals, gate.shape(), self.budget())
+        }
+
+        fn swiglu_backward(
+            &self,
+            gate: &Tensor,
+            up: &Tensor,
+            grad_output: &Tensor,
+        ) -> Result<(Tensor, Tensor), OjasError> {
+            let _ = read_f32_or_bf16(gate)?;
+            let _ = read_f32_or_bf16(up)?;
+            let g = read_f32_or_bf16(grad_output)?;
+            Ok((
+                write_like(gate.dtype(), &g, gate.shape(), self.budget())?,
+                write_like(up.dtype(), &g, up.shape(), self.budget())?,
+            ))
+        }
+
         fn embedding_forward(
             &self,
             table: &Tensor,
@@ -10419,5 +10498,147 @@ mod tests {
             assert_eq!(lbwd.compute_tag(), COMPUTE_F32);
             assert_eq!(ac.inner.to_f32_calls.load(Ordering::Relaxed) - before, 2);
         }
+    }
+
+    #[test]
+    fn f16_autocast_keeps_all_16_pointwise_rope_and_movement_ops_native() {
+        let budget = Budget::new(1 << 22);
+        let ac = Autocast::new(Rec::new(budget.clone()).with_native_f16_compute());
+        let _guard = ac.autocast_region(AutocastMode::F16).unwrap();
+
+        let make_tagged_f16 = |shape: &[usize]| {
+            let n: usize = shape.iter().product();
+            let f32_t = Tensor::from_f32(&vec![0.5; n], shape, &budget).unwrap();
+            let t = ac.inner.to_f16(&f32_t).unwrap();
+            t.set_compute_tag(COMPUTE_F16);
+            t
+        };
+
+        let a = make_tagged_f16(&[2, 3, 4]);
+        let b = make_tagged_f16(&[2, 3, 4]);
+        let g = make_tagged_f16(&[2, 3, 4]);
+        let a_f32 = Tensor::from_f32(&[0.5; 24], &[2, 3, 4], &budget).unwrap();
+
+        // 1. All 4 data-movement ops stay native DType::F16 with zero to_f32 casts.
+        let before = ac.inner.to_f32_calls.load(Ordering::Relaxed);
+        let p = ac.permute(&a, &[0, 2, 1]).unwrap();
+        assert_eq!(p.dtype(), DType::F16);
+        assert_eq!(p.compute_tag(), COMPUTE_F16);
+
+        let s = ac.slice(&a, 1, 0, 2).unwrap();
+        assert_eq!(s.dtype(), DType::F16);
+        assert_eq!(s.compute_tag(), COMPUTE_F16);
+
+        let sb = ac.slice_backward(&s, &[2, 3, 4], 1, 0).unwrap();
+        assert_eq!(sb.dtype(), DType::F16);
+        assert_eq!(sb.compute_tag(), COMPUTE_F16);
+
+        let c = ac.concat(&[&a, &b], 1).unwrap();
+        assert_eq!(c.dtype(), DType::F16);
+        assert_eq!(c.compute_tag(), COMPUTE_F16);
+        assert_eq!(
+            ac.inner.to_f32_calls.load(Ordering::Relaxed),
+            before,
+            "homogeneous F16 movement ops must not call to_f32"
+        );
+
+        // Mixed F16 + F32 concat still widens the F16 input to F32.
+        let before = ac.inner.to_f32_calls.load(Ordering::Relaxed);
+        let mixed = ac.concat(&[&a, &a_f32], 1).unwrap();
+        assert_eq!(mixed.dtype(), DType::F32);
+        assert_eq!(mixed.compute_tag(), COMPUTE_F32);
+        assert_eq!(ac.inner.to_f32_calls.load(Ordering::Relaxed) - before, 1);
+
+        // 2. All 12 arithmetic ops pass matching tagged DType::F16 operands
+        // through natively: the validators accept F16 and a backend that
+        // reports `native_f16_compute()` implements (or explicitly refuses)
+        // these ops on F16, so Autocast never widens them behind its back.
+        let check_widens = |label: &str, expected_casts: u64, f: &dyn Fn() -> Tensor| {
+            let before = ac.inner.to_f32_calls.load(Ordering::Relaxed);
+            let out = f();
+            let casts = ac.inner.to_f32_calls.load(Ordering::Relaxed) - before;
+            assert_eq!(
+                casts, expected_casts,
+                "{label}: expected {expected_casts} to_f32 calls, got {casts}"
+            );
+            assert_eq!(out.dtype(), DType::F16, "{label}: expected native F16 output");
+        };
+
+        check_widens("silu_backward", 0, &|| ac.silu_backward(&a, &g).unwrap());
+        check_widens("swiglu_forward", 0, &|| ac.swiglu_forward(&a, &b).unwrap());
+        check_widens("swiglu_backward", 0, &|| {
+            ac.swiglu_backward(&a, &b, &g).unwrap().0
+        });
+        check_widens("gelu_erf_backward", 0, &|| {
+            ac.gelu_erf_backward(&a, &g).unwrap()
+        });
+        check_widens("gelu_tanh_backward", 0, &|| {
+            ac.gelu_tanh_backward(&a, &g).unwrap()
+        });
+        check_widens("relu_backward", 0, &|| ac.relu_backward(&a, &g).unwrap());
+
+        let x4 = make_tagged_f16(&[1, 3, 2, 8]);
+        let cos = Tensor::from_f32(&[1.0; 48], &[1, 3, 2, 8], &budget).unwrap();
+        let sin = Tensor::from_f32(&[0.0; 48], &[1, 3, 2, 8], &budget).unwrap();
+
+        check_widens("rope_half_split_forward", 0, &|| {
+            ac.rope_half_split_forward(&x4, &cos, &sin).unwrap()
+        });
+        check_widens("rope_half_split_backward", 0, &|| {
+            ac.rope_half_split_backward(&x4, &cos, &sin).unwrap()
+        });
+        check_widens("rope_partial_forward", 0, &|| {
+            ac.rope_partial_forward(&x4, &cos, &sin).unwrap()
+        });
+        check_widens("rope_partial_backward", 0, &|| {
+            ac.rope_partial_backward(&x4, &cos, &sin).unwrap()
+        });
+        check_widens("rope_interleaved_forward", 0, &|| {
+            ac.rope_interleaved_forward(&x4, &cos, &sin).unwrap()
+        });
+        check_widens("rope_interleaved_backward", 0, &|| {
+            ac.rope_interleaved_backward(&x4, &cos, &sin).unwrap()
+        });
+    }
+
+    #[test]
+    fn bf16_autocast_keeps_pointwise_and_rope_unwidened() {
+        let budget = Budget::new(1 << 22);
+        let ac = Autocast::new(Rec::new(budget.clone()).with_native_bf16_compute());
+        let _guard = ac.autocast_region(AutocastMode::Bf16).unwrap();
+
+        let make_tagged_bf16 = |shape: &[usize]| {
+            let n: usize = shape.iter().product();
+            let f32_t = Tensor::from_f32(&vec![0.5; n], shape, &budget).unwrap();
+            let t = ac.inner.to_bf16(&f32_t).unwrap();
+            t.set_compute_tag(COMPUTE_BF16);
+            t
+        };
+
+        let a = make_tagged_bf16(&[2, 3, 4]);
+        let b = make_tagged_bf16(&[2, 3, 4]);
+        let g = make_tagged_bf16(&[2, 3, 4]);
+        let x4 = make_tagged_bf16(&[1, 3, 2, 8]);
+        let cos = Tensor::from_f32(&[1.0; 48], &[1, 3, 2, 8], &budget).unwrap();
+        let sin = Tensor::from_f32(&[0.0; 48], &[1, 3, 2, 8], &budget).unwrap();
+
+        let before = ac.inner.to_f32_calls.load(Ordering::Relaxed);
+        let _ = ac.silu_backward(&a, &g).unwrap();
+        let _ = ac.swiglu_forward(&a, &b).unwrap();
+        let _ = ac.swiglu_backward(&a, &b, &g).unwrap();
+        let _ = ac.gelu_erf_backward(&a, &g).unwrap();
+        let _ = ac.gelu_tanh_backward(&a, &g).unwrap();
+        let _ = ac.relu_backward(&a, &g).unwrap();
+        let _ = ac.rope_half_split_forward(&x4, &cos, &sin).unwrap();
+        let _ = ac.rope_half_split_backward(&x4, &cos, &sin).unwrap();
+        let _ = ac.rope_partial_forward(&x4, &cos, &sin).unwrap();
+        let _ = ac.rope_partial_backward(&x4, &cos, &sin).unwrap();
+        let _ = ac.rope_interleaved_forward(&x4, &cos, &sin).unwrap();
+        let _ = ac.rope_interleaved_backward(&x4, &cos, &sin).unwrap();
+        assert_eq!(
+            ac.inner.to_f32_calls.load(Ordering::Relaxed),
+            before,
+            "homogeneous Bf16 pointwise and RoPE ops must stay un-widened"
+        );
     }
 }
