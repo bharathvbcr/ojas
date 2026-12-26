@@ -1035,4 +1035,159 @@ mod tests {
         assert_exact_bf16(&lng_bf.weight, &lng_f.weight);
         assert_exact_bf16(&lng_bf.bias, &lng_f.bias);
     }
+
+    #[test]
+    fn bf16_norms_match_f32_and_exact_equals_fast() {
+        let budget = Budget::new(1 << 22);
+        let fast = CpuBackend::new(budget.clone());
+        let exact = CpuBackend::new(budget.clone()).with_numerics(ojas_core::Numerics::Exact);
+
+        let (rows, dim) = (5usize, 13usize);
+        let x_vals: Vec<f32> = (0..rows * dim)
+            .map(|i| ((i as f32 * 0.31).sin()) * 1.2 + 0.1)
+            .collect();
+        let z_vals: Vec<f32> = (0..rows * dim)
+            .map(|i| ((i as f32 * 0.23).cos()) * 1.1)
+            .collect();
+        let gy_vals: Vec<f32> = (0..rows * dim)
+            .map(|i| ((i as f32 * 0.19).sin()) * 0.7)
+            .collect();
+        let w_vals: Vec<f32> = (0..dim).map(|i| 0.8 + 0.05 * i as f32).collect();
+        let b_vals: Vec<f32> = (0..dim).map(|i| -0.2 + 0.03 * i as f32).collect();
+
+        let x_bf = bf16_tensor(&x_vals, &[rows, dim], &budget);
+        let z_bf = bf16_tensor(&z_vals, &[rows, dim], &budget);
+        let gy_bf = bf16_tensor(&gy_vals, &[rows, dim], &budget);
+        let w_bf = bf16_tensor(&w_vals, &[dim], &budget);
+        let b_bf = bf16_tensor(&b_vals, &[dim], &budget);
+
+        let x_f = Tensor::from_f32(&bf16_to_f32_vec(&x_bf), &[rows, dim], &budget).unwrap();
+        let z_f = Tensor::from_f32(&bf16_to_f32_vec(&z_bf), &[rows, dim], &budget).unwrap();
+        let gy_f = Tensor::from_f32(&bf16_to_f32_vec(&gy_bf), &[rows, dim], &budget).unwrap();
+        let w_f = Tensor::from_f32(&bf16_to_f32_vec(&w_bf), &[dim], &budget).unwrap();
+        let b_f = Tensor::from_f32(&bf16_to_f32_vec(&b_bf), &[dim], &budget).unwrap();
+
+        let eps = 1e-5;
+
+        // RMSNorm forward & backward
+        let y_rms = fast.rms_norm_forward(&x_bf, &w_bf, eps).unwrap();
+        let y_rms_ex = exact.rms_norm_forward(&x_bf, &w_bf, eps).unwrap();
+        assert_eq!(y_rms.dtype(), DType::Bf16);
+        assert_eq!(y_rms.bf16_slice().unwrap(), y_rms_ex.bf16_slice().unwrap());
+        let y_rms_ref = exact.rms_norm_forward(&x_f, &w_f, eps).unwrap();
+        for (a, b) in bf16_to_f32_vec(&y_rms)
+            .iter()
+            .zip(y_rms_ref.to_f32_vec().unwrap().iter())
+        {
+            assert!((a - b).abs() <= 0.02 * b.abs() + 0.01, "rms fwd {a} vs {b}");
+        }
+        let (dx_rms, dw_rms) = fast.rms_norm_backward(&x_bf, &w_bf, &gy_bf, eps).unwrap();
+        let (dx_rms_ex, dw_rms_ex) = exact.rms_norm_backward(&x_bf, &w_bf, &gy_bf, eps).unwrap();
+        assert_eq!(dx_rms.dtype(), DType::Bf16);
+        assert_eq!(dw_rms.dtype(), DType::Bf16);
+        assert_eq!(
+            dx_rms.bf16_slice().unwrap(),
+            dx_rms_ex.bf16_slice().unwrap()
+        );
+        assert_eq!(
+            dw_rms.bf16_slice().unwrap(),
+            dw_rms_ex.bf16_slice().unwrap()
+        );
+        let (dx_rms_ref, dw_rms_ref) = exact.rms_norm_backward(&x_f, &w_f, &gy_f, eps).unwrap();
+        for (a, b) in bf16_to_f32_vec(&dx_rms)
+            .iter()
+            .zip(dx_rms_ref.to_f32_vec().unwrap().iter())
+        {
+            assert!(
+                (a - b).abs() <= 0.03 * b.abs() + 0.02,
+                "rms bwd dx {a} vs {b}"
+            );
+        }
+        for (a, b) in bf16_to_f32_vec(&dw_rms)
+            .iter()
+            .zip(dw_rms_ref.to_f32_vec().unwrap().iter())
+        {
+            assert!(
+                (a - b).abs() <= 0.03 * b.abs() + 0.02,
+                "rms bwd dw {a} vs {b}"
+            );
+        }
+
+        // rms_qkv_norm_forward with weightless BF16
+        let (qn, kn, vn) = fast
+            .rms_qkv_norm_forward(&x_bf, &z_bf, &gy_bf, Some(&w_bf), None, eps)
+            .unwrap();
+        assert_eq!(qn.dtype(), DType::Bf16);
+        assert_eq!(kn.dtype(), DType::Bf16);
+        assert_eq!(vn.dtype(), DType::Bf16);
+
+        // Gated RMSNorm forward & backward
+        let y_g = fast
+            .gated_rms_norm_forward(&x_bf, &z_bf, &w_bf, eps)
+            .unwrap();
+        let y_g_ex = exact
+            .gated_rms_norm_forward(&x_bf, &z_bf, &w_bf, eps)
+            .unwrap();
+        assert_eq!(y_g.dtype(), DType::Bf16);
+        assert_eq!(y_g.bf16_slice().unwrap(), y_g_ex.bf16_slice().unwrap());
+        let y_g_ref = exact.gated_rms_norm_forward(&x_f, &z_f, &w_f, eps).unwrap();
+        for (a, b) in bf16_to_f32_vec(&y_g)
+            .iter()
+            .zip(y_g_ref.to_f32_vec().unwrap().iter())
+        {
+            assert!(
+                (a - b).abs() <= 0.03 * b.abs() + 0.02,
+                "gated rms fwd {a} vs {b}"
+            );
+        }
+        let g_bwd = fast
+            .gated_rms_norm_backward(&x_bf, &z_bf, &w_bf, &gy_bf, eps)
+            .unwrap();
+        let g_bwd_ex = exact
+            .gated_rms_norm_backward(&x_bf, &z_bf, &w_bf, &gy_bf, eps)
+            .unwrap();
+        assert_eq!(
+            g_bwd.input.bf16_slice().unwrap(),
+            g_bwd_ex.input.bf16_slice().unwrap()
+        );
+        assert_eq!(
+            g_bwd.gate.bf16_slice().unwrap(),
+            g_bwd_ex.gate.bf16_slice().unwrap()
+        );
+        assert_eq!(
+            g_bwd.weight.bf16_slice().unwrap(),
+            g_bwd_ex.weight.bf16_slice().unwrap()
+        );
+
+        // LayerNorm forward & backward
+        let y_ln = fast.layer_norm_forward(&x_bf, &w_bf, &b_bf, eps).unwrap();
+        let y_ln_ex = exact.layer_norm_forward(&x_bf, &w_bf, &b_bf, eps).unwrap();
+        assert_eq!(y_ln.dtype(), DType::Bf16);
+        assert_eq!(y_ln.bf16_slice().unwrap(), y_ln_ex.bf16_slice().unwrap());
+        let y_ln_ref = exact.layer_norm_forward(&x_f, &w_f, &b_f, eps).unwrap();
+        for (a, b) in bf16_to_f32_vec(&y_ln)
+            .iter()
+            .zip(y_ln_ref.to_f32_vec().unwrap().iter())
+        {
+            assert!((a - b).abs() <= 0.02 * b.abs() + 0.01, "ln fwd {a} vs {b}");
+        }
+        let ln_bwd = fast
+            .layer_norm_backward(&x_bf, &w_bf, &b_bf, &gy_bf, eps)
+            .unwrap();
+        let ln_bwd_ex = exact
+            .layer_norm_backward(&x_bf, &w_bf, &b_bf, &gy_bf, eps)
+            .unwrap();
+        assert_eq!(
+            ln_bwd.input.bf16_slice().unwrap(),
+            ln_bwd_ex.input.bf16_slice().unwrap()
+        );
+        assert_eq!(
+            ln_bwd.weight.bf16_slice().unwrap(),
+            ln_bwd_ex.weight.bf16_slice().unwrap()
+        );
+        assert_eq!(
+            ln_bwd.bias.bf16_slice().unwrap(),
+            ln_bwd_ex.bias.bf16_slice().unwrap()
+        );
+    }
 }

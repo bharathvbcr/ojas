@@ -9583,5 +9583,15 @@ mod tests {
         refused(layer_norm_forward_dims(&x, &w, &w, 1e-5));
         refused(layer_norm_backward_dims(&x, &w, &w, &x, 1e-5));
         assert!(silu_backward_dims(&x, &x).is_ok());
+        // Any non-float dtype is refused naming F32 as well (from #366).
+        let u = of(DType::U32, &[2, 4]);
+        assert!(matches!(
+            rms_norm_forward_dims(&u, &f(&[4]), 1e-5),
+            Err(OjasError::Dtype {
+                expected: DType::F32,
+                got: DType::U32,
+                ..
+            })
+        ));
     }
 }
