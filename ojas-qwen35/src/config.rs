@@ -1,10 +1,10 @@
 //! `config.json` → the Qwen3.5 text tower this provider trains, or a refusal
 //! that names the field.
 //!
-//! Two parsers read the same text, on purpose. tessl's
-//! `Qwen35Config::from_config_json` stays the canonical constructor of the
-//! model's shape (and keeps its own refusals); this module adds what a
-//! training provider must refuse that tessl does not, or refuses only later:
+//! `ojas_model::qwen35::parse_hf_qwen_config` parses the text and holds the key
+//! allowlist; this module adds the training kernels' limits. Together they
+//! refuse what a training provider must and tessl's inference reader does not,
+//! or refuses only later:
 //!
 //! - **every key is known.** A key outside the tables below is refused by
 //!   name. The tables say which keys are read, which must hold one value, and
@@ -31,9 +31,6 @@
 //!   sequence longer than [`Qwen35TextConfig::max_position_embeddings`] before
 //!   any work: [`Qwen35TextConfig::tape_spec`] carries both into
 //!   `Qwen35Spec`, and `TapeStepProvider` reads them from there.
-//!
-//! Then both parsers' shapes are compared field by field; any disagreement is
-//! refused.
 
 use ojas_io::JsonLimits;
 

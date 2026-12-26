@@ -179,7 +179,7 @@
       <article class="prose-ojas">
 <h1 id="ojas-guide">ojas guide <a class="anchor" href="#ojas-guide" aria-label="Link to this section">#</a></h1>
 <p>_Read at ojas d405669 plus the uncommitted working tree, 2026-11-22. Claims carry file:line evidence; where code and this page disagree, the code wins._</p>
-<p>ojas is a training-first Rust framework with an in-process Go API: tensors, a reverse-mode autograd tape, optimizers, training loops, data, checkpoints and IO, behind one <code>Backend</code> trait with a CPU reference backend and wgpu and Metal backends plugged in (HIP is a copy probe, not a <code>Backend</code>) (<code>AGENTS.md:6-45</code>, <code>ojas-core/src/backend.rs:2935</code>). <code>tessl</code> (<code>extensions/tessl</code>, Apple Silicon Metal 4 extension and Mac inference engine) and <code>gusset</code> (<code>ffi/gusset</code>, in-process Go/Rust FFI bridge) live inside this monorepo as workspace members, while <code>sparsl</code> (sparse and scan compute extension) is an optional external repository (<code>AGENTS.md:31-45</code>). A private CUDA extension exists outside this repository and is not part of it; ojas never depends on it. This directory is the guide set; the per-topic reference docs it points at live one level up in <code>docs/</code>.</p>
+<p>ojas is a training-first Rust framework with an in-process Go API: tensors, a reverse-mode autograd tape, optimizers, training loops, data, checkpoints and IO, behind one <code>Backend</code> trait with in-tree CPU reference and wgpu backends plus an external Metal backend (<code>ojas-metal</code> in <code>github.com/bharathvbcr/tessl</code>; HIP is a copy probe, not a <code>Backend</code>) (<code>AGENTS.md:6-43</code>, <code>ojas-core/src/backend.rs:2935</code>). <code>gusset</code> (<code>ffi/gusset</code>, in-process Go/Rust FFI bridge) lives inside this repository as a workspace member, while <code>tessl</code> (<code>github.com/bharathvbcr/tessl</code>, Apple Silicon Metal 4 extension and Mac inference engine, home of <code>ojas-metal</code>, <code>ojas-cluster-metal</code>, and <code>ojas-qwen35-metal</code>) and <code>sparsl</code> (<code>github.com/bharathvbcr/sparsl</code>, sparse and scan compute extension) are external repositories with a strict one-way dependency graph (<code>gusset &lt;- ojas &lt;- tessl</code>; <code>AGENTS.md:29-43</code>, <code>docs/modular-extensions.md</code>). A private CUDA extension exists outside this repository and is not part of it; ojas never depends on it. This directory is the guide set; the per-topic reference docs it points at live one level up in <code>docs/</code>.</p>
 <h2 id="the-guide-set">The guide set <a class="anchor" href="#the-guide-set" aria-label="Link to this section">#</a></h2>
 <div class="table-wrap"><table>
 <thead><tr><th>Page</th><th>Covers</th></tr></thead>
@@ -197,7 +197,7 @@
 <ol>
 <li><a href="handbook-why-ojas.html">why-ojas.md</a>: what the guarantees are (no silent fallback, Exact numerics, refusing budgets) so you know what to rely on.
 </li>
-<li><a href="handbook-getting-started.html">getting-started.md</a>: single-clone monorepo layout (<code>extensions/tessl</code> and <code>ffi/gusset</code> are workspace members; <code>git worktree</code> works natively), toolchains, first build, and first run (<code>README.md:477</code>, <code>AGENTS.md:41-45</code>).
+<li><a href="handbook-getting-started.html">getting-started.md</a>: single-clone repository layout (<code>ffi/gusset</code> is a workspace member; <code>tessl</code> and <code>ojas-metal</code> live in external <code>github.com/bharathvbcr/tessl</code>; <code>git worktree</code> works natively), toolchains, first build, and first run (<code>README.md:477</code>, <code>AGENTS.md:29-43</code>).
 </li>
 <li><a href="handbook-using-ojas.html">using-ojas.md</a>, then the Go client page <a href="https://github.com/bharathvbcr/ojas/blob/main/go/README.md" rel="noopener">go/README.md</a> (the in-process API: <code>LoadModel</code>, <code>OpenTrainer</code>, <code>TrainStep</code>, <code>SaveCheckpoint</code>, <code>go/api.go:249,415,449,535</code>).
 </li>
@@ -246,7 +246,7 @@
 <tr><td><a href="adaptive-resources.html">adaptive-resources.md</a></td><td>Audit of host probing and resource planning, recorded 2026-10-02 on an M5 Pro, with verified/inferred/unverified labels</td></tr>
 <tr><td><a href="data-formats.html">data-formats.md</a></td><td>The image dataset formats <code>ojas-data</code> reads (MNIST idx, CIFAR-10), std-only; PNG and JPEG are not supported</td></tr>
 <tr><td><a href="adapter-checkpoint.html">adapter-checkpoint.md</a></td><td>Layout version 1 of the Qwen3.5 Tape LoRA adapter checkpoint that Lappi&#39;s converter reads</td></tr>
-<tr><td><a href="modular-extensions.html">modular-extensions.md</a></td><td>Roles of ojas, tessl and sparsl, why separate checkouts, integration contracts, invariants across extensions (§3 sparse interop is not backed by code, see drift)</td></tr>
+<tr><td><a href="modular-extensions.html">modular-extensions.md</a></td><td>Roles of ojas, tessl and sparsl, why separate checkouts, integration contracts, invariants across extensions (sparsl is not linked from ojas code, see drift)</td></tr>
 <tr><td><a href="io-ownership.html">io-ownership.md</a></td><td>Owner decision of 2026-11-01: ojas owns safetensors, JSON and NPY IO and checkpoints; tessl re-exports it</td></tr>
 </tbody></table></div>
 <h3 id="status-and-plans">Status and plans <a class="anchor" href="#status-and-plans" aria-label="Link to this section">#</a></h3>
@@ -319,7 +319,7 @@
 <tr><td><a href="https://github.com/bharathvbcr/ojas/blob/main/bench/README.md" rel="noopener">bench</a></td><td>Paired A/B benchmark of Metal and wgpu against PyTorch MPS</td></tr>
 </tbody></table></div>
 <h2 id="extension--companion-docs">Extension &amp; companion docs <a class="anchor" href="#extension--companion-docs" aria-label="Link to this section">#</a></h2>
-<p><code>extensions/tessl</code> and <code>ffi/gusset</code> live inside this monorepo; <code>sparsl</code> is an optional external repository (<code>AGENTS.md:31-45</code>):</p>
+<p><code>ffi/gusset</code> lives inside this repository; <code>tessl</code> (<code>github.com/bharathvbcr/tessl</code>) and <code>sparsl</code> (<code>github.com/bharathvbcr/sparsl</code>, optional) are external repositories (<code>AGENTS.md:29-43</code>):</p>
 <ul>
 <li><code>tessl</code> docs index: <a href="https://github.com/bharathvbcr/tessl/blob/main/docs/README.md" rel="noopener">tessl/docs/README.md</a>
 </li>
@@ -330,7 +330,7 @@
 <div class="table-wrap"><table>
 <thead><tr><th>Doc</th><th>Says</th><th>Code says</th></tr></thead>
 <tbody>
-<tr><td><code>docs/modular-extensions.md:98-101</code></td><td>sparsl masks gate ojas recompute and prune ojas-autograd gradients</td><td>no <code>.rs</code> or <code>.go</code> file in ojas mentions sparsl, no ojas manifest depends on it, and sparsl&#39;s <code>src</code> does not mention ojas (<code>rg -uu</code>, build dirs excluded); these are aspirational</td></tr>
+<tr><td><code>AGENTS.md:36</code></td><td>sparsl provides masks for sparse recompute</td><td>nothing in ojas uses them: no <code>.rs</code> or <code>.go</code> file in ojas mentions sparsl, no ojas manifest depends on it, and sparsl&#39;s <code>src</code> does not mention ojas (<code>rg -uu</code>, build dirs excluded)</td></tr>
 </tbody></table></div>
       </article>
       <p class="ref-source">Rendered from <a href="https://github.com/bharathvbcr/ojas/blob/main/docs/handbook/README.md" rel="noopener"><code>docs/handbook/README.md</code></a>. If this page and the repository disagree, the repository wins.</p>

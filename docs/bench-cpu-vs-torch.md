@@ -23,7 +23,7 @@ Both timers use CPU. Torch uses `SDPBackend.MATH`. The tensors in the torch run 
 
 > [!WARNING]
 > **Historical and non-reproducible (retracted from headline claims):** The tiny/larger CPU step timings below (2026-10-01) are kept as a historical log only and are not reproducible or quoted as current performance claims:
-> - The PyTorch driver (`/tmp/ojas_cpu_bench.py`) was never committed to this repository.
+> - The PyTorch driver (a local uncommitted `ojas_cpu_bench.py` script) was never committed to this repository.
 > - PyTorch was restricted to eager `SDPBackend.MATH` (without `torch.compile` or default SDPA) and showed a 38% run-to-run swing on the tiny step across two processes.
 > - The larger shape (`B=2, T=32, d=64`) has no frozen PyTorch parity check (`loss` was only checked finite).
 >
@@ -51,7 +51,7 @@ Release profile from the workspace `Cargo.toml`: `panic = "unwind"`, `overflow-c
 ```bash
 cd <BASE>/research/ojas
 cargo test -p ojas-cpu --release --test torch_ref -- --nocapture --test-threads=1
-python3 /tmp/ojas_cpu_bench.py
+# historical local driver (uncommitted ojas_cpu_bench.py; retracted)
 ```
 
 The second invocation repeated `one_step_wall_time` only, then the same python script. `ojas-cpu` already built; criterion was not added.
@@ -105,7 +105,7 @@ flowchart LR
 
 ### Final Optimized Step Latency (Historical, Non-Reproducible — Linear Tiles, RMSNorm, RoPE, View Reshape)
 
-> Historical log only (uncommitted `/tmp/ojas_cpu_bench.py`, eager `SDPBackend.MATH`, unverified larger-shape parity; not quoted as a headline claim).
+> Historical log only (uncommitted local `ojas_cpu_bench.py` driver, eager `SDPBackend.MATH`, unverified larger-shape parity; not quoted as a headline claim).
 
 After applying contiguous register tiling, slice-based RMSNorm/RoPE, and zero-copy `Tensor::view` reshapes:
 
@@ -447,11 +447,11 @@ OJAS_BENCH_OPS=block OJAS_BENCH_THREADS=6 cargo test -p ojas-cpu --release --tes
 The torch script reads its inputs from files that `bench_ops.rs` writes in dump mode. Its default `--dir` was a gitignored lane directory, deleted in the 2026-10-01 cleanup, so write them first:
 
 ```bash
-OJAS_BENCH_MODE=dump OJAS_BENCH_DIR=/tmp/ojas-bench-fixtures OJAS_BENCH_OPS=block cargo test -p ojas-cpu --release --test bench_ops -- --ignored --nocapture --test-threads=1
+OJAS_BENCH_MODE=dump OJAS_BENCH_DIR="$FIXTURE_DIR" OJAS_BENCH_OPS=block cargo test -p ojas-cpu --release --test bench_ops -- --ignored --nocapture --test-threads=1
 ```
 
 ```bash
-python3 ojas-cpu/benches/torch_ops.py --dir /tmp/ojas-bench-fixtures --threads 6 --time --ops block
+python3 ojas-cpu/benches/torch_ops.py --dir "$FIXTURE_DIR" --threads 6 --time --ops block
 ```
 
 ---

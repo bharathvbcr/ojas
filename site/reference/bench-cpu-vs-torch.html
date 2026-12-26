@@ -196,7 +196,7 @@
 <p>Both timers use CPU. Torch uses <code>SDPBackend.MATH</code>. The tensors in the torch run were on <code>cpu</code>. This torch build also has MPS compiled in; the timed step did not move tensors there.</p>
 <aside class="alert alert-warning"><p class="alert-title">Warning</p><p><strong>Historical and non-reproducible (retracted from headline claims):</strong> The tiny/larger CPU step timings below (2026-10-01) are kept as a historical log only and are not reproducible or quoted as current performance claims:</p>
 <ul>
-<li>The PyTorch driver (<code>/tmp/ojas_cpu_bench.py</code>) was never committed to this repository.
+<li>The PyTorch driver (a local uncommitted <code>ojas_cpu_bench.py</code> script) was never committed to this repository.
 </li>
 <li>PyTorch was restricted to eager <code>SDPBackend.MATH</code> (without <code>torch.compile</code> or default SDPA) and showed a 38% run-to-run swing on the tiny step across two processes.
 </li>
@@ -222,7 +222,7 @@
 <h2 id="commands">Commands <a class="anchor" href="#commands" aria-label="Link to this section">#</a></h2>
 <div class="code"><span class="code-lang">bash</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>cd &lt;BASE&gt;/research/ojas
 cargo test -p ojas-cpu --release --test torch_ref -- --nocapture --test-threads=1
-python3 /tmp/ojas_cpu_bench.py</code></pre></div>
+# historical local driver (uncommitted ojas_cpu_bench.py; retracted)</code></pre></div>
 <p>The second invocation repeated <code>one_step_wall_time</code> only, then the same python script. <code>ojas-cpu</code> already built; criterion was not added.</p>
 <p>The Rust clock wraps <code>tiny_step</code> / <code>regression_graph</code>, which builds every tensor from host slices, runs the step, and copies the loss and the updated <code>wq</code> and norm back to host vectors. <code>std::hint::black_box</code> is applied to that loss and those two vectors.</p>
 <p>The torch clock wraps the forward, backward, and <code>AdamW.step</code>. Gradients are cleared inside that region. Weights are copied back and the AdamW state is cleared before the clock starts, so each call is one step from the initial parameters.</p>
@@ -261,7 +261,7 @@ python3 /tmp/ojas_cpu_bench.py</code></pre></div>
 <p><em>Readable scale:</em> Rust tiny ~46–60 µs vs Torch tiny ~0.98–1.76 ms. Rust larger ~7.83–8.67 ms vs Torch larger ~1.71–1.92 ms.</p>
 <hr>
 <h3 id="final-optimized-step-latency-historical-non-reproducible--linear-tiles-rmsnorm-rope-view-reshape">Final Optimized Step Latency (Historical, Non-Reproducible — Linear Tiles, RMSNorm, RoPE, View Reshape) <a class="anchor" href="#final-optimized-step-latency-historical-non-reproducible--linear-tiles-rmsnorm-rope-view-reshape" aria-label="Link to this section">#</a></h3>
-<blockquote><p>Historical log only (uncommitted <code>/tmp/ojas_cpu_bench.py</code>, eager <code>SDPBackend.MATH</code>, unverified larger-shape parity; not quoted as a headline claim).</p>
+<blockquote><p>Historical log only (uncommitted local <code>ojas_cpu_bench.py</code> driver, eager <code>SDPBackend.MATH</code>, unverified larger-shape parity; not quoted as a headline claim).</p>
 </blockquote>
 <p>After applying contiguous register tiling, slice-based RMSNorm/RoPE, and zero-copy <code>Tensor::view</code> reshapes:</p>
 <div class="table-wrap"><table>
@@ -522,8 +522,8 @@ python3 /tmp/ojas_cpu_bench.py</code></pre></div>
 <p>Reproduce:</p>
 <div class="code"><span class="code-lang">bash</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>OJAS_BENCH_OPS=block OJAS_BENCH_THREADS=6 cargo test -p ojas-cpu --release --test bench_ops -- --ignored --nocapture --test-threads=1</code></pre></div>
 <p>The torch script reads its inputs from files that <code>bench_ops.rs</code> writes in dump mode. Its default <code>--dir</code> was a gitignored lane directory, deleted in the 2026-10-01 cleanup, so write them first:</p>
-<div class="code"><span class="code-lang">bash</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>OJAS_BENCH_MODE=dump OJAS_BENCH_DIR=/tmp/ojas-bench-fixtures OJAS_BENCH_OPS=block cargo test -p ojas-cpu --release --test bench_ops -- --ignored --nocapture --test-threads=1</code></pre></div>
-<div class="code"><span class="code-lang">bash</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>python3 ojas-cpu/benches/torch_ops.py --dir /tmp/ojas-bench-fixtures --threads 6 --time --ops block</code></pre></div>
+<div class="code"><span class="code-lang">bash</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>OJAS_BENCH_MODE=dump OJAS_BENCH_DIR=&#34;$FIXTURE_DIR&#34; OJAS_BENCH_OPS=block cargo test -p ojas-cpu --release --test bench_ops -- --ignored --nocapture --test-threads=1</code></pre></div>
+<div class="code"><span class="code-lang">bash</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>python3 ojas-cpu/benches/torch_ops.py --dir &#34;$FIXTURE_DIR&#34; --threads 6 --time --ops block</code></pre></div>
 <hr>
 <h2 id="fast-numerics-with-accelerate--gpu-backends">Fast Numerics with Accelerate &amp; GPU Backends <a class="anchor" href="#fast-numerics-with-accelerate--gpu-backends" aria-label="Link to this section">#</a></h2>
 <aside class="alert alert-warning"><p class="alert-title">Warning</p><p>GPU benchmarks below were recorded under high system load average (load 30–48) on macOS 27. Read these timings as preliminary reference figures.</p>

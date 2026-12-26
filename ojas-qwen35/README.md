@@ -32,10 +32,9 @@ The same tower on the Tape is measured in
 ## What stays
 
 - **`config`**: `Qwen35TextConfig` reads `config.json` and refuses, by name,
-  every field the Tape tower does not implement. It cross-checks against
-  tessl's own reader (`tessl::qwen35_model::Qwen35Config`) and tessl's kernel
-  constants (`GDN_TRAIN_DK`, `GDN_TRAIN_BV`, `ATTN_TRAIN_HEAD_DIM`), which is
-  why this crate still depends on tessl on macOS. `tape_spec()` feeds the
+  every field the Tape tower does not implement. It also refuses
+  shapes outside the training kernels' limits, which it keeps as its own
+  constants (`GDN_TRAIN_DK` among them); it does not depend on tessl. `tape_spec()` feeds the
   Tape tower.
 - **`names`**: `tower_tensors`, `Snapshot` and `check_header` list the tower's
   tensors and pre-flight a snapshot's header through ojas-io before any weight
@@ -47,13 +46,13 @@ The same tower on the Tape is measured in
   provider that wrote and loaded it is gone; the format and its checked
   reader remain.
 
-Off macOS the crate is empty: tessl builds only there.
+Every module compiles on every platform.
 
 ## Tests
 
-CPU tests (macOS, no GPU): `cpu_config`, `cpu_names`, `cpu_groups`,
+CPU tests (every platform): `cpu_config`, `cpu_names`, `cpu_groups`,
 `cpu_state_read`, `cpu_state_prevalidation`, `cpu_tape_spec`, `config_file_cap` (the bounded `from_file` read) and
 `cpu_surface` (the retirement pin: no source file names tessl's retired
-training layer, and `src/step.rs` is absent). GPU tests: `gpu_tape_provider`
-and `gpu_tape_2b` exercise the Tape provider on Metal, `gpu_memory_rows` measures its peak bytes (`#[ignore]`);
+training layer, and `src/step.rs` is absent). This crate has no GPU tests; the Metal half is
+`ojas-qwen35-metal` in the tessl repository.
 `sharded_checkpoint_adversarial` covers the header pre-flight.

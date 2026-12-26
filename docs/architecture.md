@@ -12,7 +12,7 @@ This document specifies the technical architecture, memory model, execution grap
 **The Split and System Roles:**
 - **`ojas`**: The central, universal, training-first framework in Rust. It owns `Tensor`, `DType`, `OjasError`, `Budget` (root ledger), the `Backend` trait, the shape validators, autocast, the autograd `Tape`, optimizers, training loops, data, checkpoints, IO, and the CPU reference backend (`Numerics::Exact`). Portable GPU compute (`wgpu`) and the HIP copy probe plug in directly. The CUDA `Backend` is the separate `ojas-cuda` extension, in its own private repository: it implements the `Backend` traits from outside this workspace, and nothing here depends on it. ojas does light inference only (sampling and eval) and deliberately avoids building redundant platform-specific or domain-specific engines.
 - **`tessl`**: The dedicated **Apple Silicon / Metal 4 acceleration extension and Mac inference engine**. Its hand-tuned paths (Qwen3.5 prefill and decode, ICB decode, quantization, EmbeddingGemma 2 multimodal towers, BERT, KV caches, fused kernels) are its product. It is also the canonical Metal compute substrate for ojas: providing the Metal runtime, unified memory allocator (`SharedBuf`), and kernels that `ojas-metal` drives for training and general ops.
-- **`sparsl`**: The dedicated **Sparse Computing extension of ojas**. It provides deterministic sparse matrix representations (CSR, CSC), sparse linear algebra (SpMV), chunked prefix scans over affine maps, and event-driven simulation. In neural graph execution, sparsl provides sparse gradient masking, dynamic sparse recompute maps, and event gating (`st-gate`).
+- **`sparsl`**: The dedicated **Sparse Computing extension of ojas**. It provides deterministic sparse matrix representations (CSR, CSC), sparse linear algebra (SpMV), chunked prefix scans over affine maps, and event-driven simulation.
 
 ### The Modularity Rationale: Why ojas, tessl, and sparsl are separate checkouts
 
@@ -139,10 +139,10 @@ flowchart TD
     subgraph Layer3["3. Models, Autograd & High-Level Primitives"]
         Infer["ojas-infer (KV Cache, Greedy and Sampled Decode, Logit Guard; CpuGpt on the CPU, DeviceDecoder on any Backend)"]
         Model["ojas-model (nanolab GPT written once: spec, init, Graph block, Eval, Trainer, checkpoint dir)"]
-        Qwen35["ojas-qwen35 (Qwen3.5 config, tensor names, optimizer groups, state format; all platforms, tessl cross-check on macOS; no step: TapeStepProvider in ojas-model)"]
+        Qwen35["ojas-qwen35 (Qwen3.5 config, tensor names, optimizer groups, state format; all platforms; no step: TapeStepProvider in ojas-model)"]
         Autograd["ojas-autograd (Reverse-Mode Tape; uploads on GPU)"]
         Train["ojas-train (Training loop, schedules, recipes; re-exports the StepProvider contract from ojas-core)"]
-        Cluster["ojas-cluster (e-means and Lloyd's k-means; CPU SIMD, Metal via tessl on macOS)"]
+        Cluster["ojas-cluster (e-means and Lloyd's k-means; CPU SIMD; Metal only through a registered provider)"]
     end
 
     subgraph Layer2["2. Hardware Compute Acceleration Backends"]
@@ -169,7 +169,7 @@ flowchart TD
     Layer3 --> Layer1
 ```
 
-Inside layer 3, `ojas-model` sits on `ojas-autograd`, `ojas-io` and `ojas-data`, and `ojas-infer` sits on `ojas-model`. `ojas-capi` depends on the model, inference, io, data, cpu, wgpu, metal and device crates. `ojas-qwen35` depends on `ojas-core`, `ojas-io`, and `ojas-model` across all platforms (plus `tessl` on macOS for config cross-checks), so all of its modules compile on every platform (`ojas-qwen35/src/lib.rs:25-26`).
+Inside layer 3, `ojas-model` sits on `ojas-autograd`, `ojas-io` and `ojas-data`, and `ojas-infer` sits on `ojas-model`. `ojas-capi` depends on the model, inference, io, data, cpu, wgpu and device crates. `ojas-qwen35` depends on `ojas-core`, `ojas-io`, and `ojas-model` only, so all of its modules compile on every platform (`ojas-qwen35/Cargo.toml`).
 
 `ojas-io` is the canonical safetensors, JSON, and NPY reader/writer for both repositories: tessl retired its duplicate `safetensors`, `json`, `npy`, and `plain` modules (-1,645 LOC), re-exports `ojas_io::{npy, safetensors}` directly in `tessl/src/lib.rs`, and parses model configs via `ojas_io::json`, while `ojas-qwen35` opens checkpoints through `ojas-io` directly. The ownership split and deduplication record are in [`io-ownership.md`](io-ownership.md). The design is in [`framework-design.md`](framework-design.md).
 

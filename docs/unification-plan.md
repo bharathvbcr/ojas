@@ -110,7 +110,7 @@ What it means for the code:
    (after the MSRV probe)   Timeline implementing ojas-core's HAL traits, typed AllocError -> OjasError,
                             canonical kernel sources (DEP_TESSL_KERNELS), training kernel launchers,
                             Qwen3.5/EmbeddingGemma 2/BERT inference engines (ICB, q4/q8, KV, decode
-                            graphs), C ABI (python, go), gemma-metal/Lappi qd-metal/BINN consumers
+                            graphs), C ABI (python, go), gemma-metal, Lappi qd-metal, and BINN consumers
 ```
 
 The arrow is `ojas-metal -> tessl -> ojas-core`. There is no cycle because `ojas-core` has no dependencies and no other ojas crate is reached from tessl. `tessl -> ojas-io` is a second, separately gated step (P8).

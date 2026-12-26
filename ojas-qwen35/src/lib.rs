@@ -14,7 +14,7 @@
 //! What this crate keeps, and why it lives in ojas:
 //!
 //! - `config`: a config reader that refuses every field the Tape tower does
-//!   not implement, by name, cross-checked against tessl's own reader;
+//!   not implement, by name;
 //! - `names`: the tower's tensor map and a header pre-flight of the snapshot
 //!   through ojas-io, before any weight is read;
 //! - `groups`: per-parameter learning-rate scales and weight decays built
@@ -22,8 +22,7 @@
 //! - `state`: the masters and AdamW-moment directory format on disk through
 //!   ojas-io (shard planner, streaming writer, checked reader).
 //!
-//! All modules compile on every platform; on macOS, `config` additionally
-//! cross-checks its parsed fields against tessl's reader.
+//! All modules compile on every platform, and nothing here depends on tessl.
 
 #![deny(missing_docs)]
 

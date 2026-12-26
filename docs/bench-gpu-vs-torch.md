@@ -390,7 +390,7 @@ Against round 5's torch minimums (unpaired, direction only):
 at the row's shape: 4096 rows, 12 heads of 64, d_model 768. Each row is
 the GPU span of a command buffer holding that dispatch alone; the last
 holds all of them. Two runs before the fix, min µs, M5 Pro
-(`bench/results/2026-10-02-gate/gate-probe-{1,2}.md`):
+(`bench/results/2026-10-02-gate/gate-probe-1.md`, `bench/results/2026-10-02-gate/gate-probe-2.md`):
 
 | Dispatch | min µs | Share of the whole |
 |---|---:|---:|
@@ -1352,7 +1352,7 @@ All of these rows are gate-failed: direction verified, magnitude as ranged.
 >
 > Treat Metal's contended ratios as pessimistic (inferred).
 
-## Toolchain and source state (verified, `bench/results/2026-10-01/run*/env.txt`)
+## Toolchain and source state (verified, `bench/results/2026-10-01/runA/env.txt`, `bench/results/2026-10-01/runB/env.txt`, `bench/results/2026-10-01/runC/env.txt`)
 
 | item | value |
 | :-- | :-- |
