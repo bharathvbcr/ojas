@@ -158,10 +158,12 @@ fn the_call_table_covers_every_op() {
     // and `sequence_log_probs_{forward,backward}` (#284): compute ops named
     // nowhere in this file, so `refused` rises by four. 206 since `paged_kv_write`,
     // `paged_kv_attention_forward` and `linear_quant_forward` (#229): compute
-    // ops, all polled, so `refused` rises by three.
+    // ops, all polled, so `refused` rises by three. 207 since
+    // `to_fp8_e4m3_scaled`: a polled FP8 conversion op like `to_fp8_e4m3`, so
+    // `refused` rises by one.
     assert_eq!(
         ops.len(),
-        206,
+        207,
         "op count changed: pin the new op's admission"
     );
 }
@@ -268,8 +270,9 @@ fn a_tripped_gate_refuses_polling_ops_without_repolling_and_keeps_commit_ops_ope
     // `cached_attention_masked_forward`, #298's two `log_sigmoid` ops, and
     // #293's two `swiglu` ops, and #284's four `softplus`/`sequence_log_probs`
     // ops, and #229's `paged_kv_write`, `paged_kv_attention_forward` and
-    // `linear_quant_forward` that is 206 - 3 = 203 refused in this sweep order.
-    assert_eq!(refused, 203);
+    // `linear_quant_forward`, and `to_fp8_e4m3_scaled`, that is 207 - 3 = 204
+    // refused in this sweep order.
+    assert_eq!(refused, 204);
     assert_eq!(
         polls.load(Ordering::SeqCst),
         1,

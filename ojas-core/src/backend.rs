@@ -1676,6 +1676,42 @@ pub fn refuse_bf16_pointwise(op: &'static str, operands: &[&Tensor]) -> Result<(
     Ok(())
 }
 
+/// Refuse a `Bf16` or `F16` operand on a pointwise, residual, RoPE, or
+/// data-movement op on a backend that does not implement native half-precision
+/// kernels for that op: [`OjasError::Dtype`] naming `op`, expecting `F32`,
+/// before allocating or mutating buffers.
+pub fn refuse_half_pointwise(op: &'static str, operands: &[&Tensor]) -> Result<(), OjasError> {
+    for t in operands {
+        if matches!(t.dtype(), DType::Bf16 | DType::F16) {
+            return Err(OjasError::Dtype {
+                op,
+                expected: DType::F32,
+                got: t.dtype(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Refuse an `F16` operand on a pointwise, RoPE, or data-movement op on a
+/// backend that runs that op on `F32` and `Bf16` only: [`OjasError::Dtype`]
+/// naming `op`, expecting `F32`, before allocating or mutating buffers. The
+/// core validators admit `F16` on these ops for backends with native `F16`
+/// kernels; this keeps the others fail-closed instead of returning a widened
+/// `F32` result.
+pub fn refuse_f16_pointwise(op: &'static str, operands: &[&Tensor]) -> Result<(), OjasError> {
+    for t in operands {
+        if t.dtype() == DType::F16 {
+            return Err(OjasError::Dtype {
+                op,
+                expected: DType::F32,
+                got: DType::F16,
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Residency, numerics, casts, and the autocast region.
 pub trait BackendCore {
     /// Executes or returns id.
@@ -1939,6 +1975,19 @@ pub trait BackendCore {
         false
     }
 
+    /// Whether this backend computes matmul-class ops natively on 1-byte
+    /// `DType::Fp8E4M3` storage with device-resident delayed scaling factors
+    /// (for example cuBLASLt `CUDA_R_8F_E4M3` tensor-core GEMM on `sm_89`/`sm_90`)
+    /// without host readbacks or `F32` emulation passes.
+    ///
+    /// When `true`, [`crate::Autocast`] in [`AutocastMode::Fp8`] quantizes
+    /// operands and outputs via [`Self::to_fp8_e4m3_scaled`] into 1-byte
+    /// `DType::Fp8E4M3` buffers instead of calling `scan_f32_grads` and
+    /// `cast_fp8_e4m3`.
+    fn native_fp8_compute(&self) -> bool {
+        false
+    }
+
     /// A new `Bf16` tensor holding `tensor`'s `F32` values rounded to nearest
     /// even ([`f32_to_bf16`]), on the same backend.
     ///
@@ -2079,6 +2128,21 @@ pub trait BackendCore {
     fn to_fp8_e5m2(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
         let _ = tensor;
         Err(unsupported_op(self.id(), "to_fp8_e5m2"))
+    }
+
+    /// Quantize an `F32` tensor to 1-byte `DType::Fp8E4M3` using this backend's
+    /// device-resident delayed scaling state for `key`, updating the per-tensor
+    /// `amax` history and finiteness state asynchronously on the device without
+    /// host readbacks.
+    ///
+    /// [`crate::Autocast`] calls it only when [`Self::native_fp8_compute`] is
+    /// `true`. The default fails closed with [`OjasError::Unsupported`]. The
+    /// CPU reference keeps no scaling state: it ignores `key` and returns
+    /// [`Self::to_fp8_e4m3`] (unit scale, finite values beyond ±448 saturate),
+    /// which is why it reports `native_fp8_compute() == false`.
+    fn to_fp8_e4m3_scaled(&self, key: &str, tensor: &Tensor) -> Result<Tensor, OjasError> {
+        let _ = (key, tensor);
+        Err(unsupported_op(self.id(), "to_fp8_e4m3_scaled"))
     }
 
     /// Enter an autocast region.
@@ -5294,6 +5358,7 @@ macro_rules! with_backend_methods {
             pure fn bf16_operands(&self) -> bool;
             pure fn native_bf16_compute(&self) -> bool;
             pure fn native_f16_compute(&self) -> bool;
+            pure fn native_fp8_compute(&self) -> bool;
             op fn to_bf16(&self, tensor: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn to_f16(&self, tensor: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn to_f32(&self, tensor: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
@@ -5301,6 +5366,7 @@ macro_rules! with_backend_methods {
             op fn cast_fp8_e5m2(&self, tensor: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn to_fp8_e4m3(&self, tensor: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn to_fp8_e5m2(&self, tensor: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
+            op fn to_fp8_e4m3_scaled(&self, key: &str, tensor: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn autocast_region(&self, mode: $crate::AutocastMode) -> Result<$crate::AutocastGuard, $crate::OjasError>;
             pure fn autocast_mode(&self) -> Result<$crate::AutocastMode, $crate::OjasError>;
             pure fn step_fp8_scaling(&self) -> Result<(), $crate::OjasError>;
@@ -5403,6 +5469,7 @@ macro_rules! emit_in_group {
     (core, bf16_operands, $($then:tt)*) => { $($then)* };
     (core, native_bf16_compute, $($then:tt)*) => { $($then)* };
     (core, native_f16_compute, $($then:tt)*) => { $($then)* };
+    (core, native_fp8_compute, $($then:tt)*) => { $($then)* };
     (core, autocast_region, $($then:tt)*) => { $($then)* };
     (core, autocast_mode, $($then:tt)*) => { $($then)* };
     (core, step_fp8_scaling, $($then:tt)*) => { $($then)* };
@@ -5415,6 +5482,7 @@ macro_rules! emit_in_group {
     (core, cast_fp8_e5m2, $($then:tt)*) => { $($then)* };
     (core, to_fp8_e4m3, $($then:tt)*) => { $($then)* };
     (core, to_fp8_e5m2, $($then:tt)*) => { $($then)* };
+    (core, to_fp8_e4m3_scaled, $($then:tt)*) => { $($then)* };
     (core, optimizer_scratch_bytes, $($then:tt)*) => { $($then)* };
     (core, execute_ir, $($then:tt)*) => { $($then)* };
     (float, permute, $($then:tt)*) => { $($then)* };
@@ -6583,6 +6651,9 @@ pub(crate) mod tests {
         fn native_f16_compute(&self) -> bool {
             true
         }
+        fn native_fp8_compute(&self) -> bool {
+            true
+        }
         fn optimizer_scratch_bytes(
             &self,
             _: OptimizerKind,
@@ -6908,6 +6979,7 @@ pub(crate) mod tests {
             op(backend.cast_fp8_e5m2(&t)),
             op(backend.to_fp8_e4m3(&t)),
             op(backend.to_fp8_e5m2(&t)),
+            op(backend.to_fp8_e4m3_scaled("k", &t)),
             op(backend.autocast_region(AutocastMode::Off).map(drop)),
             op(backend.autocast_mode().map(drop)),
             op(backend.step_fp8_scaling()),
@@ -7119,6 +7191,7 @@ pub(crate) mod tests {
             "cast_fp8_e5m2",
             "to_fp8_e4m3",
             "to_fp8_e5m2",
+            "to_fp8_e4m3_scaled",
             "autocast_region",
             "autocast_mode",
             "step_fp8_scaling",
@@ -7133,6 +7206,7 @@ pub(crate) mod tests {
             "bf16_operands",
             "native_bf16_compute",
             "native_f16_compute",
+            "native_fp8_compute",
         ];
         let mut called: Vec<&str> = expected.iter().chain(&accessors).copied().collect();
         let mut listed: Vec<&str> = crate::BACKEND_METHODS.to_vec();
@@ -7173,6 +7247,10 @@ pub(crate) mod tests {
             backend.native_f16_compute(),
             "native_f16_compute did not reach inner"
         );
+        assert!(
+            backend.native_fp8_compute(),
+            "native_fp8_compute did not reach inner"
+        );
         assert!(std::ptr::eq(backend.budget(), budget));
         // The four accessors plus every op above.
         accessors.len() + reached.len()
@@ -7202,6 +7280,7 @@ pub(crate) mod tests {
                     "bf16_operands",
                     "native_bf16_compute",
                     "native_f16_compute",
+                    "native_fp8_compute",
                     "autocast_region",
                     "autocast_mode",
                     "step_fp8_scaling",
@@ -7214,6 +7293,7 @@ pub(crate) mod tests {
                     "cast_fp8_e5m2",
                     "to_fp8_e4m3",
                     "to_fp8_e5m2",
+                    "to_fp8_e4m3_scaled",
                     "optimizer_scratch_bytes",
                     "execute_ir",
                 ],
@@ -7730,6 +7810,10 @@ pub(crate) mod tests {
         refused(
             backend.chunked_gdn_backward(gdn, &q, &q, None).map(drop),
             "chunked_gdn_backward",
+        );
+        refused(
+            backend.to_fp8_e4m3_scaled("k", &x).map(drop),
+            "to_fp8_e4m3_scaled",
         );
         refused(backend.swiglu_forward(&x, &x).map(drop), "swiglu_forward");
         refused(

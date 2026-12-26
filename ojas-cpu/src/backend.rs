@@ -303,6 +303,17 @@ impl CpuBackend {
     ) -> Result<Tensor, OjasError> {
         const OP: &str = "rms_norm_forward";
         let exec = self.exec();
+        if input.dtype() == DType::Bf16 {
+            return crate::bf16_ops::rms_norm_forward_bf16(
+                OP,
+                &self.budget,
+                exec,
+                dims,
+                input,
+                weight,
+                eps,
+            );
+        }
         let [x, w] = f32_operands(OP, exec, [input, weight])?;
         rms_forward(OP, &self.budget, exec, x, w, dims, eps, input.shape())
     }
@@ -318,6 +329,18 @@ impl CpuBackend {
     ) -> Result<(Tensor, Tensor), OjasError> {
         const OP: &str = "rms_norm_backward";
         let exec = self.exec();
+        if input.dtype() == DType::Bf16 {
+            return crate::bf16_ops::rms_norm_backward_bf16(
+                OP,
+                &self.budget,
+                exec,
+                dims,
+                input,
+                weight,
+                grad_output,
+                eps,
+            );
+        }
         let ins = f32_operands(OP, exec, [input, weight, grad_output])?;
         let shapes = [input.shape(), weight.shape()];
         let [grad_x, grad_w] = fill_outs(OP, &self.budget, self.exec(), shapes, |grads| {
@@ -711,11 +734,17 @@ impl BackendCore for CpuBackend {
         }
         Ok(out)
     }
+
+    /// No device scaling state on the host: unit scale, `key` ignored. Autocast
+    /// never routes here (`native_fp8_compute()` is `false`).
+    fn to_fp8_e4m3_scaled(&self, _key: &str, tensor: &Tensor) -> Result<Tensor, OjasError> {
+        self.to_fp8_e4m3(tensor)
+    }
 }
 
 impl BackendFloat for CpuBackend {
     fn permute(&self, input: &Tensor, dims: &[usize]) -> Result<Tensor, OjasError> {
-        if input.dtype() == DType::Bf16 {
+        if matches!(input.dtype(), DType::Bf16 | DType::F16) {
             let out_shape = ojas_core::shapes::permute_dims(input, dims)?;
             return crate::bf16_ops::permute_bf16(
                 "permute",
@@ -786,7 +815,7 @@ impl BackendFloat for CpuBackend {
         const OP: &str = "silu_backward";
         silu_backward_dims(input, grad_output)?;
         let exec = self.exec();
-        if input.dtype() == DType::Bf16 {
+        if matches!(input.dtype(), DType::Bf16 | DType::F16) {
             return crate::bf16_ops::silu_backward_bf16(OP, &self.budget, exec, input, grad_output);
         }
         let [x, gy] = f32_operands(OP, exec, [input, grad_output])?;
@@ -956,7 +985,7 @@ impl BackendFloat for CpuBackend {
     fn gelu_erf_backward(&self, input: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
         const OP: &str = "gelu_erf_backward";
         gelu_erf_backward_dims(input, grad_output)?;
-        if input.dtype() == DType::Bf16 {
+        if matches!(input.dtype(), DType::Bf16 | DType::F16) {
             return crate::bf16_ops::gelu_erf_backward_bf16(
                 OP,
                 &self.budget,
@@ -993,7 +1022,7 @@ impl BackendFloat for CpuBackend {
     fn relu_backward(&self, input: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
         const OP: &str = "relu_backward";
         relu_backward_dims(input, grad_output)?;
-        if input.dtype() == DType::Bf16 {
+        if matches!(input.dtype(), DType::Bf16 | DType::F16) {
             return crate::bf16_ops::relu_backward_bf16(
                 OP,
                 &self.budget,
@@ -1071,7 +1100,10 @@ impl BackendFloat for CpuBackend {
 
     fn concat(&self, inputs: &[&Tensor], axis: usize) -> Result<Tensor, OjasError> {
         let dims = concat_dims(inputs, axis)?;
-        if inputs.first().is_some_and(|t| t.dtype() == DType::Bf16) {
+        if inputs
+            .first()
+            .is_some_and(|t| matches!(t.dtype(), DType::Bf16 | DType::F16))
+        {
             return crate::bf16_ops::concat_bf16("concat", &self.budget, self.exec(), inputs, dims);
         }
         concat("concat", &self.budget, self.exec(), inputs, dims)
@@ -1085,7 +1117,7 @@ impl BackendFloat for CpuBackend {
         len: usize,
     ) -> Result<Tensor, OjasError> {
         let dims = slice_dims(input, axis, start, len)?;
-        if input.dtype() == DType::Bf16 {
+        if matches!(input.dtype(), DType::Bf16 | DType::F16) {
             return crate::bf16_ops::slice_bf16("slice", &self.budget, self.exec(), input, dims);
         }
         slice("slice", &self.budget, self.exec(), input, dims)
@@ -1100,7 +1132,7 @@ impl BackendFloat for CpuBackend {
     ) -> Result<Tensor, OjasError> {
         const OP: &str = "slice_backward";
         let dims = slice_backward_dims(grad_output, in_shape, axis, start)?;
-        if grad_output.dtype() == DType::Bf16 {
+        if matches!(grad_output.dtype(), DType::Bf16 | DType::F16) {
             return crate::bf16_ops::slice_backward_bf16(
                 OP,
                 &self.budget,
@@ -1475,7 +1507,7 @@ impl BackendFloat for CpuBackend {
     ) -> Result<Tensor, OjasError> {
         const OP: &str = "gelu_tanh_backward";
         gelu_tanh_backward_dims(input, grad_output)?;
-        if input.dtype() == DType::Bf16 {
+        if matches!(input.dtype(), DType::Bf16 | DType::F16) {
             return crate::bf16_ops::gelu_tanh_backward_bf16(
                 OP,
                 &self.budget,
@@ -1942,7 +1974,7 @@ impl BackendModule for CpuBackend {
         const OP: &str = "rope_half_split_forward";
         let dims = rope_half_split_forward_dims(x, cos, sin)?;
         let exec = self.exec();
-        if x.dtype() == DType::Bf16 {
+        if matches!(x.dtype(), DType::Bf16 | DType::F16) {
             return crate::bf16_ops::rope_half_split_bf16(
                 OP,
                 &self.budget,
@@ -1965,7 +1997,7 @@ impl BackendModule for CpuBackend {
         const OP: &str = "rope_half_split_backward";
         let dims = rope_half_split_backward_dims(grad_output, cos, sin)?;
         let exec = self.exec();
-        if grad_output.dtype() == DType::Bf16 {
+        if matches!(grad_output.dtype(), DType::Bf16 | DType::F16) {
             return crate::bf16_ops::rope_half_split_bf16(
                 OP,
                 &self.budget,
@@ -2029,21 +2061,30 @@ impl BackendModule for CpuBackend {
         eps: f32,
     ) -> Result<(Tensor, Tensor, Tensor), OjasError> {
         let (qd, kd, vd) = rms_qkv_norm_forward_dims(q, k, v, q_weight, k_weight, eps)?;
+        let make_ones = |dim: usize, dtype: DType| -> Result<Tensor, OjasError> {
+            if dtype == DType::Bf16 {
+                let mut s = Scratch::<u16>::try_alloc(dim, &self.budget)?;
+                s.as_mut_slice().fill(ojas_core::f32_to_bf16(1.0));
+                Tensor::from_half_scratch(s, DType::Bf16, &[dim])
+            } else {
+                Tensor::from_f32(&vec![1.0; dim], &[dim], &self.budget)
+            }
+        };
         let qn = match q_weight {
             Some(w) => self.rms_norm_fwd(qd, q, w, eps)?,
             None => {
-                let ones = Tensor::from_f32(&vec![1.0; qd.dim], &[qd.dim], &self.budget)?;
+                let ones = make_ones(qd.dim, q.dtype())?;
                 self.rms_norm_fwd(qd, q, &ones, eps)?
             }
         };
         let kn = match k_weight {
             Some(w) => self.rms_norm_fwd(kd, k, w, eps)?,
             None => {
-                let ones = Tensor::from_f32(&vec![1.0; kd.dim], &[kd.dim], &self.budget)?;
+                let ones = make_ones(kd.dim, k.dtype())?;
                 self.rms_norm_fwd(kd, k, &ones, eps)?
             }
         };
-        let v_ones = Tensor::from_f32(&vec![1.0; vd.dim], &[vd.dim], &self.budget)?;
+        let v_ones = make_ones(vd.dim, v.dtype())?;
         let vn = self.rms_norm_fwd(vd, v, &v_ones, eps)?;
         Ok((qn, kn, vn))
     }
@@ -2363,7 +2404,7 @@ impl BackendModule for CpuBackend {
         const OP: &str = "swiglu_forward";
         ojas_core::shapes::swiglu_forward_dims(gate, up)?;
         let exec = self.exec();
-        if gate.dtype() == DType::Bf16 {
+        if matches!(gate.dtype(), DType::Bf16 | DType::F16) {
             return crate::bf16_ops::swiglu_forward_bf16(OP, &self.budget, exec, gate, up);
         }
         let [g, u] = f32_operands(OP, exec, [gate, up])?;
@@ -2379,7 +2420,7 @@ impl BackendModule for CpuBackend {
         const OP: &str = "swiglu_backward";
         ojas_core::shapes::swiglu_backward_dims(gate, up, grad_output)?;
         let exec = self.exec();
-        if gate.dtype() == DType::Bf16 {
+        if matches!(gate.dtype(), DType::Bf16 | DType::F16) {
             return crate::bf16_ops::swiglu_backward_bf16(
                 OP,
                 &self.budget,
@@ -2466,6 +2507,18 @@ impl BackendModule for CpuBackend {
         const OP: &str = "gated_rms_norm_forward";
         let dims = gated_rms_norm_forward_dims(input, gate, weight, eps)?;
         let exec = self.exec();
+        if input.dtype() == DType::Bf16 {
+            return crate::bf16_ops::gated_rms_norm_forward_bf16(
+                OP,
+                &self.budget,
+                exec,
+                dims,
+                input,
+                gate,
+                weight,
+                eps,
+            );
+        }
         let ins = f32_operands(OP, exec, [input, gate, weight])?;
         gated_rms_forward(OP, &self.budget, exec, dims, ins, eps, input.shape())
     }
@@ -2481,6 +2534,19 @@ impl BackendModule for CpuBackend {
         const OP: &str = "gated_rms_norm_backward";
         let dims = gated_rms_norm_backward_dims(input, gate, weight, grad_output, eps)?;
         let exec = self.exec();
+        if input.dtype() == DType::Bf16 {
+            return crate::bf16_ops::gated_rms_norm_backward_bf16(
+                OP,
+                &self.budget,
+                exec,
+                dims,
+                input,
+                gate,
+                weight,
+                grad_output,
+                eps,
+            );
+        }
         let ins = f32_operands(OP, exec, [input, gate, weight, grad_output])?;
         let shapes = [input.shape(), gate.shape(), weight.shape()];
         let (input, gate, weight) =
@@ -2501,7 +2567,7 @@ impl BackendModule for CpuBackend {
         const OP: &str = "rope_partial_forward";
         let dims = rope_partial_forward_dims(x, cos, sin)?;
         let exec = self.exec();
-        if x.dtype() == DType::Bf16 {
+        if matches!(x.dtype(), DType::Bf16 | DType::F16) {
             return crate::bf16_ops::rope_partial_bf16(
                 OP,
                 &self.budget,
@@ -2524,7 +2590,7 @@ impl BackendModule for CpuBackend {
         const OP: &str = "rope_partial_backward";
         let dims = rope_partial_backward_dims(grad_output, cos, sin)?;
         let exec = self.exec();
-        if grad_output.dtype() == DType::Bf16 {
+        if matches!(grad_output.dtype(), DType::Bf16 | DType::F16) {
             return crate::bf16_ops::rope_partial_bf16(
                 OP,
                 &self.budget,
@@ -2797,7 +2863,7 @@ impl BackendModule for CpuBackend {
         const OP: &str = "rope_interleaved_forward";
         let dims = rope_interleaved_forward_dims(x, cos, sin)?;
         let exec = self.exec();
-        if x.dtype() == DType::Bf16 {
+        if matches!(x.dtype(), DType::Bf16 | DType::F16) {
             return crate::bf16_ops::rope_interleaved_bf16(
                 OP,
                 &self.budget,
@@ -2820,7 +2886,7 @@ impl BackendModule for CpuBackend {
         const OP: &str = "rope_interleaved_backward";
         let dims = rope_interleaved_backward_dims(grad_output, cos, sin)?;
         let exec = self.exec();
-        if grad_output.dtype() == DType::Bf16 {
+        if matches!(grad_output.dtype(), DType::Bf16 | DType::F16) {
             return crate::bf16_ops::rope_interleaved_bf16(
                 OP,
                 &self.budget,
@@ -2853,6 +2919,18 @@ impl BackendModule for CpuBackend {
     ) -> Result<Tensor, OjasError> {
         const OP: &str = "layer_norm_forward";
         let dims = layer_norm_forward_dims(input, weight, bias, eps)?;
+        if input.dtype() == DType::Bf16 {
+            return crate::bf16_ops::layer_norm_forward_bf16(
+                OP,
+                &self.budget,
+                self.exec(),
+                dims,
+                input,
+                weight,
+                bias,
+                eps,
+            );
+        }
         let [x, w, b] = f32_operands(OP, self.exec(), [input, weight, bias])?;
         layer_norm_forward(
             OP,
@@ -2878,6 +2956,19 @@ impl BackendModule for CpuBackend {
         const OP: &str = "layer_norm_backward";
         let dims = layer_norm_backward_dims(input, weight, bias, grad_output, eps)?;
         let exec = self.exec();
+        if input.dtype() == DType::Bf16 {
+            return crate::bf16_ops::layer_norm_backward_bf16(
+                OP,
+                &self.budget,
+                exec,
+                dims,
+                input,
+                weight,
+                bias,
+                grad_output,
+                eps,
+            );
+        }
         // `bias` is read for its shape only, but scanned as every operand is.
         let [x, w, _, gy] = f32_operands(OP, exec, [input, weight, bias, grad_output])?;
         let shapes = [input.shape(), weight.shape(), bias.shape()];

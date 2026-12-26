@@ -1348,6 +1348,7 @@ pub const AUTOCAST_DTYPE_BOUNDARY_POLICY: &[(&str, AutocastDtypeBoundary)] = &[
     ("cast_fp8_e5m2", AutocastDtypeBoundary::ControlOrCast),
     ("to_fp8_e4m3", AutocastDtypeBoundary::ControlOrCast),
     ("to_fp8_e5m2", AutocastDtypeBoundary::ControlOrCast),
+    ("to_fp8_e4m3_scaled", AutocastDtypeBoundary::ControlOrCast),
     ("autocast_region", AutocastDtypeBoundary::ControlOrCast),
 ];
 
@@ -1669,9 +1670,9 @@ impl<B: Backend> Autocast<B> {
         Ok(Operand::Same(tensor))
     }
 
-    /// For a 2-operand native-bf16 op: if both operands have the same dtype,
-    /// pass both through with zero `to_f32` calls. If mixed (`F32` and `Bf16`),
-    /// widen any autocast-emitted `Bf16` operand to `F32`.
+    /// For a 2-operand native-half op: if both operands have the same dtype
+    /// (`F32`, `Bf16`, or `F16`), pass both through with zero `to_f32` calls.
+    /// If mixed, widen any autocast-emitted half operand to `F32`.
     fn align_pointwise_2<'a>(
         &self,
         a: &'a Tensor,
@@ -1684,8 +1685,8 @@ impl<B: Backend> Autocast<B> {
         }
     }
 
-    /// For a 3-operand native-bf16 op: pass through when all dtypes match,
-    /// otherwise widen any autocast-emitted `Bf16` operand to `F32`.
+    /// For a 3-operand native-half op: pass through when all dtypes match,
+    /// otherwise widen any autocast-emitted half operand to `F32`.
     fn align_pointwise_3<'a>(
         &self,
         a: &'a Tensor,
@@ -1704,21 +1705,27 @@ impl<B: Backend> Autocast<B> {
     }
 
     /// An operand of a matmul-class op that requires `F32` storage: an
-    /// autocast-emitted `DType::Bf16`/`DType::F16` tensor is widened to `F32`
-    /// (preserving its compute tag) via `to_f32`; an already-rounded `F32`
-    /// tensor or an operand outside a region passes through as it is;
-    /// otherwise a rounded 4-byte `F32` copy (`cast_bf16`, `cast_f16`, or
-    /// delayed-scaled FP8 keyed by `key`).
+    /// autocast-emitted `DType::Bf16`/`DType::F16`/`DType::Fp8E4M3` tensor is
+    /// widened to `F32` (preserving its compute tag) via `to_f32`; an
+    /// already-rounded `F32` tensor or an operand outside a region passes
+    /// through as it is; otherwise a rounded 4-byte `F32` copy (`cast_bf16`,
+    /// `cast_f16`, or delayed-scaled FP8 keyed by `key`).
     fn prep_keyed<'a>(&self, key: &str, tensor: &'a Tensor) -> Result<Operand<'a>, OjasError> {
         let mode = self.active_mode()?;
-        if matches!(tensor.dtype(), DType::Bf16 | DType::F16) {
+        if matches!(tensor.dtype(), DType::Bf16 | DType::F16 | DType::Fp8E4M3) {
             return self.ensure_f32(tensor);
         }
         match HalfPrecision::from_mode(mode) {
             None => Ok(Operand::Same(tensor)),
             Some(HalfPrecision::Fp8E4M3) => {
-                if tensor.dtype() == DType::Fp8E4M3 || tensor.compute_tag() == COMPUTE_FP8_E4M3 {
+                if tensor.compute_tag() == COMPUTE_FP8_E4M3 {
                     return Ok(Operand::Same(tensor));
+                }
+                if self.native_compute(HalfPrecision::Fp8E4M3) {
+                    let quantized = self.round_fp8_native_scaled(key, tensor)?;
+                    let widened = self.inner.to_f32(&quantized)?;
+                    widened.set_compute_tag(COMPUTE_FP8_E4M3);
+                    return Ok(Operand::Rounded(widened));
                 }
                 Ok(Operand::Rounded(self.round_fp8_scaled(key, tensor)?))
             }
@@ -1731,16 +1738,28 @@ impl<B: Backend> Autocast<B> {
         }
     }
 
-    /// An operand of a matmul-class op that accepts 2-byte half storage
-    /// (`DType::Bf16` or `DType::F16`): inside a region, rounds to the region's
-    /// precision (routing [`AutocastMode::Fp8`] operands through delayed
-    /// per-tensor scaling keyed by `key`); outside one, as it is.
+    /// An operand of a matmul-class op that accepts native low-precision storage
+    /// (`DType::Bf16`, `DType::F16`, or 1-byte `DType::Fp8E4M3`): inside a
+    /// region, rounds to the region's precision (routing [`AutocastMode::Fp8`]
+    /// operands through device-resident scaled 1-byte FP8 quantization when
+    /// `native_fp8_compute()` is enabled, or host-emulated delayed scaling
+    /// otherwise); outside one, as it is.
     fn prep_bf16_keyed<'a>(&self, key: &str, tensor: &'a Tensor) -> Result<Operand<'a>, OjasError> {
         match HalfPrecision::from_mode(self.active_mode()?) {
             None => Ok(Operand::Same(tensor)),
-            // FP8 has no 2-byte storage path: the operand is prepared as
-            // `prep_keyed` prepares an F32-only operand.
-            Some(HalfPrecision::Fp8E4M3) => self.prep_keyed(key, tensor),
+            Some(HalfPrecision::Fp8E4M3) => {
+                if self.native_compute(HalfPrecision::Fp8E4M3) {
+                    if tensor.dtype() == DType::Fp8E4M3 {
+                        return Ok(Operand::Same(tensor));
+                    }
+                    let f32_src = self.ensure_f32(tensor)?;
+                    Ok(Operand::Rounded(
+                        self.round_fp8_native_scaled(key, &f32_src)?,
+                    ))
+                } else {
+                    self.prep_keyed(key, tensor)
+                }
+            }
             Some(p) => self.prep_rounded(p, tensor),
         }
     }
@@ -1749,8 +1768,7 @@ impl<B: Backend> Autocast<B> {
         match p {
             HalfPrecision::Bf16 => self.inner.native_bf16_compute(),
             HalfPrecision::F16 => self.inner.native_f16_compute(),
-            // FP8 compute is emulated: `F32` storage rounded by `cast_fp8_e4m3`.
-            HalfPrecision::Fp8E4M3 => false,
+            HalfPrecision::Fp8E4M3 => self.inner.native_fp8_compute(),
         }
     }
 
@@ -1784,6 +1802,15 @@ impl<B: Backend> Autocast<B> {
     ) -> Result<Operand<'a>, OjasError> {
         if p == HalfPrecision::Fp8E4M3 {
             self.pass()?;
+            if self.native_compute(HalfPrecision::Fp8E4M3) {
+                if tensor.dtype() == DType::Fp8E4M3 {
+                    return Ok(Operand::Same(tensor));
+                }
+                let f32_src = self.ensure_f32(tensor)?;
+                return Ok(Operand::Rounded(
+                    self.round_fp8_native_scaled(key, &f32_src)?,
+                ));
+            }
             if matches!(tensor.dtype(), DType::Bf16 | DType::F16) {
                 return self.ensure_f32(tensor);
             }
@@ -1793,6 +1820,15 @@ impl<B: Backend> Autocast<B> {
             return Ok(Operand::Rounded(self.round_fp8_scaled(key, tensor)?));
         }
         self.prep_rounded(p, tensor)
+    }
+
+    /// Quantize `tensor` to 1-byte `DType::Fp8E4M3` via the inner backend's
+    /// fused device-resident delayed scaling op (`to_fp8_e4m3_scaled`), tagging
+    /// the output with `COMPUTE_FP8_E4M3`.
+    fn round_fp8_native_scaled(&self, key: &str, tensor: &Tensor) -> Result<Tensor, OjasError> {
+        let quantized = self.inner.to_fp8_e4m3_scaled(key, tensor)?;
+        quantized.set_compute_tag(COMPUTE_FP8_E4M3);
+        Ok(quantized)
     }
 
     /// Measure `tensor`'s `amax` via `BackendCore::scan_f32_grads`, record it in
@@ -1863,7 +1899,8 @@ impl<B: Backend> Autocast<B> {
 
     /// Emit a matmul-class output in the active region's precision, routing
     /// [`AutocastMode::Fp8`] outputs through delayed per-tensor scaling keyed
-    /// by `key`.
+    /// by `key` (1-byte `DType::Fp8E4M3` with device-resident scale when
+    /// `native_fp8_compute()` is enabled, or host-emulated `F32` otherwise).
     fn emit_keyed(&self, key: &str, tensor: Tensor) -> Result<Tensor, OjasError> {
         match HalfPrecision::from_mode(self.active_mode()?) {
             None => Ok(tensor),
@@ -1871,6 +1908,9 @@ impl<B: Backend> Autocast<B> {
                 if tensor.dtype() == DType::Fp8E4M3 {
                     tensor.set_compute_tag(COMPUTE_FP8_E4M3);
                     return Ok(tensor);
+                }
+                if self.native_compute(HalfPrecision::Fp8E4M3) {
+                    return self.round_fp8_native_scaled(key, &tensor);
                 }
                 if tensor.compute_tag() == COMPUTE_FP8_E4M3 {
                     return Ok(tensor);
@@ -1881,13 +1921,12 @@ impl<B: Backend> Autocast<B> {
         }
     }
 
-    /// Emit a matmul-class output for an op with 2-byte half storage support,
-    /// routing [`AutocastMode::Fp8`] outputs through delayed per-tensor scaling
-    /// keyed by `key`.
+    /// Emit a matmul-class output for an op with native low-precision storage
+    /// support, routing [`AutocastMode::Fp8`] outputs through delayed
+    /// per-tensor scaling keyed by `key`.
     fn emit_bf16_keyed(&self, key: &str, tensor: Tensor) -> Result<Tensor, OjasError> {
         match HalfPrecision::from_mode(self.active_mode()?) {
             None => Ok(tensor),
-            // As `prep_bf16_keyed`: FP8 outputs are emitted via `emit_keyed`.
             Some(HalfPrecision::Fp8E4M3) => self.emit_keyed(key, tensor),
             Some(p) => self.emit_rounded(p, tensor),
         }
@@ -1922,6 +1961,9 @@ impl<B: Backend> Autocast<B> {
             if tensor.dtype() == DType::Fp8E4M3 {
                 tensor.set_compute_tag(COMPUTE_FP8_E4M3);
                 return Ok(tensor);
+            }
+            if self.native_compute(HalfPrecision::Fp8E4M3) {
+                return self.round_fp8_native_scaled(key, &tensor);
             }
             if tensor.compute_tag() == COMPUTE_FP8_E4M3 {
                 return Ok(tensor);
@@ -2101,6 +2143,10 @@ impl<B: Backend> BackendCore for Autocast<B> {
         self.inner.native_f16_compute()
     }
 
+    fn native_fp8_compute(&self) -> bool {
+        self.inner.native_fp8_compute()
+    }
+
     fn to_bf16(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
         self.pass()?;
         self.inner.to_bf16(tensor)
@@ -2145,9 +2191,31 @@ impl<B: Backend> BackendCore for Autocast<B> {
         self.inner.to_fp8_e5m2(tensor)
     }
 
+    fn to_fp8_e4m3_scaled(&self, key: &str, tensor: &Tensor) -> Result<Tensor, OjasError> {
+        self.pass()?;
+        self.inner.to_fp8_e4m3_scaled(key, tensor)
+    }
+
     fn autocast_region(&self, mode: AutocastMode) -> Result<AutocastGuard, OjasError> {
         if self.shared.depth.load(Ordering::Acquire) & POISON_BIT != 0 {
             return Err(OjasError::Poisoned);
+        }
+        if mode == AutocastMode::Fp8 {
+            // Native FP8 quantizes through `to_fp8_e4m3_scaled`; emulated FP8
+            // rounds through `cast_fp8_e4m3`. The capability, not the backend
+            // id, decides: a backend that advertises the cast may emulate.
+            let supported = self.inner.native_fp8_compute()
+                || self.inner.capabilities().supports("cast_fp8_e4m3");
+            if !supported {
+                return Err(OjasError::Unsupported {
+                    op: "autocast_region",
+                    detail: format!(
+                        "{:?} backend does not support AutocastMode::Fp8 \
+                         (missing native_fp8_compute / cast_fp8_e4m3 capability)",
+                        self.inner.id()
+                    ),
+                });
+            }
         }
         let thread = thread::current().id();
         let id = with_state(&self.shared, |state| {
@@ -5270,9 +5338,15 @@ mod tests {
         bf16_ops: bool,
         native_bf16: bool,
         native_f16: bool,
+        validate_pointwise: bool,
+        native_fp8: bool,
+        backend_id: BackendId,
+        fp8_cast_cap: bool,
         to_bf16_calls: AtomicU64,
         to_f16_calls: AtomicU64,
         cast_f16_calls: AtomicU64,
+        to_fp8_scaled_calls: AtomicU64,
+        scan_f32_grads_calls: AtomicU64,
         to_f32_calls: AtomicU64,
     }
 
@@ -5296,9 +5370,19 @@ mod tests {
                 bf16_ops: self.bf16_ops,
                 native_bf16: self.native_bf16,
                 native_f16: self.native_f16,
+                validate_pointwise: self.validate_pointwise,
+                native_fp8: self.native_fp8,
+                backend_id: self.backend_id,
+                fp8_cast_cap: self.fp8_cast_cap,
                 to_bf16_calls: AtomicU64::new(self.to_bf16_calls.load(Ordering::Relaxed)),
                 to_f16_calls: AtomicU64::new(self.to_f16_calls.load(Ordering::Relaxed)),
                 cast_f16_calls: AtomicU64::new(self.cast_f16_calls.load(Ordering::Relaxed)),
+                to_fp8_scaled_calls: AtomicU64::new(
+                    self.to_fp8_scaled_calls.load(Ordering::Relaxed),
+                ),
+                scan_f32_grads_calls: AtomicU64::new(
+                    self.scan_f32_grads_calls.load(Ordering::Relaxed),
+                ),
                 to_f32_calls: AtomicU64::new(self.to_f32_calls.load(Ordering::Relaxed)),
             }
         }
@@ -5324,9 +5408,15 @@ mod tests {
                 bf16_ops: false,
                 native_bf16: false,
                 native_f16: false,
+                validate_pointwise: false,
+                native_fp8: false,
+                backend_id: BackendId::Cpu,
+                fp8_cast_cap: true,
                 to_bf16_calls: AtomicU64::new(0),
                 to_f16_calls: AtomicU64::new(0),
                 cast_f16_calls: AtomicU64::new(0),
+                to_fp8_scaled_calls: AtomicU64::new(0),
+                scan_f32_grads_calls: AtomicU64::new(0),
                 to_f32_calls: AtomicU64::new(0),
             }
         }
@@ -5348,6 +5438,43 @@ mod tests {
         /// Report [`crate::BackendCore::native_f16_compute`].
         fn with_native_f16_compute(mut self) -> Self {
             self.native_f16 = true;
+            self
+        }
+
+        /// Enforce the real `ojas-core::shapes` / `ojas-core::spatial`
+        /// validators on all 16 pointwise, RoPE, and data-movement ops.
+        fn validating_pointwise(mut self) -> Self {
+            self.validate_pointwise = true;
+            self
+        }
+
+        fn alloc_validated(&self, dtype: DType, shape: &[usize]) -> Result<Tensor, OjasError> {
+            let n: usize = shape.iter().product();
+            match dtype {
+                DType::F32 => Tensor::from_f32(&vec![0.5; n], shape, &self.budget),
+                DType::Bf16 => Tensor::from_bf16_bits(&vec![0x3f00; n], shape, &self.budget),
+                DType::F16 => Tensor::from_f16_bits(&vec![0x3800; n], shape, &self.budget),
+                other => Err(OjasError::Dtype {
+                    op: "Rec::alloc_validated",
+                    expected: DType::F32,
+                    got: other,
+                }),
+            }
+        }
+
+        /// Report [`crate::BackendCore::native_fp8_compute`].
+        fn with_native_fp8_compute(mut self) -> Self {
+            self.native_fp8 = true;
+            self
+        }
+
+        fn with_backend_id(mut self, id: BackendId) -> Self {
+            self.backend_id = id;
+            self
+        }
+
+        fn without_fp8_cast_capability(mut self) -> Self {
+            self.fp8_cast_cap = false;
             self
         }
 
@@ -5374,6 +5501,14 @@ mod tests {
                 .map(|b| f16_to_f32(b).to_bits())
                 .unwrap_or(0);
         }
+        if tensor.dtype() == DType::Fp8E4M3 {
+            return tensor
+                .fp8_slice()
+                .ok()
+                .and_then(|values| values.first().copied())
+                .map(|b| crate::fp8_e4m3_to_f32(b).to_bits())
+                .unwrap_or(0);
+        }
         tensor
             .f32_slice()
             .ok()
@@ -5397,6 +5532,13 @@ mod tests {
         if tensor.dtype() == DType::F16 {
             let values = tensor.f16_slice()?;
             if values.iter().any(|&b| !f16_to_f32(b).is_finite()) {
+                return Err(OjasError::NonFinite { op });
+            }
+            return Ok(());
+        }
+        if tensor.dtype() == DType::Fp8E4M3 {
+            let values = tensor.fp8_slice()?;
+            if values.iter().any(|&b| !crate::fp8_e4m3_is_finite(b)) {
                 return Err(OjasError::NonFinite { op });
             }
             return Ok(());
@@ -5434,7 +5576,7 @@ mod tests {
 
     impl BackendCore for Rec {
         fn id(&self) -> BackendId {
-            BackendId::Cpu
+            self.backend_id
         }
 
         fn budget(&self) -> &Budget {
@@ -5443,6 +5585,28 @@ mod tests {
 
         fn numerics(&self) -> Numerics {
             self.numerics
+        }
+
+        fn capabilities(&self) -> crate::backend::BackendCapabilities {
+            if self.fp8_cast_cap {
+                crate::backend::BackendCapabilities {
+                    supported_ops: &["cast_fp8_e4m3"],
+                    exact_ops: &[],
+                    supported_dtypes: &[DType::F32, DType::Bf16, DType::F16],
+                    subnormals: crate::backend::SubnormalMode::Preserve,
+                }
+            } else {
+                crate::backend::BackendCapabilities::empty()
+            }
+        }
+
+        fn scan_f32_grads(
+            &self,
+            tensors: &[&Tensor],
+            norm: bool,
+        ) -> Result<Vec<crate::GradScanSummary>, OjasError> {
+            self.scan_f32_grads_calls.fetch_add(1, Ordering::Relaxed);
+            crate::lend::scan_f32_grads_by_lend(self, tensors, norm)
         }
 
         fn bf16_operands(&self) -> bool {
@@ -5455,6 +5619,20 @@ mod tests {
 
         fn native_f16_compute(&self) -> bool {
             self.native_f16
+        }
+
+        fn native_fp8_compute(&self) -> bool {
+            self.native_fp8
+        }
+
+        fn to_fp8_e4m3_scaled(&self, _key: &str, tensor: &Tensor) -> Result<Tensor, OjasError> {
+            self.to_fp8_scaled_calls.fetch_add(1, Ordering::Relaxed);
+            let bits: Vec<u8> = tensor
+                .f32_slice()?
+                .iter()
+                .map(|&v| crate::f32_to_fp8_e4m3(v))
+                .collect();
+            Tensor::from_fp8_bits(&bits, tensor.shape(), self.budget())
         }
 
         fn to_bf16(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
@@ -5492,6 +5670,11 @@ mod tests {
                     .map(|&b| bf16_to_f32(b))
                     .collect(),
                 DType::F16 => tensor.f16_slice()?.iter().map(|&b| f16_to_f32(b)).collect(),
+                DType::Fp8E4M3 => tensor
+                    .fp8_slice()?
+                    .iter()
+                    .map(|&b| crate::fp8_e4m3_to_f32(b))
+                    .collect(),
                 other => {
                     return Err(OjasError::Dtype {
                         op: "to_f32",
@@ -5533,6 +5716,10 @@ mod tests {
 
     impl BackendFloat for Rec {
         fn permute(&self, input: &Tensor, dims: &[usize]) -> Result<Tensor, OjasError> {
+            if self.validate_pointwise {
+                let out_shape = crate::shapes::permute_dims(input, dims)?;
+                return self.alloc_validated(input.dtype(), &out_shape);
+            }
             const OP: &str = "permute";
             let out_shape = permute_output_shape(OP, input.shape(), dims)?;
             let src = read_f32_or_bf16(input)?;
@@ -5570,6 +5757,10 @@ mod tests {
         }
 
         fn silu_backward(&self, input: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
+            if self.validate_pointwise {
+                crate::shapes::silu_backward_dims(input, grad_output)?;
+                return self.alloc_validated(input.dtype(), input.shape());
+            }
             let x = read_f32_or_bf16(input)?;
             let g = read_f32_or_bf16(grad_output)?;
             if x.len() != g.len() {
@@ -5656,7 +5847,11 @@ mod tests {
                 write_like(y.dtype(), &g, y.shape(), self.budget())?,
             ))
         }
-        fn concat(&self, inputs: &[&Tensor], _axis: usize) -> Result<Tensor, OjasError> {
+        fn concat(&self, inputs: &[&Tensor], axis: usize) -> Result<Tensor, OjasError> {
+            if self.validate_pointwise {
+                let dims = crate::shapes::concat_dims(inputs, axis)?;
+                return self.alloc_validated(inputs[0].dtype(), &dims.out_shape);
+            }
             let mut vals = Vec::new();
             for t in inputs {
                 vals.extend(read_f32_or_bf16(t)?);
@@ -5664,6 +5859,83 @@ mod tests {
             let dtype = inputs.first().map_or(DType::F32, |t| t.dtype());
             let n = vals.len();
             write_like(dtype, &vals, &[n], self.budget())
+        }
+
+        fn slice(
+            &self,
+            input: &Tensor,
+            axis: usize,
+            start: usize,
+            len: usize,
+        ) -> Result<Tensor, OjasError> {
+            if self.validate_pointwise {
+                let d = crate::shapes::slice_dims(input, axis, start, len)?;
+                return self.alloc_validated(input.dtype(), &d.out_shape);
+            }
+            let d = crate::shapes::slice_dims(input, axis, start, len)?;
+            let vals = read_f32_or_bf16(input)?;
+            let n: usize = d.out_shape.iter().product();
+            write_like(input.dtype(), &vals[..n], &d.out_shape, self.budget())
+        }
+
+        fn slice_backward(
+            &self,
+            grad_output: &Tensor,
+            in_shape: &[usize],
+            axis: usize,
+            start: usize,
+        ) -> Result<Tensor, OjasError> {
+            if self.validate_pointwise {
+                crate::shapes::slice_backward_dims(grad_output, in_shape, axis, start)?;
+                return self.alloc_validated(grad_output.dtype(), in_shape);
+            }
+            let d = crate::shapes::slice_backward_dims(grad_output, in_shape, axis, start)?;
+            let _ = read_f32_or_bf16(grad_output)?;
+            let n: usize = d.out_shape.iter().product();
+            write_like(
+                grad_output.dtype(),
+                &vec![0.0; n],
+                &d.out_shape,
+                self.budget(),
+            )
+        }
+
+        fn gelu_erf_backward(
+            &self,
+            input: &Tensor,
+            grad_output: &Tensor,
+        ) -> Result<Tensor, OjasError> {
+            if self.validate_pointwise {
+                crate::shapes::gelu_erf_backward_dims(input, grad_output)?;
+                return self.alloc_validated(input.dtype(), input.shape());
+            }
+            let _ = read_f32_or_bf16(input)?;
+            let g = read_f32_or_bf16(grad_output)?;
+            write_like(input.dtype(), &g, input.shape(), self.budget())
+        }
+
+        fn gelu_tanh_backward(
+            &self,
+            input: &Tensor,
+            grad_output: &Tensor,
+        ) -> Result<Tensor, OjasError> {
+            if self.validate_pointwise {
+                crate::shapes::gelu_tanh_backward_dims(input, grad_output)?;
+                return self.alloc_validated(input.dtype(), input.shape());
+            }
+            let _ = read_f32_or_bf16(input)?;
+            let g = read_f32_or_bf16(grad_output)?;
+            write_like(input.dtype(), &g, input.shape(), self.budget())
+        }
+
+        fn relu_backward(&self, input: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
+            if self.validate_pointwise {
+                crate::shapes::relu_backward_dims(input, grad_output)?;
+                return self.alloc_validated(input.dtype(), input.shape());
+            }
+            let _ = read_f32_or_bf16(input)?;
+            let g = read_f32_or_bf16(grad_output)?;
+            write_like(input.dtype(), &g, input.shape(), self.budget())
         }
 
         fn sigmoid_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
@@ -6195,6 +6467,39 @@ mod tests {
     }
 
     impl BackendModule for Rec {
+        fn swiglu_forward(&self, gate: &Tensor, up: &Tensor) -> Result<Tensor, OjasError> {
+            if self.validate_pointwise {
+                crate::shapes::swiglu_forward_dims(gate, up)?;
+                return self.alloc_validated(gate.dtype(), gate.shape());
+            }
+            let g = read_f32_or_bf16(gate)?;
+            let u = read_f32_or_bf16(up)?;
+            let vals: Vec<f32> = g.iter().zip(u.iter()).map(|(a, b)| a * b).collect();
+            write_like(gate.dtype(), &vals, gate.shape(), self.budget())
+        }
+
+        fn swiglu_backward(
+            &self,
+            gate: &Tensor,
+            up: &Tensor,
+            grad_output: &Tensor,
+        ) -> Result<(Tensor, Tensor), OjasError> {
+            if self.validate_pointwise {
+                crate::shapes::swiglu_backward_dims(gate, up, grad_output)?;
+                return Ok((
+                    self.alloc_validated(gate.dtype(), gate.shape())?,
+                    self.alloc_validated(up.dtype(), up.shape())?,
+                ));
+            }
+            let _ = read_f32_or_bf16(gate)?;
+            let _ = read_f32_or_bf16(up)?;
+            let g = read_f32_or_bf16(grad_output)?;
+            Ok((
+                write_like(gate.dtype(), &g, gate.shape(), self.budget())?,
+                write_like(up.dtype(), &g, up.shape(), self.budget())?,
+            ))
+        }
+
         fn embedding_forward(
             &self,
             table: &Tensor,
@@ -6430,6 +6735,10 @@ mod tests {
             cos: &Tensor,
             sin: &Tensor,
         ) -> Result<Tensor, OjasError> {
+            if self.validate_pointwise {
+                crate::shapes::rope_half_split_forward_dims(x, cos, sin)?;
+                return self.alloc_validated(x.dtype(), x.shape());
+            }
             let y = rope_apply(x, cos, sin, false)?;
             write_like(x.dtype(), &y, x.shape(), self.budget())
         }
@@ -6440,6 +6749,10 @@ mod tests {
             cos: &Tensor,
             sin: &Tensor,
         ) -> Result<Tensor, OjasError> {
+            if self.validate_pointwise {
+                crate::shapes::rope_half_split_backward_dims(grad_output, cos, sin)?;
+                return self.alloc_validated(grad_output.dtype(), grad_output.shape());
+            }
             let y = rope_apply(grad_output, cos, sin, true)?;
             write_like(grad_output.dtype(), &y, grad_output.shape(), self.budget())
         }
@@ -6450,6 +6763,10 @@ mod tests {
             cos: &Tensor,
             sin: &Tensor,
         ) -> Result<Tensor, OjasError> {
+            if self.validate_pointwise {
+                crate::shapes::rope_partial_forward_dims(x, cos, sin)?;
+                return self.alloc_validated(x.dtype(), x.shape());
+            }
             let y = rope_apply(x, cos, sin, false)?;
             write_like(x.dtype(), &y, x.shape(), self.budget())
         }
@@ -6460,6 +6777,10 @@ mod tests {
             cos: &Tensor,
             sin: &Tensor,
         ) -> Result<Tensor, OjasError> {
+            if self.validate_pointwise {
+                crate::shapes::rope_partial_backward_dims(grad_output, cos, sin)?;
+                return self.alloc_validated(grad_output.dtype(), grad_output.shape());
+            }
             let y = rope_apply(grad_output, cos, sin, true)?;
             write_like(grad_output.dtype(), &y, grad_output.shape(), self.budget())
         }
@@ -7296,6 +7617,10 @@ mod tests {
             cos: &Tensor,
             sin: &Tensor,
         ) -> Result<Tensor, OjasError> {
+            if self.validate_pointwise {
+                crate::spatial::rope_interleaved_forward_dims(x, cos, sin)?;
+                return self.alloc_validated(x.dtype(), x.shape());
+            }
             let y = rope_apply(x, cos, sin, false)?;
             write_like(x.dtype(), &y, x.shape(), self.budget())
         }
@@ -7306,6 +7631,10 @@ mod tests {
             cos: &Tensor,
             sin: &Tensor,
         ) -> Result<Tensor, OjasError> {
+            if self.validate_pointwise {
+                crate::spatial::rope_interleaved_backward_dims(grad_output, cos, sin)?;
+                return self.alloc_validated(grad_output.dtype(), grad_output.shape());
+            }
             let y = rope_apply(grad_output, cos, sin, true)?;
             write_like(grad_output.dtype(), &y, grad_output.shape(), self.budget())
         }
@@ -10419,5 +10748,549 @@ mod tests {
             assert_eq!(lbwd.compute_tag(), COMPUTE_F32);
             assert_eq!(ac.inner.to_f32_calls.load(Ordering::Relaxed) - before, 2);
         }
+    }
+
+    #[test]
+    fn f16_autocast_keeps_all_16_pointwise_rope_and_movement_ops_native() {
+        let budget = Budget::new(1 << 22);
+        let ac = Autocast::new(Rec::new(budget.clone()).with_native_f16_compute());
+        let _guard = ac.autocast_region(AutocastMode::F16).unwrap();
+
+        let make_tagged_f16 = |shape: &[usize]| {
+            let n: usize = shape.iter().product();
+            let f32_t = Tensor::from_f32(&vec![0.5; n], shape, &budget).unwrap();
+            let t = ac.inner.to_f16(&f32_t).unwrap();
+            t.set_compute_tag(COMPUTE_F16);
+            t
+        };
+
+        let a = make_tagged_f16(&[2, 3, 4]);
+        let b = make_tagged_f16(&[2, 3, 4]);
+        let g = make_tagged_f16(&[2, 3, 4]);
+        let a_f32 = Tensor::from_f32(&[0.5; 24], &[2, 3, 4], &budget).unwrap();
+
+        // 1. All 4 data-movement ops stay native DType::F16 with zero to_f32 casts.
+        let before = ac.inner.to_f32_calls.load(Ordering::Relaxed);
+        let p = ac.permute(&a, &[0, 2, 1]).unwrap();
+        assert_eq!(p.dtype(), DType::F16);
+        assert_eq!(p.compute_tag(), COMPUTE_F16);
+
+        let s = ac.slice(&a, 1, 0, 2).unwrap();
+        assert_eq!(s.dtype(), DType::F16);
+        assert_eq!(s.compute_tag(), COMPUTE_F16);
+
+        let sb = ac.slice_backward(&s, &[2, 3, 4], 1, 0).unwrap();
+        assert_eq!(sb.dtype(), DType::F16);
+        assert_eq!(sb.compute_tag(), COMPUTE_F16);
+
+        let c = ac.concat(&[&a, &b], 1).unwrap();
+        assert_eq!(c.dtype(), DType::F16);
+        assert_eq!(c.compute_tag(), COMPUTE_F16);
+        assert_eq!(
+            ac.inner.to_f32_calls.load(Ordering::Relaxed),
+            before,
+            "homogeneous F16 movement ops must not call to_f32"
+        );
+
+        // Mixed F16 + F32 concat still widens the F16 input to F32.
+        let before = ac.inner.to_f32_calls.load(Ordering::Relaxed);
+        let mixed = ac.concat(&[&a, &a_f32], 1).unwrap();
+        assert_eq!(mixed.dtype(), DType::F32);
+        assert_eq!(mixed.compute_tag(), COMPUTE_F32);
+        assert_eq!(ac.inner.to_f32_calls.load(Ordering::Relaxed) - before, 1);
+
+        // 2. All 12 arithmetic ops pass matching tagged DType::F16 operands
+        // through natively: the validators accept F16 and a backend that
+        // reports `native_f16_compute()` implements (or explicitly refuses)
+        // these ops on F16, so Autocast never widens them behind its back.
+        let check_widens = |label: &str, expected_casts: u64, f: &dyn Fn() -> Tensor| {
+            let before = ac.inner.to_f32_calls.load(Ordering::Relaxed);
+            let out = f();
+            let casts = ac.inner.to_f32_calls.load(Ordering::Relaxed) - before;
+            assert_eq!(
+                casts, expected_casts,
+                "{label}: expected {expected_casts} to_f32 calls, got {casts}"
+            );
+            assert_eq!(
+                out.dtype(),
+                DType::F16,
+                "{label}: expected native F16 output"
+            );
+        };
+
+        check_widens("silu_backward", 0, &|| ac.silu_backward(&a, &g).unwrap());
+        check_widens("swiglu_forward", 0, &|| ac.swiglu_forward(&a, &b).unwrap());
+        check_widens("swiglu_backward", 0, &|| {
+            ac.swiglu_backward(&a, &b, &g).unwrap().0
+        });
+        check_widens("gelu_erf_backward", 0, &|| {
+            ac.gelu_erf_backward(&a, &g).unwrap()
+        });
+        check_widens("gelu_tanh_backward", 0, &|| {
+            ac.gelu_tanh_backward(&a, &g).unwrap()
+        });
+        check_widens("relu_backward", 0, &|| ac.relu_backward(&a, &g).unwrap());
+
+        let x4 = make_tagged_f16(&[1, 3, 2, 8]);
+        let cos = Tensor::from_f32(&[1.0; 48], &[1, 3, 2, 8], &budget).unwrap();
+        let sin = Tensor::from_f32(&[0.0; 48], &[1, 3, 2, 8], &budget).unwrap();
+
+        check_widens("rope_half_split_forward", 0, &|| {
+            ac.rope_half_split_forward(&x4, &cos, &sin).unwrap()
+        });
+        check_widens("rope_half_split_backward", 0, &|| {
+            ac.rope_half_split_backward(&x4, &cos, &sin).unwrap()
+        });
+        check_widens("rope_partial_forward", 0, &|| {
+            ac.rope_partial_forward(&x4, &cos, &sin).unwrap()
+        });
+        check_widens("rope_partial_backward", 0, &|| {
+            ac.rope_partial_backward(&x4, &cos, &sin).unwrap()
+        });
+        check_widens("rope_interleaved_forward", 0, &|| {
+            ac.rope_interleaved_forward(&x4, &cos, &sin).unwrap()
+        });
+        check_widens("rope_interleaved_backward", 0, &|| {
+            ac.rope_interleaved_backward(&x4, &cos, &sin).unwrap()
+        });
+    }
+
+    #[test]
+    fn bf16_autocast_keeps_pointwise_and_rope_unwidened() {
+        let budget = Budget::new(1 << 22);
+        let ac = Autocast::new(Rec::new(budget.clone()).with_native_bf16_compute());
+        let _guard = ac.autocast_region(AutocastMode::Bf16).unwrap();
+
+        let make_tagged_bf16 = |shape: &[usize]| {
+            let n: usize = shape.iter().product();
+            let f32_t = Tensor::from_f32(&vec![0.5; n], shape, &budget).unwrap();
+            let t = ac.inner.to_bf16(&f32_t).unwrap();
+            t.set_compute_tag(COMPUTE_BF16);
+            t
+        };
+
+        let a = make_tagged_bf16(&[2, 3, 4]);
+        let b = make_tagged_bf16(&[2, 3, 4]);
+        let g = make_tagged_bf16(&[2, 3, 4]);
+        let x4 = make_tagged_bf16(&[1, 3, 2, 8]);
+        let cos = Tensor::from_f32(&[1.0; 48], &[1, 3, 2, 8], &budget).unwrap();
+        let sin = Tensor::from_f32(&[0.0; 48], &[1, 3, 2, 8], &budget).unwrap();
+
+        let before = ac.inner.to_f32_calls.load(Ordering::Relaxed);
+        let _ = ac.silu_backward(&a, &g).unwrap();
+        let _ = ac.swiglu_forward(&a, &b).unwrap();
+        let _ = ac.swiglu_backward(&a, &b, &g).unwrap();
+        let _ = ac.gelu_erf_backward(&a, &g).unwrap();
+        let _ = ac.gelu_tanh_backward(&a, &g).unwrap();
+        let _ = ac.relu_backward(&a, &g).unwrap();
+        let _ = ac.rope_half_split_forward(&x4, &cos, &sin).unwrap();
+        let _ = ac.rope_half_split_backward(&x4, &cos, &sin).unwrap();
+        let _ = ac.rope_partial_forward(&x4, &cos, &sin).unwrap();
+        let _ = ac.rope_partial_backward(&x4, &cos, &sin).unwrap();
+        let _ = ac.rope_interleaved_forward(&x4, &cos, &sin).unwrap();
+        let _ = ac.rope_interleaved_backward(&x4, &cos, &sin).unwrap();
+        assert_eq!(
+            ac.inner.to_f32_calls.load(Ordering::Relaxed),
+            before,
+            "homogeneous Bf16 pointwise and RoPE ops must stay un-widened"
+        );
+    }
+
+    #[test]
+    fn f16_autocast_passes_all_16_pointwise_rope_and_data_movement_ops_natively_past_real_validators(
+    ) {
+        let budget = Budget::new(1 << 22);
+        let ac = Autocast::new(
+            Rec::new(budget.clone())
+                .with_native_f16_compute()
+                .validating_pointwise(),
+        );
+        assert!(ac.native_f16_compute());
+
+        let _guard = ac.autocast_region(AutocastMode::F16).unwrap();
+
+        let make_tagged_f16 = |shape: &[usize]| {
+            let n: usize = shape.iter().product();
+            let f32_t = Tensor::from_f32(&vec![0.5; n], shape, &budget).unwrap();
+            let t = ac.inner.to_f16(&f32_t).unwrap();
+            t.set_compute_tag(COMPUTE_F16);
+            assert_eq!(t.dtype(), DType::F16);
+            t
+        };
+
+        let a = make_tagged_f16(&[2, 4]);
+        let b = make_tagged_f16(&[2, 4]);
+        let c = make_tagged_f16(&[2, 4]);
+        let slice_grad = make_tagged_f16(&[2, 2]);
+        let rope_x = make_tagged_f16(&[1, 2, 2, 4]);
+        let cos_half = Tensor::from_f32(&[1.0; 8], &[2, 4], &budget).unwrap();
+        let sin_half = Tensor::from_f32(&[0.0; 8], &[2, 4], &budget).unwrap();
+        let cos_partial = Tensor::from_f32(&[1.0; 4], &[2, 2], &budget).unwrap();
+        let sin_partial = Tensor::from_f32(&[0.0; 4], &[2, 2], &budget).unwrap();
+
+        let to_f32_count = || ac.inner.to_f32_calls.load(Ordering::Relaxed);
+
+        // Matching tagged F16 passes through every op with zero widening: the
+        // validators accept F16, so a native-F16 backend runs it in F16.
+        // 6 pointwise / SwiGLU ops via align_pointwise_2 and align_pointwise_3
+        let before = to_f32_count();
+        let out = ac.silu_backward(&a, &b).unwrap();
+        assert_eq!(out.dtype(), DType::F16);
+        assert_eq!(out.compute_tag(), COMPUTE_F16);
+        assert_eq!(to_f32_count() - before, 0);
+
+        let before = to_f32_count();
+        let out = ac.swiglu_forward(&a, &b).unwrap();
+        assert_eq!(out.dtype(), DType::F16);
+        assert_eq!(out.compute_tag(), COMPUTE_F16);
+        assert_eq!(to_f32_count() - before, 0);
+
+        let before = to_f32_count();
+        let (dg, du) = ac.swiglu_backward(&a, &b, &c).unwrap();
+        assert_eq!(dg.dtype(), DType::F16);
+        assert_eq!(dg.compute_tag(), COMPUTE_F16);
+        assert_eq!(du.dtype(), DType::F16);
+        assert_eq!(du.compute_tag(), COMPUTE_F16);
+        assert_eq!(to_f32_count() - before, 0);
+
+        let before = to_f32_count();
+        let out = ac.gelu_erf_backward(&a, &b).unwrap();
+        assert_eq!(out.dtype(), DType::F16);
+        assert_eq!(out.compute_tag(), COMPUTE_F16);
+        assert_eq!(to_f32_count() - before, 0);
+
+        let before = to_f32_count();
+        let out = ac.gelu_tanh_backward(&a, &b).unwrap();
+        assert_eq!(out.dtype(), DType::F16);
+        assert_eq!(out.compute_tag(), COMPUTE_F16);
+        assert_eq!(to_f32_count() - before, 0);
+
+        let before = to_f32_count();
+        let out = ac.relu_backward(&a, &b).unwrap();
+        assert_eq!(out.dtype(), DType::F16);
+        assert_eq!(out.compute_tag(), COMPUTE_F16);
+        assert_eq!(to_f32_count() - before, 0);
+
+        // 4 data-movement ops: permute, slice, slice_backward, concat
+        let before = to_f32_count();
+        let out = ac.permute(&a, &[1, 0]).unwrap();
+        assert_eq!(out.dtype(), DType::F16);
+        assert_eq!(out.compute_tag(), COMPUTE_F16);
+        assert_eq!(to_f32_count() - before, 0);
+
+        let before = to_f32_count();
+        let out = ac.slice(&a, 1, 0, 2).unwrap();
+        assert_eq!(out.dtype(), DType::F16);
+        assert_eq!(out.compute_tag(), COMPUTE_F16);
+        assert_eq!(to_f32_count() - before, 0);
+
+        let before = to_f32_count();
+        let out = ac.slice_backward(&slice_grad, &[2, 4], 1, 0).unwrap();
+        assert_eq!(out.dtype(), DType::F16);
+        assert_eq!(out.compute_tag(), COMPUTE_F16);
+        assert_eq!(to_f32_count() - before, 0);
+
+        let before = to_f32_count();
+        let out = ac.concat(&[&a, &b], 0).unwrap();
+        assert_eq!(out.dtype(), DType::F16);
+        assert_eq!(out.compute_tag(), COMPUTE_F16);
+        assert_eq!(to_f32_count() - before, 0);
+
+        // 6 RoPE ops: half-split, partial, and interleaved forward + backward
+        let before = to_f32_count();
+        let out = ac
+            .rope_half_split_forward(&rope_x, &cos_half, &sin_half)
+            .unwrap();
+        assert_eq!(out.dtype(), DType::F16);
+        assert_eq!(out.compute_tag(), COMPUTE_F16);
+        assert_eq!(to_f32_count() - before, 0);
+
+        let before = to_f32_count();
+        let out = ac
+            .rope_half_split_backward(&rope_x, &cos_half, &sin_half)
+            .unwrap();
+        assert_eq!(out.dtype(), DType::F16);
+        assert_eq!(out.compute_tag(), COMPUTE_F16);
+        assert_eq!(to_f32_count() - before, 0);
+
+        let before = to_f32_count();
+        let out = ac
+            .rope_partial_forward(&rope_x, &cos_partial, &sin_partial)
+            .unwrap();
+        assert_eq!(out.dtype(), DType::F16);
+        assert_eq!(out.compute_tag(), COMPUTE_F16);
+        assert_eq!(to_f32_count() - before, 0);
+
+        let before = to_f32_count();
+        let out = ac
+            .rope_partial_backward(&rope_x, &cos_partial, &sin_partial)
+            .unwrap();
+        assert_eq!(out.dtype(), DType::F16);
+        assert_eq!(out.compute_tag(), COMPUTE_F16);
+        assert_eq!(to_f32_count() - before, 0);
+
+        let before = to_f32_count();
+        let out = ac
+            .rope_interleaved_forward(&rope_x, &cos_partial, &sin_partial)
+            .unwrap();
+        assert_eq!(out.dtype(), DType::F16);
+        assert_eq!(out.compute_tag(), COMPUTE_F16);
+        assert_eq!(to_f32_count() - before, 0);
+
+        let before = to_f32_count();
+        let out = ac
+            .rope_interleaved_backward(&rope_x, &cos_partial, &sin_partial)
+            .unwrap();
+        assert_eq!(out.dtype(), DType::F16);
+        assert_eq!(out.compute_tag(), COMPUTE_F16);
+        assert_eq!(to_f32_count() - before, 0);
+    }
+
+    #[test]
+    fn bf16_autocast_emits_zero_to_f32_casts_for_matching_bf16_on_all_16_ops() {
+        let budget = Budget::new(1 << 22);
+        let ac = Autocast::new(
+            Rec::new(budget.clone())
+                .with_native_bf16_compute()
+                .validating_pointwise(),
+        );
+        assert!(ac.native_bf16_compute());
+
+        let _guard = ac.autocast_region(AutocastMode::Bf16).unwrap();
+
+        let make_tagged_bf16 = |shape: &[usize]| {
+            let n: usize = shape.iter().product();
+            let f32_t = Tensor::from_f32(&vec![0.5; n], shape, &budget).unwrap();
+            let t = ac.inner.to_bf16(&f32_t).unwrap();
+            t.set_compute_tag(COMPUTE_BF16);
+            assert_eq!(t.dtype(), DType::Bf16);
+            t
+        };
+
+        let a = make_tagged_bf16(&[2, 4]);
+        let b = make_tagged_bf16(&[2, 4]);
+        let c = make_tagged_bf16(&[2, 4]);
+        let slice_grad = make_tagged_bf16(&[2, 2]);
+        let rope_x = make_tagged_bf16(&[1, 2, 2, 4]);
+        let cos_half = Tensor::from_f32(&[1.0; 8], &[2, 4], &budget).unwrap();
+        let sin_half = Tensor::from_f32(&[0.0; 8], &[2, 4], &budget).unwrap();
+        let cos_partial = Tensor::from_f32(&[1.0; 4], &[2, 2], &budget).unwrap();
+        let sin_partial = Tensor::from_f32(&[0.0; 4], &[2, 2], &budget).unwrap();
+
+        let check_bf16 = |t: &Tensor| {
+            assert_eq!(t.dtype(), DType::Bf16);
+            assert_eq!(t.compute_tag(), COMPUTE_BF16);
+        };
+
+        check_bf16(&ac.silu_backward(&a, &b).unwrap());
+        check_bf16(&ac.swiglu_forward(&a, &b).unwrap());
+        let (dg, du) = ac.swiglu_backward(&a, &b, &c).unwrap();
+        check_bf16(&dg);
+        check_bf16(&du);
+        check_bf16(&ac.gelu_erf_backward(&a, &b).unwrap());
+        check_bf16(&ac.gelu_tanh_backward(&a, &b).unwrap());
+        check_bf16(&ac.relu_backward(&a, &b).unwrap());
+        check_bf16(&ac.permute(&a, &[1, 0]).unwrap());
+        check_bf16(&ac.slice(&a, 1, 0, 2).unwrap());
+        check_bf16(&ac.slice_backward(&slice_grad, &[2, 4], 1, 0).unwrap());
+        check_bf16(&ac.concat(&[&a, &b], 0).unwrap());
+        check_bf16(
+            &ac.rope_half_split_forward(&rope_x, &cos_half, &sin_half)
+                .unwrap(),
+        );
+        check_bf16(
+            &ac.rope_half_split_backward(&rope_x, &cos_half, &sin_half)
+                .unwrap(),
+        );
+        check_bf16(
+            &ac.rope_partial_forward(&rope_x, &cos_partial, &sin_partial)
+                .unwrap(),
+        );
+        check_bf16(
+            &ac.rope_partial_backward(&rope_x, &cos_partial, &sin_partial)
+                .unwrap(),
+        );
+        check_bf16(
+            &ac.rope_interleaved_forward(&rope_x, &cos_partial, &sin_partial)
+                .unwrap(),
+        );
+        check_bf16(
+            &ac.rope_interleaved_backward(&rope_x, &cos_partial, &sin_partial)
+                .unwrap(),
+        );
+
+        assert_eq!(
+            ac.inner.to_f32_calls.load(Ordering::Relaxed),
+            0,
+            "native Bf16 fast paths must emit zero to_f32 casts across all 16 ops"
+        );
+    }
+
+    #[test]
+    fn untagged_f16_passes_real_validators_unwidened_on_all_16_ops() {
+        let budget = Budget::new(1 << 22);
+        let ac = Autocast::new(
+            Rec::new(budget.clone())
+                .with_native_f16_compute()
+                .validating_pointwise(),
+        );
+
+        let make_untagged_f16 = |shape: &[usize]| {
+            let n: usize = shape.iter().product();
+            let f32_t = Tensor::from_f32(&vec![0.5; n], shape, &budget).unwrap();
+            let t = ac.inner.to_f16(&f32_t).unwrap();
+            assert_eq!(t.dtype(), DType::F16);
+            assert_eq!(t.compute_tag(), COMPUTE_F32);
+            t
+        };
+
+        let a = make_untagged_f16(&[2, 4]);
+        let b = make_untagged_f16(&[2, 4]);
+        let c = make_untagged_f16(&[2, 4]);
+        let slice_grad = make_untagged_f16(&[2, 2]);
+        let rope_x = make_untagged_f16(&[1, 2, 2, 4]);
+        let cos_half = Tensor::from_f32(&[1.0; 8], &[2, 4], &budget).unwrap();
+        let sin_half = Tensor::from_f32(&[0.0; 8], &[2, 4], &budget).unwrap();
+        let cos_partial = Tensor::from_f32(&[1.0; 4], &[2, 2], &budget).unwrap();
+        let sin_partial = Tensor::from_f32(&[0.0; 4], &[2, 2], &budget).unwrap();
+
+        // F16 is a valid operand dtype for these 16 ops, so a caller-owned
+        // (untagged) F16 tensor reaches the backend as F16 and is never widened.
+        let assert_f16_out = |name: &str, out: Tensor| {
+            assert_eq!(out.dtype(), DType::F16, "{name}: expected F16 output");
+        };
+
+        assert_f16_out("silu_backward", ac.silu_backward(&a, &b).unwrap());
+        assert_f16_out("swiglu_forward", ac.swiglu_forward(&a, &b).unwrap());
+        assert_f16_out("swiglu_backward", ac.swiglu_backward(&a, &b, &c).unwrap().0);
+        assert_f16_out("gelu_erf_backward", ac.gelu_erf_backward(&a, &b).unwrap());
+        assert_f16_out("gelu_tanh_backward", ac.gelu_tanh_backward(&a, &b).unwrap());
+        assert_f16_out("relu_backward", ac.relu_backward(&a, &b).unwrap());
+        assert_f16_out("permute", ac.permute(&a, &[1, 0]).unwrap());
+        assert_f16_out("slice", ac.slice(&a, 1, 0, 2).unwrap());
+        assert_f16_out(
+            "slice_backward",
+            ac.slice_backward(&slice_grad, &[2, 4], 1, 0).unwrap(),
+        );
+        assert_f16_out("concat", ac.concat(&[&a, &b], 0).unwrap());
+        assert_f16_out(
+            "rope_half_split_forward",
+            ac.rope_half_split_forward(&rope_x, &cos_half, &sin_half)
+                .unwrap(),
+        );
+        assert_f16_out(
+            "rope_half_split_backward",
+            ac.rope_half_split_backward(&rope_x, &cos_half, &sin_half)
+                .unwrap(),
+        );
+        assert_f16_out(
+            "rope_partial_forward",
+            ac.rope_partial_forward(&rope_x, &cos_partial, &sin_partial)
+                .unwrap(),
+        );
+        assert_f16_out(
+            "rope_partial_backward",
+            ac.rope_partial_backward(&rope_x, &cos_partial, &sin_partial)
+                .unwrap(),
+        );
+        assert_f16_out(
+            "rope_interleaved_forward",
+            ac.rope_interleaved_forward(&rope_x, &cos_partial, &sin_partial)
+                .unwrap(),
+        );
+        assert_f16_out(
+            "rope_interleaved_backward",
+            ac.rope_interleaved_backward(&rope_x, &cos_partial, &sin_partial)
+                .unwrap(),
+        );
+
+        assert_eq!(
+            ac.inner.to_f32_calls.load(Ordering::Relaxed),
+            0,
+            "untagged F16 operands must never be widened"
+        );
+    }
+
+    #[test]
+    fn native_fp8_compute_routes_linear_through_one_byte_fp8_without_host_scans() {
+        let budget = Budget::new(1 << 20);
+        let default_ac = Autocast::new(Rec::new(budget.clone()));
+        assert!(!default_ac.native_fp8_compute());
+        assert!(!default_ac.native_compute(HalfPrecision::Fp8E4M3));
+
+        let native_ac = Autocast::new(
+            Rec::new(budget.clone())
+                .with_backend_id(BackendId::Cuda)
+                .with_native_fp8_compute(),
+        );
+        assert!(native_ac.native_fp8_compute());
+        assert!(native_ac.native_compute(HalfPrecision::Fp8E4M3));
+
+        let x = Tensor::from_f32(&[1.0, 2.0, 3.0, 4.0], &[2, 2], &budget).unwrap();
+        let w = Tensor::from_f32(&[0.5, -0.5, 1.0, 0.25], &[2, 2], &budget).unwrap();
+        let dy = Tensor::from_f32(&[0.1, 0.2, 0.3, 0.4], &[2, 2], &budget).unwrap();
+
+        let _guard = native_ac.autocast_region(AutocastMode::Fp8).unwrap();
+        let y = native_ac.linear_forward(&x, &w).unwrap();
+        assert_eq!(y.dtype(), DType::Fp8E4M3);
+        assert_eq!(y.compute_tag(), COMPUTE_FP8_E4M3);
+
+        let (dx, dw) = native_ac.linear_backward(&x, &w, &dy).unwrap();
+        assert_eq!(dx.dtype(), DType::Fp8E4M3);
+        assert_eq!(dx.compute_tag(), COMPUTE_FP8_E4M3);
+        assert_eq!(dw.dtype(), DType::F32);
+        assert_eq!(dw.compute_tag(), COMPUTE_F32);
+
+        assert_eq!(
+            native_ac.inner.scan_f32_grads_calls.load(Ordering::Relaxed),
+            0,
+            "native FP8 compute must not call scan_f32_grads"
+        );
+        assert!(
+            native_ac.inner.to_fp8_scaled_calls.load(Ordering::Relaxed) >= 5,
+            "expected native FP8 quantization calls for linear forward + backward"
+        );
+    }
+
+    #[test]
+    fn autocast_region_fp8_fails_closed_without_capability() {
+        let budget = Budget::new(1 << 20);
+        for id in [BackendId::Metal, BackendId::Wgpu, BackendId::Cuda] {
+            let ac = Autocast::new(
+                Rec::new(budget.clone())
+                    .with_backend_id(id)
+                    .without_fp8_cast_capability(),
+            );
+            let err = ac.autocast_region(AutocastMode::Fp8).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    OjasError::Unsupported {
+                        op: "autocast_region",
+                        ..
+                    }
+                ),
+                "{id:?} without native_fp8_compute must refuse AutocastMode::Fp8, got {err:?}"
+            );
+            assert_eq!(ac.autocast_mode().unwrap(), AutocastMode::Off);
+        }
+
+        // CPU backend without cast_fp8_e4m3 capability also fails closed.
+        let cpu_no_fp8 = Autocast::new(
+            Rec::new(budget.clone())
+                .with_backend_id(BackendId::Cpu)
+                .without_fp8_cast_capability(),
+        );
+        let err = cpu_no_fp8.autocast_region(AutocastMode::Fp8).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                OjasError::Unsupported {
+                    op: "autocast_region",
+                    ..
+                }
+            ),
+            "CPU without cast_fp8_e4m3 must refuse AutocastMode::Fp8, got {err:?}"
+        );
     }
 }

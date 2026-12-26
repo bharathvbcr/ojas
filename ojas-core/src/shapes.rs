@@ -674,6 +674,7 @@ fn matmul_operand(op: &'static str, tensor: &Tensor) -> Result<usize, OjasError>
     let dtype = match tensor.dtype() {
         DType::Bf16 => DType::Bf16,
         DType::F16 => DType::F16,
+        DType::Fp8E4M3 => DType::Fp8E4M3,
         _ => DType::F32,
     };
     operand(op, tensor, dtype)
@@ -906,18 +907,19 @@ fn matmul_operands(op: &'static str, tensors: &[&Tensor]) -> Result<(), OjasErro
     Ok(())
 }
 
-/// A pointwise, residual, or data-movement operand: `F32` or `Bf16`.
+/// A pointwise, residual, or data-movement operand: `F32`, `Bf16`, or `F16`.
 /// Any other dtype is refused naming `F32`, the default.
 pub(crate) fn pointwise_operand(op: &'static str, tensor: &Tensor) -> Result<usize, OjasError> {
     let dtype = match tensor.dtype() {
         DType::Bf16 => DType::Bf16,
+        DType::F16 => DType::F16,
         _ => DType::F32,
     };
     operand(op, tensor, dtype)
 }
 
-/// All `F32` or all `Bf16` (matching the first operand's dtype), every later
-/// tensor shaped like the first, in order. Returns the element count.
+/// All `F32`, all `Bf16`, or all `F16` (matching the first operand's dtype),
+/// every later tensor shaped like the first, in order. Returns the element count.
 fn same_shape_pointwise(op: &'static str, tensors: &[&Tensor]) -> Result<usize, OjasError> {
     let Some((first, rest)) = tensors.split_first() else {
         return Err(refuse(op, "no operands"));
@@ -931,6 +933,30 @@ fn same_shape_pointwise(op: &'static str, tensors: &[&Tensor]) -> Result<usize, 
         same(op, first.shape(), t.shape())?;
     }
     Ok(n)
+}
+
+/// A normalization operand: `F32` or `Bf16` (no `F16` lane: the norms widen
+/// `Bf16` through the `F32` reference and round once). Any other dtype is
+/// refused naming `F32`, the default.
+pub(crate) fn norm_operand(op: &'static str, tensor: &Tensor) -> Result<usize, OjasError> {
+    let dtype = match tensor.dtype() {
+        DType::Bf16 => DType::Bf16,
+        _ => DType::F32,
+    };
+    operand(op, tensor, dtype)
+}
+
+/// All `F32` or all `Bf16` (matching the first operand's dtype), in order.
+pub(crate) fn norm_operands(op: &'static str, tensors: &[&Tensor]) -> Result<DType, OjasError> {
+    let Some((first, rest)) = tensors.split_first() else {
+        return Err(refuse(op, "no operands"));
+    };
+    norm_operand(op, first)?;
+    let dtype = first.dtype();
+    for t in rest {
+        operand(op, t, dtype)?;
+    }
+    Ok(dtype)
 }
 
 /// [`f32_operand`] over every tensor, in order.
@@ -1206,7 +1232,7 @@ fn rms_layout(
 }
 
 /// [`crate::BackendModule::rms_norm_forward`]: `input` `[..., dim]` (rank 1 or
-/// more) and `weight` `[dim]`, both `F32`. A non-finite `eps` is
+/// more) and `weight` `[dim]`, both `F32` or both `Bf16`. A non-finite `eps` is
 /// [`OjasError::NonFinite`], checked after the operands and before the
 /// shapes, where every backend checks it today.
 pub fn rms_norm_forward_dims(
@@ -1215,7 +1241,7 @@ pub fn rms_norm_forward_dims(
     eps: f32,
 ) -> Result<RmsDims, OjasError> {
     const OP: &str = RMS_NORM_FORWARD;
-    f32_operands(OP, &[input, weight])?;
+    norm_operands(OP, &[input, weight])?;
     rms_layout(OP, input, weight, eps)
 }
 
@@ -1228,7 +1254,7 @@ pub fn rms_norm_backward_dims(
     eps: f32,
 ) -> Result<RmsDims, OjasError> {
     const OP: &str = RMS_NORM_BACKWARD;
-    f32_operands(OP, &[input, weight, grad_output])?;
+    norm_operands(OP, &[input, weight, grad_output])?;
     same(OP, input.shape(), grad_output.shape())?;
     rms_layout(OP, input, weight, eps)
 }
@@ -1248,7 +1274,8 @@ pub fn rms_qk_norm_forward_dims(
     Ok((qd, kd))
 }
 
-/// [`crate::BackendModule::rms_qkv_norm_forward`]: validates `q`, `k`, `v` (all F32, rank >= 1),
+/// [`crate::BackendModule::rms_qkv_norm_forward`]: validates `q`, `k`, `v` (each `F32` or `Bf16`,
+/// matching its own weight when given; rank >= 1),
 /// optional `q_weight` (`[dim_q]`), optional `k_weight` (`[dim_k]`), and finite `eps`.
 pub fn rms_qkv_norm_forward_dims(
     q: &Tensor,
@@ -1275,7 +1302,7 @@ fn rms_weightless_dims(op: &'static str, x: &Tensor, eps: f32) -> Result<RmsDims
     if !eps.is_finite() {
         return Err(OjasError::NonFinite { op });
     }
-    f32_operands(op, &[x])?;
+    norm_operand(op, x)?;
     let (lead, dim) = split_last(op, x.shape(), "rms_norm input rank 0")?;
     Ok(RmsDims {
         rows: f32_product(op, lead)?,
@@ -1886,7 +1913,7 @@ pub fn causal_conv1d_silu_packed_backward_dims(
 
 /// [`crate::BackendModule::gated_rms_norm_forward`]: `input` and `gate` of one
 /// shape, rank 1 or more, `weight` `[dim]` for the last axis `dim`, all
-/// `F32`; `eps` finite. Rows are every leading axis (a head is a row).
+/// matching `F32` or `Bf16`; `eps` finite. Rows are every leading axis (a head is a row).
 pub fn gated_rms_norm_forward_dims(
     input: &Tensor,
     gate: &Tensor,
@@ -1894,7 +1921,7 @@ pub fn gated_rms_norm_forward_dims(
     eps: f32,
 ) -> Result<RmsDims, OjasError> {
     const OP: &str = GATED_RMS_FORWARD;
-    f32_operands(OP, &[input, gate, weight])?;
+    norm_operands(OP, &[input, gate, weight])?;
     same(OP, input.shape(), gate.shape())?;
     rms_layout(OP, input, weight, eps)
 }
@@ -1909,7 +1936,7 @@ pub fn gated_rms_norm_backward_dims(
     eps: f32,
 ) -> Result<RmsDims, OjasError> {
     const OP: &str = GATED_RMS_BACKWARD;
-    f32_operands(OP, &[input, gate, weight, grad_output])?;
+    norm_operands(OP, &[input, gate, weight, grad_output])?;
     same(OP, input.shape(), gate.shape())?;
     same(OP, input.shape(), grad_output.shape())?;
     rms_layout(OP, input, weight, eps)
@@ -2024,19 +2051,19 @@ pub fn silu_forward_dims(input: &Tensor) -> Result<usize, OjasError> {
     strided_pointwise_unary_dims(SILU_FORWARD, input).map(|d| d.elems)
 }
 
-/// [`crate::BackendFloat::silu_backward`]: `grad_output` shaped like `input`, both `F32` or both `Bf16`.
+/// [`crate::BackendFloat::silu_backward`]: `grad_output` shaped like `input`, all `F32`, all `Bf16` or all `F16`.
 pub fn silu_backward_dims(input: &Tensor, grad_output: &Tensor) -> Result<usize, OjasError> {
     same_shape_pointwise(SILU_BACKWARD, &[input, grad_output])
 }
 
-/// [`crate::BackendModule::swiglu_forward`]: `gate` and `up` of identical shape, both `F32` or both `Bf16`.
+/// [`crate::BackendModule::swiglu_forward`]: `gate` and `up` of identical shape, all `F32`, all `Bf16` or all `F16`.
 /// Returns the element count.
 pub fn swiglu_forward_dims(gate: &Tensor, up: &Tensor) -> Result<usize, OjasError> {
     same_shape_pointwise(SWIGLU_FORWARD, &[gate, up])
 }
 
 /// [`crate::BackendModule::swiglu_backward`]: `gate`, `up`, and `grad_output` of identical shape,
-/// all `F32` or all `Bf16`. Returns the element count.
+/// all `F32`, all `Bf16` or all `F16`. Returns the element count.
 pub fn swiglu_backward_dims(
     gate: &Tensor,
     up: &Tensor,
@@ -2151,7 +2178,7 @@ pub fn scale_grad_dims(grad: &Tensor) -> Result<usize, OjasError> {
 }
 
 /// [`crate::BackendModule::layer_norm_forward`]: `input` `[..., dim]` of rank 1 or
-/// more, `weight` and `bias` `[dim]`, all `F32`. Returns the row count and
+/// more, `weight` and `bias` `[dim]`, all matching `F32` or `Bf16`. Returns the row count and
 /// `dim`; a non-finite `eps` is [`OjasError::NonFinite`], as for RMSNorm.
 pub fn layer_norm_forward_dims(
     input: &Tensor,
@@ -2160,7 +2187,7 @@ pub fn layer_norm_forward_dims(
     eps: f32,
 ) -> Result<RmsDims, OjasError> {
     const OP: &str = LAYER_NORM_FORWARD;
-    f32_operands(OP, &[input, weight, bias])?;
+    norm_operands(OP, &[input, weight, bias])?;
     layer_norm_layout(OP, input, weight, bias, eps)
 }
 
@@ -2202,7 +2229,7 @@ pub fn layer_norm_backward_dims(
     eps: f32,
 ) -> Result<RmsDims, OjasError> {
     const OP: &str = LAYER_NORM_BACKWARD;
-    f32_operands(OP, &[input, weight, bias, grad_output])?;
+    norm_operands(OP, &[input, weight, bias, grad_output])?;
     same(OP, input.shape(), grad_output.shape())?;
     layer_norm_layout(OP, input, weight, bias, eps)
 }
@@ -2364,7 +2391,7 @@ pub fn gelu_erf_forward_dims(input: &Tensor) -> Result<usize, OjasError> {
 }
 
 /// [`crate::BackendFloat::gelu_erf_backward`]: `grad_output` shaped like `input`,
-/// both `F32` or both `Bf16`. Returns the element count.
+/// all `F32`, all `Bf16` or all `F16`. Returns the element count.
 pub fn gelu_erf_backward_dims(input: &Tensor, grad_output: &Tensor) -> Result<usize, OjasError> {
     same_shape_pointwise(GELU_ERF_BACKWARD, &[input, grad_output])
 }
@@ -2505,7 +2532,7 @@ pub fn relu_forward_dims(input: &Tensor) -> Result<usize, OjasError> {
     strided_pointwise_unary_dims(RELU_FORWARD, input).map(|d| d.elems)
 }
 
-/// [`crate::BackendFloat::relu_backward`]: `grad_output` shaped like `input`, both `F32` or both `Bf16`.
+/// [`crate::BackendFloat::relu_backward`]: `grad_output` shaped like `input`, all `F32`, all `Bf16` or all `F16`.
 pub fn relu_backward_dims(input: &Tensor, grad_output: &Tensor) -> Result<usize, OjasError> {
     same_shape_pointwise(RELU_BACKWARD, &[input, grad_output])
 }
@@ -9396,24 +9423,54 @@ mod tests {
             }
         );
 
-        // Norms, losses, and optimizers stay strictly F32.
+        // Norms accept homogeneous Bf16 and refuse mixed F32/Bf16.
         let w = f32t(&[4]);
+        let w_bf = bf(&[4]);
+        let b_bf = bf(&[4]);
+        assert!(rms_norm_forward_dims(&a, &w_bf, 1e-5).is_ok());
+        assert!(rms_norm_backward_dims(&a, &w_bf, &g, 1e-5).is_ok());
+        assert!(rms_qk_norm_forward_dims(&a, &b, &w_bf, &w_bf, 1e-5).is_ok());
+        assert!(rms_qk_norm_backward_dims(&a, &b, &w_bf, &w_bf, &g, &g, 1e-5).is_ok());
+        assert!(rms_qkv_norm_forward_dims(&a, &b, &g, None, Some(&w_bf), 1e-5).is_ok());
+        assert!(gated_rms_norm_forward_dims(&a, &b, &w_bf, 1e-5).is_ok());
+        assert!(gated_rms_norm_backward_dims(&a, &b, &w_bf, &g, 1e-5).is_ok());
+        assert!(layer_norm_forward_dims(&a, &w_bf, &b_bf, 1e-5).is_ok());
+        assert!(layer_norm_backward_dims(&a, &w_bf, &b_bf, &g, 1e-5).is_ok());
+
         assert!(matches!(
             rms_norm_forward_dims(&a, &w, 1e-5),
             Err(OjasError::Dtype {
-                expected: DType::F32,
-                got: DType::Bf16,
+                expected: DType::Bf16,
+                got: DType::F32,
+                ..
+            })
+        ));
+        assert!(matches!(
+            gated_rms_norm_forward_dims(&a, &af, &w_bf, 1e-5),
+            Err(OjasError::Dtype {
+                expected: DType::Bf16,
+                got: DType::F32,
                 ..
             })
         ));
         assert!(matches!(
             layer_norm_forward_dims(&a, &w, &w, 1e-5),
             Err(OjasError::Dtype {
-                expected: DType::F32,
-                got: DType::Bf16,
+                expected: DType::Bf16,
+                got: DType::F32,
                 ..
             })
         ));
+        assert!(matches!(
+            layer_norm_backward_dims(&a, &w_bf, &b_bf, &af, 1e-5),
+            Err(OjasError::Dtype {
+                expected: DType::Bf16,
+                got: DType::F32,
+                ..
+            })
+        ));
+
+        // Losses and optimizers stay strictly F32.
         let targets = Tensor::zeros(&[6], DType::U32, &budget).unwrap();
         assert!(matches!(
             cross_entropy_mean_forward_dims(&bf(&[6, 4]), &targets),
@@ -9547,6 +9604,125 @@ mod tests {
         assert!(matches!(
             validate_paged_kv_attention_indices(OP, &dims, &bt_bad_first, &[3, 12]),
             Err(OjasError::OutOfRange { op: OP, .. })
+        ));
+    }
+
+    #[test]
+    fn pointwise_operand_validators_accept_matching_f16_and_refuse_mismatched_dtypes() {
+        let f16_2d = of(DType::F16, &[2, 4]);
+        let f32_2d = f(&[2, 4]);
+        let bf16_2d = of(DType::Bf16, &[2, 4]);
+        let f16_4d = of(DType::F16, &[1, 3, 2, 8]);
+        let cos_full = f(&[3, 8]);
+        let sin_full = f(&[3, 8]);
+        let cos_half = f(&[3, 4]);
+        let sin_half = f(&[3, 4]);
+        let cos_f16 = of(DType::F16, &[3, 8]);
+        let cos_half_f16 = of(DType::F16, &[3, 4]);
+
+        // All 16 validators accept matching DType::F16.
+        assert_eq!(silu_backward_dims(&f16_2d, &f16_2d).unwrap(), 8);
+        assert_eq!(swiglu_forward_dims(&f16_2d, &f16_2d).unwrap(), 8);
+        assert_eq!(swiglu_backward_dims(&f16_2d, &f16_2d, &f16_2d).unwrap(), 8);
+        assert_eq!(gelu_erf_backward_dims(&f16_2d, &f16_2d).unwrap(), 8);
+        assert_eq!(gelu_tanh_backward_dims(&f16_2d, &f16_2d).unwrap(), 8);
+        assert_eq!(relu_backward_dims(&f16_2d, &f16_2d).unwrap(), 8);
+        assert_eq!(permute_dims(&f16_2d, &[1, 0]).unwrap(), vec![4, 2]);
+        assert_eq!(
+            concat_dims(&[&f16_2d, &f16_2d], 0).unwrap().out_shape,
+            vec![4, 4]
+        );
+        assert_eq!(slice_dims(&f16_2d, 1, 1, 2).unwrap().out_shape, vec![2, 2]);
+        assert_eq!(
+            slice_backward_dims(&of(DType::F16, &[2, 2]), &[2, 4], 1, 1)
+                .unwrap()
+                .out_shape,
+            vec![2, 4]
+        );
+        rope_half_split_forward_dims(&f16_4d, &cos_full, &sin_full).unwrap();
+        rope_half_split_backward_dims(&f16_4d, &cos_full, &sin_full).unwrap();
+        rope_partial_forward_dims(&f16_4d, &cos_half, &sin_half).unwrap();
+        rope_partial_backward_dims(&f16_4d, &cos_half, &sin_half).unwrap();
+        crate::spatial::rope_interleaved_forward_dims(&f16_4d, &cos_half, &sin_half).unwrap();
+        crate::spatial::rope_interleaved_backward_dims(&f16_4d, &cos_half, &sin_half).unwrap();
+
+        // Mixed dtypes are refused.
+        assert!(matches!(
+            silu_backward_dims(&f16_2d, &f32_2d),
+            Err(OjasError::Dtype {
+                expected: DType::F16,
+                got: DType::F32,
+                ..
+            })
+        ));
+        assert!(matches!(
+            swiglu_forward_dims(&f16_2d, &bf16_2d),
+            Err(OjasError::Dtype {
+                expected: DType::F16,
+                got: DType::Bf16,
+                ..
+            })
+        ));
+        assert!(matches!(
+            concat_dims(&[&f16_2d, &f32_2d], 0),
+            Err(OjasError::Dtype {
+                expected: DType::F16,
+                got: DType::F32,
+                ..
+            })
+        ));
+        // RoPE cos/sin tables must stay F32.
+        assert!(matches!(
+            rope_half_split_forward_dims(&f16_4d, &cos_f16, &sin_full),
+            Err(OjasError::Dtype {
+                expected: DType::F32,
+                got: DType::F16,
+                ..
+            })
+        ));
+        assert!(matches!(
+            crate::spatial::rope_interleaved_forward_dims(&f16_4d, &cos_half_f16, &sin_half),
+            Err(OjasError::Dtype {
+                expected: DType::F32,
+                got: DType::F16,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn norm_validators_refuse_f16_while_pointwise_validators_accept_it() {
+        let x = of(DType::F16, &[2, 4]);
+        let w = of(DType::F16, &[4]);
+        let refused = |r: Result<RmsDims, OjasError>| {
+            assert!(
+                matches!(
+                    r,
+                    Err(OjasError::Dtype {
+                        expected: DType::F32,
+                        got: DType::F16,
+                        ..
+                    })
+                ),
+                "{r:?}"
+            );
+        };
+        refused(rms_norm_forward_dims(&x, &w, 1e-5));
+        refused(rms_norm_backward_dims(&x, &w, &x, 1e-5));
+        refused(gated_rms_norm_forward_dims(&x, &x, &w, 1e-5));
+        refused(gated_rms_norm_backward_dims(&x, &x, &w, &x, 1e-5));
+        refused(layer_norm_forward_dims(&x, &w, &w, 1e-5));
+        refused(layer_norm_backward_dims(&x, &w, &w, &x, 1e-5));
+        assert!(silu_backward_dims(&x, &x).is_ok());
+        // Any non-float dtype is refused naming F32 as well (from #366).
+        let u = of(DType::U32, &[2, 4]);
+        assert!(matches!(
+            rms_norm_forward_dims(&u, &f(&[4]), 1e-5),
+            Err(OjasError::Dtype {
+                expected: DType::F32,
+                got: DType::U32,
+                ..
+            })
         ));
     }
 }
