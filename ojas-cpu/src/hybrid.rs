@@ -133,7 +133,7 @@ pub(crate) fn conv1d_silu_backward(
             Ok(())
         })?;
         let min_channels = (ROW_MIN_ELEMS / rows.max(1)).max(1);
-        scoped::chunks_into(exec, gw, channels, width, min_channels, |cs, sums| {
+        scoped::reduce_into(exec, gw, channels, width, min_channels, |cs, sums| {
             // Tap-major sums (`[j][k]`), so the inner loop reads and writes
             // contiguously; transposed into `gw`'s `[c, j]` at the end.
             let n = cs.len();
@@ -274,7 +274,7 @@ pub(crate) fn conv1d_silu_packed_backward(
             Ok(())
         })?;
         let min_channels = (ROW_MIN_ELEMS / rows.max(1)).max(1);
-        scoped::chunks_into(exec, gw, channels, width, min_channels, |cs, sums| {
+        scoped::reduce_into(exec, gw, channels, width, min_channels, |cs, sums| {
             let n = cs.len();
             let mut tap_major = Scratch::try_alloc(width * n, budget)?;
             let acc = tap_major.as_mut_slice();
@@ -437,7 +437,7 @@ pub(crate) fn gated_rms_backward(
             },
         )?;
         let min_cols = (ROW_MIN_ELEMS / rows.max(1)).max(1);
-        scoped::chunks_into(exec, gw, dim, 1, min_cols, |cols, sums| {
+        scoped::reduce_into(exec, gw, dim, 1, min_cols, |cols, sums| {
             sums.fill(0.0);
             for (row, &r) in rstds.iter().enumerate() {
                 let at = row * dim;
@@ -617,7 +617,7 @@ pub(crate) fn gdn_log_decay_backward(
         // Each value costs a softplus, so a piece is worth a thread at an
         // eighth of the usual row-pass size.
         let min_heads = (ROW_MIN_ELEMS / 8 / rows.max(1)).max(1);
-        scoped::chunks_into_n(
+        scoped::reduce_into_n(
             exec,
             [dlog, ddt],
             heads,

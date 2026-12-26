@@ -624,8 +624,15 @@ fn gemv_into(
     };
     let fast = exec.numerics == Numerics::Fast;
     let cancel = exec.pool.cancel_hook();
-    let min_cols = (GEMV_PIECE_MACS / k).max(1);
-    scoped::chunks_into(exec, c, n, 1, min_cols, |cols, out| {
+    // A product below TASK_MACS is one piece: at 590k multiply-adds four
+    // threads were slower than one (0.119 against 0.108 ms,
+    // `bench/results/2026-10-10-cpu-linux-hot-paths/summary.md`).
+    let min_cols = if k.saturating_mul(n) < TASK_MACS {
+        n
+    } else {
+        (GEMV_PIECE_MACS / k).max(1)
+    };
+    scoped::reduce_into(exec, c, n, 1, min_cols, |cols, out| {
         cancel()?;
         if !accumulate {
             out.fill(0.0);

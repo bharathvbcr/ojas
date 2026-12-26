@@ -753,12 +753,12 @@ pub(crate) fn reduce_extrema(
     } = *dims;
     let out_len = product(op, &[outer, inner])?;
     let mut out = Scratch::<f32>::try_alloc(out_len, budget)?;
-    scoped::chunks_into_n(
+    scoped::reduce_into_n(
         exec,
         [out.as_mut_slice()],
         outer,
         [inner],
-        (CHUNK / inner.max(1)).max(1),
+        (CHUNK / axis_len.saturating_mul(inner).max(1)).max(1),
         |range, [dst]| {
             for (local_o, o) in range.enumerate() {
                 let out_base = local_o * inner;
@@ -1006,7 +1006,7 @@ pub(crate) fn sequence_log_probs_forward(
     }
     check_sequence_targets(op, targets, vocab, ignore_index)?;
     let mut out = Scratch::<f32>::try_alloc(rows, budget)?;
-    scoped::chunks_into_n(
+    scoped::reduce_into_n(
         exec,
         [out.as_mut_slice()],
         rows,

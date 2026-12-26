@@ -1483,6 +1483,65 @@ fn builders() -> Vec<(&'static str, Builder)> {
                 },
             )
         }),
+        // The trainer's default chunk (`DEFAULT_CE_CHUNK`, 1024 x 8192) over
+        // one T of rows.
+        ("linear_ce_default_chunk", |b| {
+            linear_ce_case(
+                b,
+                "linear_ce_default_chunk",
+                T,
+                CeChunk {
+                    rows: 1024,
+                    cols: 8192,
+                },
+            )
+        }),
+        // Strip-height sweep for `fused_ce::STRIP_MIN_ROWS`: one row block of
+        // `r` rows at the default 8192 columns, so strips of `r * 8192 / V` rows.
+        ("sweep_ce_r256", |b| {
+            linear_ce_case(
+                b,
+                "sweep_ce_r256",
+                256,
+                CeChunk {
+                    rows: 256,
+                    cols: 8192,
+                },
+            )
+        }),
+        ("sweep_ce_r384", |b| {
+            linear_ce_case(
+                b,
+                "sweep_ce_r384",
+                384,
+                CeChunk {
+                    rows: 384,
+                    cols: 8192,
+                },
+            )
+        }),
+        ("sweep_ce_r512", |b| {
+            linear_ce_case(
+                b,
+                "sweep_ce_r512",
+                512,
+                CeChunk {
+                    rows: 512,
+                    cols: 8192,
+                },
+            )
+        }),
+        ("sweep_ce_r768", |b| {
+            linear_ce_case(
+                b,
+                "sweep_ce_r768",
+                768,
+                CeChunk {
+                    rows: 768,
+                    cols: 8192,
+                },
+            )
+        }),
         ("linear_ce_whole_vocab", |b| {
             linear_ce_case(
                 b,
