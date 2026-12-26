@@ -548,7 +548,10 @@ mod tests {
         );
 
         let codes: Vec<i32> = std::thread::scope(|scope| {
-            let racers: Vec<_> = (0..8).map(|_| scope.spawn(ojas_engine_init)).collect();
+            // Clippy 1.101 calls this closure redundant, but on the 1.100 MSRV an
+            // `extern "C"` fn item does not implement `FnOnce`.
+            #[allow(clippy::redundant_closure)]
+            let racers: Vec<_> = (0..8).map(|_| scope.spawn(|| ojas_engine_init())).collect();
             racers.into_iter().map(|r| r.join().unwrap()).collect()
         });
         assert_eq!(codes, [0; 8], "racing first calls");
