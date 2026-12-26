@@ -726,3 +726,60 @@ fn save_state_returning_params_matches_read_parameters_and_roundtrips() {
     p.load_state(tmp.path()).unwrap();
     assert_eq!(p.read_parameters().unwrap(), expected);
 }
+
+/// A finite F32 checkpoint value above bf16's largest finite value rounds to
+/// inf when the weights are stored as BF16. The loader refuses it as
+/// `NonFinite` rather than storing an infinite weight; the same file loads
+/// as F32.
+#[test]
+fn f32_checkpoint_value_that_overflows_bf16_is_refused_not_stored_as_inf() {
+    let tmp = TempDir::new("f32_overflow_bf16");
+    let cfg = tiny_qwen3_config(1);
+    // Reuse the BF16 writer for config.json, then overwrite the weights in F32.
+    write_tiny_bf16_hf_dir(tmp.path(), &cfg);
+
+    let budget = Budget::new(64 * 1024 * 1024);
+    let mut store = ParamStore::new();
+    let _model = DenseCausalLm::new(cfg.clone(), 0x0F32_0F32, &budget, &mut store).unwrap();
+    let mut owned: BTreeMap<String, (Vec<u64>, Vec<u8>)> = BTreeMap::new();
+    for param in store.all() {
+        let name = param.name();
+        let host = param.tensor().to_host(&budget).unwrap();
+        let mut vals = host.f32_slice().unwrap().to_vec();
+        if name == "model.layers.0.mlp.up_proj.weight" {
+            vals[3] = f32::MAX;
+        }
+        let shape: Vec<u64> = host.shape().iter().map(|&d| d as u64).collect();
+        owned.insert(name, (shape, encode_f32_as(StDtype::F32, &vals).unwrap()));
+    }
+    let tensors: Vec<TensorOut<'_>> = owned
+        .iter()
+        .map(|(name, (shape, bytes))| TensorOut {
+            name: name.as_str(),
+            dtype: StDtype::F32,
+            shape: shape.as_slice(),
+            data: bytes.as_slice(),
+        })
+        .collect();
+    write_safetensors(&tmp.path().join("model.safetensors"), &tensors, &[]).unwrap();
+
+    let load_budget = Budget::new(128 * 1024 * 1024);
+    let backend = CpuBackend::with_threads(load_budget.clone(), 2).unwrap();
+    let Err(err) =
+        DenseCausalLm::from_hf_dir_with_dtype(tmp.path(), &backend, &load_budget, DType::Bf16)
+    else {
+        panic!("an f32 value that rounds to bf16 inf must be refused");
+    };
+    assert!(
+        matches!(err, ojas_core::OjasError::NonFinite { .. }),
+        "expected NonFinite, got {err:?}"
+    );
+    assert_eq!(
+        load_budget.live_bytes().unwrap(),
+        0,
+        "a refused load leaks no bytes"
+    );
+
+    DenseCausalLm::from_hf_dir_with_dtype(tmp.path(), &backend, &load_budget, DType::F32)
+        .expect("the same file loads as F32");
+}

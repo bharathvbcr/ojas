@@ -8,6 +8,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+use ojas_core::shapes::validate_cu_seqlens;
 use ojas_core::step::AdapterMode;
 use ojas_core::{rope_tables_1d, BackendCore, Budget, DType, OjasError, RopeScaling, Tensor};
 
@@ -260,7 +261,7 @@ impl RotaryEmbedding {
         budget: &Budget,
     ) -> Result<(Tensor, Tensor), OjasError> {
         const OP: &str = "RotaryEmbedding::cos_sin_packed";
-        validate_cu_seqlens(OP, cu_seqlens, None)?;
+        validate_cu_seqlens(OP, cu_seqlens, cu_seqlens.last().map_or(0, |&l| l as usize))?;
         let total_len = *cu_seqlens.last().unwrap() as usize;
         let max_seg = cu_seqlens
             .windows(2)
@@ -1852,7 +1853,7 @@ impl DenseCausalLm {
                         detail: format!("packed forward requires batch 1, got {batch}"),
                     });
                 }
-                validate_cu_seqlens(OP, cu, Some(seq_len))?;
+                validate_cu_seqlens(OP, cu, seq_len)?;
                 rope.cos_sin_packed(cu, exec.backend().budget())?
             }
             None => {
@@ -1974,49 +1975,4 @@ impl DenseCausalLm {
         let logits_2d = exec.reshape(&logits, &[rows, self.config.vocab_size])?;
         exec.cross_entropy(&logits_2d, &targets_1d, ignore_index)
     }
-}
-
-fn validate_cu_seqlens(
-    op: &'static str,
-    cu_seqlens: &[u32],
-    expected_total: Option<usize>,
-) -> Result<(), OjasError> {
-    if cu_seqlens.len() < 2 {
-        return Err(OjasError::Shape {
-            op,
-            detail: format!(
-                "cu_seqlens must have at least 2 entries, got {}",
-                cu_seqlens.len()
-            ),
-        });
-    }
-    if cu_seqlens[0] != 0 {
-        return Err(OjasError::Shape {
-            op,
-            detail: format!("cu_seqlens must start at 0, got {}", cu_seqlens[0]),
-        });
-    }
-    for w in cu_seqlens.windows(2) {
-        if w[1] <= w[0] {
-            return Err(OjasError::Shape {
-                op,
-                detail: format!(
-                    "cu_seqlens must be strictly increasing, found {} then {}",
-                    w[0], w[1]
-                ),
-            });
-        }
-    }
-    if let Some(total) = expected_total {
-        let last = *cu_seqlens.last().unwrap() as usize;
-        if last != total {
-            return Err(OjasError::Shape {
-                op,
-                detail: format!(
-                    "cu_seqlens ends at {last}, which does not match sequence length {total}"
-                ),
-            });
-        }
-    }
-    Ok(())
 }

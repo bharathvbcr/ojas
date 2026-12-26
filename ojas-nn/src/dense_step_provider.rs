@@ -101,6 +101,19 @@ impl PassErr {
     }
 }
 
+/// First flat row index of row `r` in a `[rows, t]` pass, as the `u32` the
+/// gather takes; refused (not wrapped) when the whole pass does not fit `u32`.
+fn row_base(r: usize, t: usize) -> Result<u32, OjasError> {
+    r.checked_mul(t)
+        .and_then(|b| b.checked_add(t))
+        .and_then(|end| u32::try_from(end).ok())
+        .map(|end| end - t as u32)
+        .ok_or_else(|| OjasError::OutOfRange {
+            op: "DenseLmStepProvider::pass",
+            detail: format!("row {r} of width {t} overflows u32 positions"),
+        })
+}
+
 fn core_err(err: OjasError) -> StepError {
     StepError::Backend(err.to_string())
 }
@@ -842,7 +855,7 @@ impl<B: Backend> DenseLmStepProvider<B> {
                 if n == 0 {
                     continue;
                 }
-                let base = (r * t) as u32;
+                let base = row_base(r, t)?;
                 let flat_pos: Vec<u32> = rows.positions.iter().map(|&p| base + p).collect();
                 let pos_t = backend.upload(&Tensor::from_u32(&flat_pos, &[n], &budget)?)?;
                 let tgt_t = backend.upload(&Tensor::from_u32(rows.targets, &[n], &budget)?)?;
@@ -882,13 +895,12 @@ impl<B: Backend> DenseLmStepProvider<B> {
                 }
             }
 
-            let hidden_flat: Vec<u32> = (0..n_rows)
-                .flat_map(|r| {
-                    let (_, hidden_at) = mode.row(r);
-                    let base = (r * t) as u32;
-                    hidden_at.iter().map(move |&p| base + p)
-                })
-                .collect();
+            let mut hidden_flat: Vec<u32> = Vec::new();
+            for r in 0..n_rows {
+                let (_, hidden_at) = mode.row(r);
+                let base = row_base(r, t)?;
+                hidden_flat.extend(hidden_at.iter().map(|&p| base + p));
+            }
             let ext_root: Option<(Var, Tensor)> = if hidden_flat.is_empty() {
                 None
             } else {
@@ -1463,6 +1475,11 @@ impl<B: Backend> StepProvider for DenseLmStepProvider<B> {
             .map_err(core_err)?;
         drop(entries);
         drop(guards);
+        // `Backend::sync` contract: a training loop syncs after its optimizer
+        // calls and before it advances its step counter, so a fault a
+        // deferred-fault backend (wgpu, Metal) holds for this update surfaces
+        // here and the step is not counted.
+        self.backend.sync().map_err(core_err)?;
         self.step = step;
         Ok(())
     }

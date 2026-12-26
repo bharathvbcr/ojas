@@ -936,9 +936,26 @@ fn read_checkpoint_tensor<B: Backend>(
             if !slice.iter().all(|v| v.is_finite()) {
                 return Err(OjasError::NonFinite { op });
             }
+            // The rounded copy is host scratch: charge it before it exists.
+            let bits_bytes = u64::try_from(slice.len())
+                .ok()
+                .and_then(|n| n.checked_mul(2))
+                .ok_or_else(|| OjasError::OutOfRange {
+                    op,
+                    detail: format!("tensor '{name}' bf16 staging size overflows u64"),
+                })?;
+            let staging = budget.try_reserve(bits_bytes)?;
             let bits: Vec<u16> = slice.iter().map(|&v| f32_to_bf16(v)).collect();
             drop(f32_tensor);
-            Tensor::from_bf16_bits(&bits, expected_shape, budget)?
+            // A finite f32 above bf16's largest finite value rounds to inf:
+            // refuse it rather than store a non-finite weight.
+            if !bits.iter().copied().all(bf16_is_finite) {
+                return Err(OjasError::NonFinite { op });
+            }
+            let tensor = Tensor::from_bf16_bits(&bits, expected_shape, budget)?;
+            drop(bits);
+            drop(staging);
+            tensor
         }
         (StDtype::BF16 | StDtype::F16, DType::F32) => {
             let num_elems: u64 = expected_shape
