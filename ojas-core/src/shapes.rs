@@ -1232,7 +1232,7 @@ fn rms_layout(
 }
 
 /// [`crate::BackendModule::rms_norm_forward`]: `input` `[..., dim]` (rank 1 or
-/// more) and `weight` `[dim]`, both `F32`. A non-finite `eps` is
+/// more) and `weight` `[dim]`, both `F32` or both `Bf16`. A non-finite `eps` is
 /// [`OjasError::NonFinite`], checked after the operands and before the
 /// shapes, where every backend checks it today.
 pub fn rms_norm_forward_dims(
@@ -1274,7 +1274,8 @@ pub fn rms_qk_norm_forward_dims(
     Ok((qd, kd))
 }
 
-/// [`crate::BackendModule::rms_qkv_norm_forward`]: validates `q`, `k`, `v` (all F32, rank >= 1),
+/// [`crate::BackendModule::rms_qkv_norm_forward`]: validates `q`, `k`, `v` (each `F32` or `Bf16`,
+/// matching its own weight when given; rank >= 1),
 /// optional `q_weight` (`[dim_q]`), optional `k_weight` (`[dim_k]`), and finite `eps`.
 pub fn rms_qkv_norm_forward_dims(
     q: &Tensor,
@@ -2050,19 +2051,19 @@ pub fn silu_forward_dims(input: &Tensor) -> Result<usize, OjasError> {
     strided_pointwise_unary_dims(SILU_FORWARD, input).map(|d| d.elems)
 }
 
-/// [`crate::BackendFloat::silu_backward`]: `grad_output` shaped like `input`, both `F32` or both `Bf16`.
+/// [`crate::BackendFloat::silu_backward`]: `grad_output` shaped like `input`, all `F32`, all `Bf16` or all `F16`.
 pub fn silu_backward_dims(input: &Tensor, grad_output: &Tensor) -> Result<usize, OjasError> {
     same_shape_pointwise(SILU_BACKWARD, &[input, grad_output])
 }
 
-/// [`crate::BackendModule::swiglu_forward`]: `gate` and `up` of identical shape, both `F32` or both `Bf16`.
+/// [`crate::BackendModule::swiglu_forward`]: `gate` and `up` of identical shape, all `F32`, all `Bf16` or all `F16`.
 /// Returns the element count.
 pub fn swiglu_forward_dims(gate: &Tensor, up: &Tensor) -> Result<usize, OjasError> {
     same_shape_pointwise(SWIGLU_FORWARD, &[gate, up])
 }
 
 /// [`crate::BackendModule::swiglu_backward`]: `gate`, `up`, and `grad_output` of identical shape,
-/// all `F32` or all `Bf16`. Returns the element count.
+/// all `F32`, all `Bf16` or all `F16`. Returns the element count.
 pub fn swiglu_backward_dims(
     gate: &Tensor,
     up: &Tensor,
@@ -2390,7 +2391,7 @@ pub fn gelu_erf_forward_dims(input: &Tensor) -> Result<usize, OjasError> {
 }
 
 /// [`crate::BackendFloat::gelu_erf_backward`]: `grad_output` shaped like `input`,
-/// both `F32` or both `Bf16`. Returns the element count.
+/// all `F32`, all `Bf16` or all `F16`. Returns the element count.
 pub fn gelu_erf_backward_dims(input: &Tensor, grad_output: &Tensor) -> Result<usize, OjasError> {
     same_shape_pointwise(GELU_ERF_BACKWARD, &[input, grad_output])
 }
@@ -2531,7 +2532,7 @@ pub fn relu_forward_dims(input: &Tensor) -> Result<usize, OjasError> {
     strided_pointwise_unary_dims(RELU_FORWARD, input).map(|d| d.elems)
 }
 
-/// [`crate::BackendFloat::relu_backward`]: `grad_output` shaped like `input`, both `F32` or both `Bf16`.
+/// [`crate::BackendFloat::relu_backward`]: `grad_output` shaped like `input`, all `F32`, all `Bf16` or all `F16`.
 pub fn relu_backward_dims(input: &Tensor, grad_output: &Tensor) -> Result<usize, OjasError> {
     same_shape_pointwise(RELU_BACKWARD, &[input, grad_output])
 }
