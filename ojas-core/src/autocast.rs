@@ -2201,9 +2201,11 @@ impl<B: Backend> BackendCore for Autocast<B> {
             return Err(OjasError::Poisoned);
         }
         if mode == AutocastMode::Fp8 {
+            // Native FP8 quantizes through `to_fp8_e4m3_scaled`; emulated FP8
+            // rounds through `cast_fp8_e4m3`. The capability, not the backend
+            // id, decides: a backend that advertises the cast may emulate.
             let supported = self.inner.native_fp8_compute()
-                || (self.inner.id() == BackendId::Cpu
-                    && self.inner.capabilities().supports("cast_fp8_e4m3"));
+                || self.inner.capabilities().supports("cast_fp8_e4m3");
             if !supported {
                 return Err(OjasError::Unsupported {
                     op: "autocast_region",
@@ -11254,7 +11256,11 @@ mod tests {
     fn autocast_region_fp8_fails_closed_without_capability() {
         let budget = Budget::new(1 << 20);
         for id in [BackendId::Metal, BackendId::Wgpu, BackendId::Cuda] {
-            let ac = Autocast::new(Rec::new(budget.clone()).with_backend_id(id));
+            let ac = Autocast::new(
+                Rec::new(budget.clone())
+                    .with_backend_id(id)
+                    .without_fp8_cast_capability(),
+            );
             let err = ac.autocast_region(AutocastMode::Fp8).unwrap_err();
             assert!(
                 matches!(

@@ -712,6 +712,8 @@ impl BackendCore for CpuBackend {
         Ok(out)
     }
 
+    /// No device scaling state on the host: unit scale, `key` ignored. Autocast
+    /// never routes here (`native_fp8_compute()` is `false`).
     fn to_fp8_e4m3_scaled(&self, _key: &str, tensor: &Tensor) -> Result<Tensor, OjasError> {
         self.to_fp8_e4m3(tensor)
     }

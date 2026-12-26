@@ -2116,8 +2116,11 @@ pub trait BackendCore {
     /// `amax` history and finiteness state asynchronously on the device without
     /// host readbacks.
     ///
-    /// Backends without native FP8 compute fail closed with
-    /// [`OjasError::Unsupported`].
+    /// [`crate::Autocast`] calls it only when [`Self::native_fp8_compute`] is
+    /// `true`. The default fails closed with [`OjasError::Unsupported`]. The
+    /// CPU reference keeps no scaling state: it ignores `key` and returns
+    /// [`Self::to_fp8_e4m3`] (unit scale, finite values beyond ±448 saturate),
+    /// which is why it reports `native_fp8_compute() == false`.
     fn to_fp8_e4m3_scaled(&self, key: &str, tensor: &Tensor) -> Result<Tensor, OjasError> {
         let _ = (key, tensor);
         Err(unsupported_op(self.id(), "to_fp8_e4m3_scaled"))
@@ -7788,6 +7791,10 @@ pub(crate) mod tests {
         refused(
             backend.chunked_gdn_backward(gdn, &q, &q, None).map(drop),
             "chunked_gdn_backward",
+        );
+        refused(
+            backend.to_fp8_e4m3_scaled("k", &x).map(drop),
+            "to_fp8_e4m3_scaled",
         );
         refused(backend.swiglu_forward(&x, &x).map(drop), "swiglu_forward");
         refused(

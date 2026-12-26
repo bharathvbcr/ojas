@@ -940,6 +940,17 @@ struct Operand {
 
 /// What a kernel binds for `a`: its elements in place, or a compacted copy.
 fn bind(op: Op, job: &mut Job<'_>, a: &In<'_>) -> Result<View, OjasError> {
+    // `elems` 4-byte words: a narrower dtype (an `Fp8E4M3` matmul operand the
+    // core validators admit for native-FP8 backends, say) is refused, never
+    // read as f32 words past its own bytes.
+    let dtype = a.t.dtype();
+    if dtype.size() != 4 {
+        return Err(OjasError::Dtype {
+            op: op.name(),
+            expected: DType::F32,
+            got: dtype,
+        });
+    }
     let off = a.t.byte_offset();
     if !off.is_multiple_of(4) {
         return Err(shape(
