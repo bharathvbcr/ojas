@@ -1303,6 +1303,14 @@ mod tests {
 
         let cuda = generate_cuda();
         assert!(cuda.contains("qd_gen_raise_range"));
+        assert!(
+            cuda.contains("qd_check_out_bits(0x7fc00000u, fault + 1, code)"),
+            "qd_gen_raise_range must write unmodified code to fault + 1 via qd_check_out_bits"
+        );
+        assert!(
+            !cuda.contains("code | 1u"),
+            "qd_gen_raise_range must not shift or OR code with 1u"
+        );
         assert!(cuda.contains("qd_gen_check_out_f64"));
         assert!(
             !cuda.contains("float chk = (float)sh[0]"),
