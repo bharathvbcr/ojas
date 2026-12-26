@@ -88,6 +88,7 @@ pub use discrimination::{
 };
 pub use isotonic::IsotonicCalibrator;
 pub use json::{Calibrator, SCHEMA_VERSION};
+pub use math::pairwise_sum;
 pub use metrics::{BinningStrategy, CalibrationReport, ReliabilityBin};
 pub use platt::{PlattConfig, PlattScaler};
 pub use prior_shift::{adjust_prior_prob, adjust_prior_probs, PriorShiftReport};
@@ -101,7 +102,7 @@ pub use threshold::{
 pub mod prelude {
     pub use crate::{
         adjust_prior_prob, adjust_prior_probs, confusion_matrix, f1_score, f_beta, mcc,
-        optimize_threshold, pr_auc, pr_curve, precision, recall, roc_auc, roc_curve,
+        optimize_threshold, pairwise_sum, pr_auc, pr_curve, precision, recall, roc_auc, roc_curve,
         threshold_sweep, youden_j, BinningStrategy, CalibrationReport, Calibrator, ConfusionMatrix,
         CostMatrix, DecisionOutcome, DualThresholdMode, DualThresholdObjective,
         DualThresholdPolicy, DualThresholdSolution, DualThresholdSolver, IsotonicCalibrator,

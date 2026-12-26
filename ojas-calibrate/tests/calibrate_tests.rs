@@ -1,8 +1,8 @@
 use ojas_calibrate::{
     adjust_prior_prob, adjust_prior_probs, confusion_matrix, f1_score, f_beta, mcc,
-    optimize_threshold, pr_auc, pr_curve, precision, recall, roc_auc, roc_curve, threshold_sweep,
-    youden_j, BinningStrategy, CalibrationReport, Calibrator, ConfusionMatrix, CostMatrix,
-    DecisionOutcome, DualThresholdMode, DualThresholdObjective, DualThresholdPolicy,
+    optimize_threshold, pairwise_sum, pr_auc, pr_curve, precision, recall, roc_auc, roc_curve,
+    threshold_sweep, youden_j, BinningStrategy, CalibrationReport, Calibrator, ConfusionMatrix,
+    CostMatrix, DecisionOutcome, DualThresholdMode, DualThresholdObjective, DualThresholdPolicy,
     DualThresholdSolver, IsotonicCalibrator, PlattConfig, PlattScaler, PriorShiftReport,
     RiskCoveragePoint, TemperatureConfig, TemperatureScaler, ThresholdObjective, SCHEMA_VERSION,
 };
@@ -1139,4 +1139,291 @@ fn tight_budget_fails_closed_for_discrimination_and_prior_shift() {
         Err(OjasError::CapacityExceeded { .. })
     ));
     assert_eq!(tiny.live_bytes().unwrap(), 0);
+}
+
+#[test]
+fn temperature_scaling_bracketed_fallback_handles_flat_separable_and_boundary_optima() {
+    let budget = Budget::new(1 << 20);
+    let cfg = TemperatureConfig {
+        min_temperature: 0.05,
+        max_temperature: 20.0,
+        ..TemperatureConfig::default()
+    };
+
+    // Separable / single-class multiclass objective where all rows are always right:
+    // NLL decreases monotonically toward the lower bound and goes flat (hess <= damping).
+    let always_right = [
+        6.0, 0.0, 0.0, // gold 0
+        6.5, -0.5, 0.2, // gold 0
+        5.8, 0.1, -0.3, // gold 0
+        7.0, -0.2, 0.0, // gold 0
+    ];
+    let gold_zero = [0usize; 4];
+    let fit_low =
+        TemperatureScaler::fit_multiclass(&always_right, 3, &gold_zero, &cfg, &budget).unwrap();
+    assert!(
+        fit_low.temperature() >= cfg.min_temperature
+            && fit_low.temperature() <= cfg.max_temperature,
+        "fitted temperature {} out of bounds",
+        fit_low.temperature()
+    );
+    // Verify NLL at the fitted temperature is at most 1e-12 (converged into the optimum,
+    // not stalled at T ~ 0.15 with large NLL).
+    let probs_low = fit_low
+        .calibrate_multiclass(&always_right, 3, &budget)
+        .unwrap();
+    let rep_low = CalibrationReport::multiclass(
+        &probs_low,
+        3,
+        &gold_zero,
+        5,
+        BinningStrategy::FixedWidth,
+        &budget,
+    )
+    .unwrap();
+    assert!(
+        rep_low.nll < 1e-12,
+        "expected near-zero NLL on separable split, got {} at T={}",
+        rep_low.nll,
+        fit_low.temperature()
+    );
+
+    // Always-wrong multiclass objective: optimum lies at max_temperature.
+    let always_wrong = [
+        5.0, 0.0, 0.0, // gold 1 (wrong)
+        0.0, 4.0, 1.0, // gold 2 (wrong)
+    ];
+    let wrong_labels = [1usize, 2usize];
+    let fit_high =
+        TemperatureScaler::fit_multiclass(&always_wrong, 3, &wrong_labels, &cfg, &budget).unwrap();
+    assert!(
+        (fit_high.temperature() - cfg.max_temperature).abs() < 1e-9,
+        "expected upper boundary optimum {}, got {}",
+        cfg.max_temperature,
+        fit_high.temperature()
+    );
+
+    // Degenerate bounds: min_temperature == max_temperature returns that exact temperature.
+    let pinned_cfg = TemperatureConfig {
+        min_temperature: 2.5,
+        max_temperature: 2.5,
+        ..TemperatureConfig::default()
+    };
+    let fit_pinned =
+        TemperatureScaler::fit_multiclass(&always_right, 3, &gold_zero, &pinned_cfg, &budget)
+            .unwrap();
+    assert_eq!(fit_pinned.temperature(), 2.5);
+
+    // Low max_iters forces fallback even on a curved interior objective and still finds the optimum.
+    let curved_logits = [
+        5.0, -2.0, -3.0, 4.0, -1.0, -2.0, -2.0, 5.0, -3.0, -1.0, 4.0, -2.0, -3.0, -2.0, 5.0, -2.0,
+        -1.0, 4.0,
+    ];
+    let curved_labels = [0, 1, 1, 2, 2, 2];
+    let full = TemperatureScaler::fit_multiclass(&curved_logits, 3, &curved_labels, &cfg, &budget)
+        .unwrap();
+    let one_iter_cfg = TemperatureConfig {
+        max_iters: 1,
+        ..cfg
+    };
+    let via_fallback = TemperatureScaler::fit_multiclass(
+        &curved_logits,
+        3,
+        &curved_labels,
+        &one_iter_cfg,
+        &budget,
+    )
+    .unwrap();
+    assert!(
+        (full.temperature() - via_fallback.temperature()).abs() < 1e-6,
+        "Newton {} vs fallback {}",
+        full.temperature(),
+        via_fallback.temperature()
+    );
+    assert_eq!(budget.live_bytes().unwrap(), 0);
+}
+
+#[test]
+fn temperature_scaling_ragged_multiclass_matches_uniform_and_fits_span_rows() {
+    let budget = Budget::new(1 << 20);
+    let cfg = TemperatureConfig {
+        min_temperature: 0.05,
+        max_temperature: 20.0,
+        ..TemperatureConfig::default()
+    };
+
+    // Uniform 3-class rows via ragged API must match fit_multiclass bit-for-bit.
+    let uniform_logits = [
+        5.0, -2.0, -3.0, 4.0, -1.0, -2.0, -2.0, 5.0, -3.0, -1.0, 4.0, -2.0,
+    ];
+    let uniform_offsets = [0, 3, 6, 9, 12];
+    let uniform_labels = [0, 1, 1, 2];
+    let fit_u =
+        TemperatureScaler::fit_multiclass(&uniform_logits, 3, &uniform_labels, &cfg, &budget)
+            .unwrap();
+    let fit_r = TemperatureScaler::fit_ragged_multiclass(
+        &uniform_logits,
+        &uniform_offsets,
+        &uniform_labels,
+        &cfg,
+        &budget,
+    )
+    .unwrap();
+    assert_eq!(fit_u.temperature().to_bits(), fit_r.temperature().to_bits());
+
+    // Variable-width span pointer rows (widths 2, 4, 3, 5) with f32 widening parity.
+    let ragged_logits: Vec<f64> = vec![
+        4.0, -1.0, // row 0 (width 2), gold 0
+        -2.0, 5.0, -1.0, 0.5, // row 1 (width 4), gold 2 (misclassified)
+        0.0, -1.0, 3.5, // row 2 (width 3), gold 2
+        -1.0, 2.0, 4.5, -2.0, 0.0, // row 3 (width 5), gold 1 (misclassified)
+    ];
+    let ragged_offsets = [0, 2, 6, 9, 14];
+    let ragged_labels = [0, 2, 2, 1];
+    let fit_span = TemperatureScaler::fit_ragged_multiclass(
+        &ragged_logits,
+        &ragged_offsets,
+        &ragged_labels,
+        &cfg,
+        &budget,
+    )
+    .unwrap();
+    assert!(fit_span.temperature() > 1.0 && fit_span.temperature() < cfg.max_temperature);
+
+    let ragged_f32: Vec<f32> = ragged_logits.iter().map(|&v| v as f32).collect();
+    let fit_span_f32 = TemperatureScaler::fit_ragged_multiclass_f32(
+        &ragged_f32,
+        &ragged_offsets,
+        &ragged_labels,
+        &cfg,
+        &budget,
+    )
+    .unwrap();
+    assert_eq!(
+        fit_span.temperature().to_bits(),
+        fit_span_f32.temperature().to_bits()
+    );
+
+    // Malformed CSR inputs fail closed with expected error variants.
+    assert!(matches!(
+        TemperatureScaler::fit_ragged_multiclass(&[], &[0], &[], &cfg, &budget),
+        Err(OjasError::Shape { .. })
+    ));
+    assert!(matches!(
+        TemperatureScaler::fit_ragged_multiclass(&[1.0, 2.0], &[0], &[0], &cfg, &budget),
+        Err(OjasError::Shape { .. })
+    ));
+    assert!(matches!(
+        TemperatureScaler::fit_ragged_multiclass(&[1.0, 2.0], &[1, 3], &[0], &cfg, &budget),
+        Err(OjasError::Shape { .. })
+    ));
+    assert!(matches!(
+        TemperatureScaler::fit_ragged_multiclass(
+            &[1.0, 2.0, 3.0, 4.0],
+            &[0, 3, 2],
+            &[0, 0],
+            &cfg,
+            &budget
+        ),
+        Err(OjasError::Shape { .. })
+    ));
+    assert!(matches!(
+        TemperatureScaler::fit_ragged_multiclass(&[1.0, 2.0, 3.0], &[0, 2], &[0], &cfg, &budget),
+        Err(OjasError::Shape { .. })
+    ));
+    assert!(matches!(
+        TemperatureScaler::fit_ragged_multiclass(&[1.0], &[0, 1], &[0], &cfg, &budget),
+        Err(OjasError::OutOfRange { .. })
+    ));
+    assert!(matches!(
+        TemperatureScaler::fit_ragged_multiclass(&[1.0, 2.0], &[0, 2], &[2], &cfg, &budget),
+        Err(OjasError::OutOfRange { .. })
+    ));
+    assert!(matches!(
+        TemperatureScaler::fit_ragged_multiclass(&[1.0, f64::NAN], &[0, 2], &[0], &cfg, &budget),
+        Err(OjasError::NonFinite { .. })
+    ));
+    let tiny = Budget::new(8);
+    assert!(matches!(
+        TemperatureScaler::fit_ragged_multiclass(
+            &ragged_logits,
+            &ragged_offsets,
+            &ragged_labels,
+            &cfg,
+            &tiny
+        ),
+        Err(OjasError::CapacityExceeded { .. })
+    ));
+    assert_eq!(tiny.live_bytes().unwrap(), 0);
+    assert_eq!(budget.live_bytes().unwrap(), 0);
+}
+
+#[test]
+fn pairwise_sum_and_fixed_width_right_closed_ece_match_interior_edges() {
+    let budget = Budget::new(1 << 20);
+
+    // Pairwise sum: sequential below 8, 8-lane unrolled up to 128, split at multiple of 8 above 128.
+    assert_eq!(pairwise_sum(&[]), 0.0);
+    assert_eq!(pairwise_sum(&[1.0, 2.0, 3.0]), 6.0);
+    let mut big = vec![1e16];
+    big.extend(std::iter::repeat_n(1.0, 15));
+    assert_eq!(pairwise_sum(&big), 1e16 + 14.0);
+    let long: Vec<f64> = (0..300).map(|i| 1.0 / (1.0 + i as f64)).collect();
+    assert_eq!(
+        pairwise_sum(&long).to_bits(),
+        (pairwise_sum(&long[..144]) + pairwise_sum(&long[144..])).to_bits()
+    );
+
+    // Test all 14 interior edges of 15-bin FixedWidthRightClosed:
+    // Each edge `i * (1.0 / 15.0)` for i = 1..=14 must land in bin `i - 1` (right-closed),
+    // whereas FixedWidth (left-closed) places them in bin `i` (or differs on rounding).
+    let num_bins = 15usize;
+    let step = 1.0 / (num_bins as f64);
+    for i in 1..num_bins {
+        let edge = (i as f64) * step;
+        let report = CalibrationReport::binary(
+            &[edge],
+            &[true],
+            num_bins,
+            BinningStrategy::FixedWidthRightClosed,
+            &budget,
+        )
+        .unwrap();
+        assert_eq!(
+            report.bins[i - 1].count,
+            1,
+            "edge {i}/15 ({edge}) should land in right-closed bin {}",
+            i - 1
+        );
+        assert_eq!(
+            report.bins[i].count, 0,
+            "edge {i}/15 ({edge}) must not land in bin {i}"
+        );
+    }
+
+    // Endpoints 0.0 and 1.0 clamp into bin 0 and bin num_bins - 1 respectively.
+    let endpoints = CalibrationReport::binary(
+        &[0.0, 1.0],
+        &[false, true],
+        num_bins,
+        BinningStrategy::FixedWidthRightClosed,
+        &budget,
+    )
+    .unwrap();
+    assert_eq!(endpoints.bins[0].count, 1);
+    assert_eq!(endpoints.bins[num_bins - 1].count, 1);
+    assert_eq!(endpoints.ece, 0.0);
+
+    // Single-bin edge case works cleanly.
+    let one_bin = CalibrationReport::binary(
+        &[0.0, 0.5, 1.0],
+        &[false, true, true],
+        1,
+        BinningStrategy::FixedWidthRightClosed,
+        &budget,
+    )
+    .unwrap();
+    assert_eq!(one_bin.bins.len(), 1);
+    assert_eq!(one_bin.bins[0].count, 3);
+    assert_eq!(budget.live_bytes().unwrap(), 0);
 }
