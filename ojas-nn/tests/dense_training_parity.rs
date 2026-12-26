@@ -783,3 +783,76 @@ fn f32_checkpoint_value_that_overflows_bf16_is_refused_not_stored_as_inf() {
     DenseCausalLm::from_hf_dir_with_dtype(tmp.path(), &backend, &load_budget, DType::F32)
         .expect("the same file loads as F32");
 }
+
+/// A full fine-tune of a BF16 checkpoint cannot step: AdamW updates f32
+/// parameters only. The provider refuses at construction instead of reporting
+/// f32 storage and failing at the first `adamw_step`, after a whole
+/// accumulation window.
+#[test]
+fn trainable_bf16_parameters_are_refused_at_construction() {
+    let tmp = TempDir::new("trainable_bf16");
+    let cfg = tiny_qwen3_config(1);
+    write_tiny_bf16_hf_dir(tmp.path(), &cfg);
+    let budget = Budget::new(64 * 1024 * 1024);
+    let backend = CpuBackend::with_threads(budget.clone(), 2).unwrap();
+    let (model, store) =
+        DenseCausalLm::from_hf_dir_with_dtype(tmp.path(), &backend, &budget, DType::Bf16).unwrap();
+    let Err(err) = DenseLmStepProvider::new(backend, model, store) else {
+        panic!("trainable BF16 weights must be refused");
+    };
+    assert!(
+        matches!(&err, StepError::Contract(m) if m.contains("model.embed_tokens.weight")),
+        "got {err:?}"
+    );
+}
+
+/// The rows [`StepProvider::batch_rows`] measured under one autocast mode or
+/// CE chunk are not the answer for another: changing either measures again.
+#[test]
+fn changing_autocast_or_ce_chunk_remeasures_row_fits() {
+    let cfg = tiny_qwen3_config(1);
+    let mut p = make_provider(
+        &cfg,
+        Budget::new(128 * 1024 * 1024),
+        ActivationCheckpoint::Off,
+        AutocastMode::Off,
+    );
+    p.set_rebind(Some(Box::new(|_b: &CpuBackend, budget| {
+        CpuBackend::with_threads(budget, 2).expect("cpu rebind")
+    })));
+    p.preflight_dry_run(8, 64 * 1024 * 1024, 0).unwrap();
+    p.set_row_batch(RowBatch::Auto);
+    assert_eq!(p.batch_rows(8, 2).unwrap(), 2);
+    assert_eq!(p.batch_rows(8, 2).unwrap(), 2);
+    assert_eq!(p.row_fits().len(), 1, "an unchanged policy is cached");
+
+    p.set_ce_chunk(CeChunk { rows: 4, cols: 32 });
+    assert_eq!(p.batch_rows(8, 2).unwrap(), 2);
+    assert_eq!(p.row_fits().len(), 2, "a new CE chunk is measured");
+
+    // `CpuBackend` has no bf16 region, so a fresh measurement refuses where a
+    // stale cached limit would answer 2.
+    p.set_autocast(AutocastMode::Bf16);
+    assert!(
+        p.batch_rows(8, 2).is_err(),
+        "a new autocast mode is measured"
+    );
+}
+
+/// The packed RoPE tables are the only bytes built for them, and both are
+/// charged: a budget with room for exactly the two outputs is enough, and each
+/// segment restarts at position 0.
+#[test]
+fn packed_rope_tables_charge_only_their_outputs_and_restart_per_segment() {
+    let table_budget = Budget::new(1 << 20);
+    let rope = ojas_nn::RotaryEmbedding::new(8, 16, 10_000.0, &table_budget).unwrap();
+    let budget = Budget::new(2 * 7 * 8 * 4);
+    let (cos, sin) = rope.cos_sin_packed(&[0, 3, 7], &budget).unwrap();
+    assert_eq!(budget.peak_bytes(), 2 * 7 * 8 * 4);
+    let (c, s) = rope.cos_sin_slice(0, 4, &table_budget).unwrap();
+    for (packed, table) in [(&cos, &c), (&sin, &s)] {
+        let (packed, table) = (packed.f32_slice().unwrap(), table.f32_slice().unwrap());
+        assert_eq!(&packed[..24], &table[..24]);
+        assert_eq!(&packed[24..], table);
+    }
+}

@@ -280,27 +280,20 @@ impl RotaryEmbedding {
         if cu_seqlens.len() == 2 {
             return self.cos_sin_slice(0, total_len, budget);
         }
-        let n = total_len
-            .checked_mul(self.head_dim)
-            .ok_or_else(|| OjasError::OutOfRange {
-                op: OP,
-                detail: format!(
-                    "packed RoPE size {total_len} * {} overflows usize",
-                    self.head_dim
-                ),
-            })?;
         let src_cos = self.cos.f32_slice()?;
         let src_sin = self.sin.f32_slice()?;
-        let mut cos_vals = Vec::with_capacity(n);
-        let mut sin_vals = Vec::with_capacity(n);
-        for w in cu_seqlens.windows(2) {
-            let seg_len = (w[1] - w[0]) as usize;
-            let end = seg_len * self.head_dim;
-            cos_vals.extend_from_slice(&src_cos[..end]);
-            sin_vals.extend_from_slice(&src_sin[..end]);
+        // Filled in place, so no host copy exists outside the budget's charge.
+        let mut cos = Tensor::zeros(&[total_len, self.head_dim], DType::F32, budget)?;
+        let mut sin = Tensor::zeros(&[total_len, self.head_dim], DType::F32, budget)?;
+        for (dst, src) in [
+            (cos.f32_slice_mut()?, src_cos),
+            (sin.f32_slice_mut()?, src_sin),
+        ] {
+            for w in cu_seqlens.windows(2) {
+                let (from, to) = (w[0] as usize * self.head_dim, w[1] as usize * self.head_dim);
+                dst[from..to].copy_from_slice(&src[..to - from]);
+            }
         }
-        let cos = Tensor::from_f32(&cos_vals, &[total_len, self.head_dim], budget)?;
-        let sin = Tensor::from_f32(&sin_vals, &[total_len, self.head_dim], budget)?;
         Ok((cos, sin))
     }
 

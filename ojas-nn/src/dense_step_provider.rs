@@ -209,6 +209,13 @@ impl<B: Backend> DenseLmStepProvider<B> {
             let name = p.name();
             let shape = p.shape();
             if p.requires_grad() {
+                if p.dtype() != DType::F32 {
+                    return Err(contract(format!(
+                        "trainable parameter '{name}' is stored as {:?}; AdamW updates F32 \
+                         parameters only (load F32 weights, or freeze it under LoRA)",
+                        p.dtype()
+                    )));
+                }
                 specs.push(ParamSpec::new(name.clone(), &shape));
                 trainable.push(p.clone());
                 trainable_names.push(name);
@@ -260,13 +267,17 @@ impl<B: Backend> DenseLmStepProvider<B> {
     /// Configure [`AutocastMode`] (for example [`AutocastMode::Bf16`]) for forward
     /// and backward tape passes.
     pub fn with_autocast(mut self, mode: AutocastMode) -> Self {
-        self.autocast = mode;
+        self.set_autocast(mode);
         self
     }
 
-    /// Set the active [`AutocastMode`].
+    /// Set the active [`AutocastMode`], clearing any cached per-width row-batch
+    /// measurements.
     pub fn set_autocast(&mut self, mode: AutocastMode) {
-        self.autocast = mode;
+        if mode != self.autocast {
+            self.autocast = mode;
+            self.row_limits.clear();
+        }
     }
 
     /// Return the active [`AutocastMode`].
@@ -276,7 +287,7 @@ impl<B: Backend> DenseLmStepProvider<B> {
 
     /// Configure [`ActivationCheckpoint`] for transformer blocks.
     pub fn with_activations(mut self, activations: ActivationCheckpoint) -> Self {
-        self.activations = activations;
+        self.set_activations(activations);
         self
     }
 
@@ -296,13 +307,17 @@ impl<B: Backend> DenseLmStepProvider<B> {
 
     /// Configure chunk geometry for fused [`Tape::linear_cross_entropy`].
     pub fn with_ce_chunk(mut self, chunk: CeChunk) -> Self {
-        self.ce_chunk = chunk;
+        self.set_ce_chunk(chunk);
         self
     }
 
-    /// Set chunk geometry for fused [`Tape::linear_cross_entropy`].
+    /// Set chunk geometry for fused [`Tape::linear_cross_entropy`], clearing any
+    /// cached per-width row-batch measurements.
     pub fn set_ce_chunk(&mut self, chunk: CeChunk) {
-        self.ce_chunk = chunk;
+        if chunk != self.ce_chunk {
+            self.ce_chunk = chunk;
+            self.row_limits.clear();
+        }
     }
 
     /// Return the configured [`CeChunk`].
