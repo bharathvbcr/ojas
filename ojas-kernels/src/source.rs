@@ -886,6 +886,49 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn paged_kv_block_wgsl_uses_raise_range_skip_sentinel_and_status_gate() {
+        let src = wgsl_module(WgslModule::PagedKvBlock).unwrap();
+        let body = src
+            .split_once("fn paged_kv_write_f32(")
+            .expect("paged_kv_write_f32 present")
+            .1;
+        assert_eq!(
+            body.matches("raise_range();").count(),
+            6,
+            "all six range guards in paged_kv_block.wgsl must call raise_range()"
+        );
+        assert_eq!(
+            body.matches("if (slot == 0xffffffffu) { return; }").count(),
+            3,
+            "all three paged_kv_write_* kernels must skip 0xffffffffu"
+        );
+        assert_eq!(
+            body.matches("if (idx == 0u) { raise(); }").count(),
+            3,
+            "all three paged_kv_write_* kernels must gate on the status buffer"
+        );
+    }
+
+    #[test]
+    fn paged_kv_block_wgsl_guards_writes_and_uses_raise_range() {
+        let body = PAGED_KV_BLOCK;
+        // All 6 range checks (3 write kernels + 3 in paged_attn_fwd) use raise_range().
+        assert_eq!(body.matches("raise_range();").count(), 6);
+        // All 3 write kernels skip 0xffffffffu and guard on all 7 mask words of pkv_idx1.
+        assert_eq!(
+            body.matches("if (slot == 0xffffffffu) { return; }").count(),
+            3
+        );
+        assert_eq!(
+            body.matches(
+                "pkv_idx1[0] | pkv_idx1[1] | pkv_idx1[2] | pkv_idx1[3] | pkv_idx1[4] | pkv_idx1[5] | pkv_idx1[6]"
+            )
+            .count(),
+            3
+        );
+    }
 }
 
 #[cfg(test)]

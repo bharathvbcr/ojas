@@ -115,8 +115,8 @@ use ojas_core::shapes::{
     rope_half_split_backward_dims, rope_half_split_forward_dims, rope_partial_backward_dims,
     rope_partial_forward_dims, scale_grad_dims, sigmoid_backward_dims, sigmoid_forward_dims,
     silu_backward_dims, silu_forward_dims, swiglu_backward_dims, swiglu_forward_dims,
-    topk_rows_dims, value_residual_blend_backward_dims, value_residual_blend_forward_dims,
-    PartialRopeDims, RmsDims, RopeDims, SdpaDims,
+    topk_rows_dims, validate_paged_kv_attention_indices, value_residual_blend_backward_dims,
+    value_residual_blend_forward_dims, PartialRopeDims, RmsDims, RopeDims, SdpaDims,
 };
 use ojas_core::shapes::{chunked_gdn_backward_dims, chunked_gdn_forward_dims, GdnDims};
 use ojas_core::{
@@ -151,7 +151,7 @@ pub const WGPU_TOPK_MAX_K: usize = 1024;
 /// One fault bit per op, by index. The fault words hold a 224-bit mask
 /// ([`FAULT_OPS`]); `OP_NAMES` may grow to that many, and the build refuses
 /// more.
-const OP_NAMES: [&str; 161] = [
+const OP_NAMES: [&str; 163] = [
     "embedding_forward",
     "embedding_backward",
     "linear_forward",
@@ -313,6 +313,8 @@ const OP_NAMES: [&str; 161] = [
     "sequence_log_probs_forward",
     "sequence_log_probs_backward",
     "linear_quant_forward",
+    "paged_kv_write",
+    "paged_kv_attention_forward",
 ];
 
 const _: () = assert!(
@@ -494,6 +496,8 @@ const SOFTPLUS_B: Op = Op(157);
 const SEQ_LOG_PROBS_F: Op = Op(158);
 const SEQ_LOG_PROBS_B: Op = Op(159);
 const LINEAR_QUANT_F: Op = Op(160);
+const PAGED_KV_WRITE: Op = Op(161);
+const PAGED_KV_ATTN_FWD: Op = Op(162);
 
 const fn k(module: WgslModule, entry: &'static str, slots: &'static [Slot]) -> Kernel {
     Kernel {
@@ -516,9 +520,22 @@ const LINEAR_QUANT_K: Kernel = k(
     "linear_quant_fwd",
     &[R(2), R(3), R(4), R(5), W(6)],
 );
-const PAGED_KV_WRITE_F32_K: Kernel = k(PagedKvBlock, "paged_kv_write_f32", &[R(2), R(5), W(7)]);
-const PAGED_KV_WRITE_BF16_K: Kernel = k(PagedKvBlock, "paged_kv_write_bf16", &[R(2), R(5), W(7)]);
-const PAGED_KV_WRITE_Q8_K: Kernel = k(PagedKvBlock, "paged_kv_write_q8", &[R(2), R(5), W(7)]);
+const LINEAR_QUANT_GEMV_K: Kernel = k(
+    QuantUnified,
+    "linear_quant_gemv",
+    &[R(2), R(3), R(4), R(5), W(6)],
+);
+const PAGED_KV_WRITE_F32_K: Kernel = k(
+    PagedKvBlock,
+    "paged_kv_write_f32",
+    &[R(2), R(5), R(6), W(7)],
+);
+const PAGED_KV_WRITE_BF16_K: Kernel = k(
+    PagedKvBlock,
+    "paged_kv_write_bf16",
+    &[R(2), R(5), R(6), W(7)],
+);
+const PAGED_KV_WRITE_Q8_K: Kernel = k(PagedKvBlock, "paged_kv_write_q8", &[R(2), R(5), R(6), W(7)]);
 const PAGED_ATTN_FWD_K: Kernel = k(
     PagedKvBlock,
     "paged_attn_fwd",
@@ -3484,12 +3501,25 @@ impl WgpuBackend {
         };
         let sb_ref = sb.as_ref().unwrap_or(&pb);
         let bb_ref = bb.as_ref().unwrap_or(&pb);
-        job.dispatch(
-            &LINEAR_QUANT_K,
-            &words,
-            &[&ib, &pb, sb_ref, bb_ref, &raw],
-            self.lanes(total)?,
-        )?;
+        let max_wg = self.ctx.limits().max_compute_workgroups_per_dimension;
+        let gx_tile = dims.rows.div_ceil(32);
+        let gy_tile = m.div_ceil(32);
+        let use_tiled = m > 4 && gx_tile <= max_wg as usize && gy_tile <= max_wg as usize;
+        if use_tiled {
+            job.dispatch(
+                &LINEAR_QUANT_K,
+                &words,
+                &[&ib, &pb, sb_ref, bb_ref, &raw],
+                (u(op, gx_tile)?, u(op, gy_tile)?, 1),
+            )?;
+        } else {
+            job.dispatch(
+                &LINEAR_QUANT_GEMV_K,
+                &words,
+                &[&ib, &pb, sb_ref, bb_ref, &raw],
+                self.groups(total)?,
+            )?;
+        }
         job.commit()?;
         Ok(out)
     }
@@ -5940,6 +5970,14 @@ impl BackendModule for WgpuBackend {
         job.commit()
     }
 
+    /// Write `src` `[N, Hkv, D]` into the pool slots `slot_mapping` names; the
+    /// last token wins a repeated slot, as on the CPU. The slot map is range
+    /// checked and deduplicated on its upload's host copy before anything is
+    /// recorded, so a bad slot is `OutOfRange` from this call even when `src`
+    /// is also non-finite (the CPU, which can scan `src` first, reports
+    /// `NonFinite` there). `src` is scanned on the device into a per-call fault
+    /// word that gates the write, so the pool is unchanged on every error, and
+    /// a non-finite source surfaces as `NonFinite` at the next sync point.
     fn paged_kv_write(
         &self,
         cache_pool: &mut Tensor,
@@ -5949,7 +5987,7 @@ impl BackendModule for WgpuBackend {
         page_dtype: ojas_core::KvPageDType,
     ) -> Result<(), OjasError> {
         self.require_exact("paged_kv_write")?;
-        let op = PAGED_KVW;
+        let op = PAGED_KV_WRITE;
         let dims = ojas_core::shapes::paged_kv_write_dims(
             cache_pool,
             src,
@@ -5967,10 +6005,30 @@ impl BackendModule for WgpuBackend {
                 op: op.name(),
                 detail: "num_blocks * block_size overflows".to_string(),
             })?;
+        let slots = self.ids(op, &mv)?;
+        let masked_slots = resolve_paged_kv_slots(op.name(), slots, total_slots)?;
+        if matches!(page_dtype, ojas_core::KvPageDType::Bf16) {
+            let tok_elems = product(op, &[dims.kv_heads, dims.head_dim])?;
+            if !tok_elems.is_multiple_of(2) {
+                return Err(OjasError::Unsupported {
+                    op: op.name(),
+                    detail: format!(
+                        "wgpu Bf16 paged_kv_write requires even kv_heads * head_dim, got {tok_elems}"
+                    ),
+                });
+            }
+        }
         let cb = exclusive(op, cache_pool)?;
         let mut job = self.job(op);
         let sb = bind(op, &mut job, &sv)?;
-        let mb = bind(op, &mut job, &mv)?;
+        let mb = match masked_slots {
+            Some(ref masked) => View::whole(&job.upload_u32(masked)?),
+            None => bind(op, &mut job, &mv)?,
+        };
+        let status = job.scratch(HOLD_SLOT_BYTES)?;
+        job.local_fault(&status);
+        self.check_finite(op, &mut job, &sb, sv.elems)?;
+        job.global_fault();
         match page_dtype {
             ojas_core::KvPageDType::F32 => {
                 let tok_stride = product(op, &[dims.kv_heads, dims.head_dim])?;
@@ -5979,20 +6037,12 @@ impl BackendModule for WgpuBackend {
                 job.dispatch(
                     &PAGED_KV_WRITE_F32_K,
                     &words,
-                    &[&sb, &mb, &cb],
+                    &[&sb, &mb, &status, &cb],
                     self.lanes(total)?,
                 )?;
             }
             ojas_core::KvPageDType::Bf16 => {
                 let tok_elems = product(op, &[dims.kv_heads, dims.head_dim])?;
-                if !tok_elems.is_multiple_of(2) {
-                    return Err(OjasError::Unsupported {
-                        op: op.name(),
-                        detail: format!(
-                            "wgpu Bf16 paged_kv_write requires even kv_heads * head_dim, got {tok_elems}"
-                        ),
-                    });
-                }
                 let words_per_tok = tok_elems / 2;
                 let total_pairs = product(op, &[dims.num_tokens, words_per_tok])?;
                 let words = [
@@ -6003,7 +6053,7 @@ impl BackendModule for WgpuBackend {
                 job.dispatch(
                     &PAGED_KV_WRITE_BF16_K,
                     &words,
-                    &[&sb, &mb, &cb],
+                    &[&sb, &mb, &status, &cb],
                     self.lanes(total_pairs)?,
                 )?;
             }
@@ -6020,7 +6070,7 @@ impl BackendModule for WgpuBackend {
                 job.dispatch(
                     &PAGED_KV_WRITE_Q8_K,
                     &words,
-                    &[&sb, &mb, &cb],
+                    &[&sb, &mb, &status, &cb],
                     self.lanes(total)?,
                 )?;
             }
@@ -6040,7 +6090,7 @@ impl BackendModule for WgpuBackend {
         window: Option<usize>,
     ) -> Result<Tensor, OjasError> {
         self.require_exact("paged_kv_attention_forward")?;
-        let op = PAGED_ATTN;
+        let op = PAGED_KV_ATTN_FWD;
         let dims = ojas_core::shapes::paged_kv_attention_dims(
             q,
             k_pool,
@@ -6051,12 +6101,22 @@ impl BackendModule for WgpuBackend {
             page_dtype,
             window,
         )?;
+        let head_dim = u(op, dims.head_dim)?;
+        if head_dim > ATTENTION_MAX_HEAD_DIM {
+            return Err(OjasError::UnsupportedHeadDim {
+                head_dim,
+                limit: ATTENTION_MAX_HEAD_DIM,
+            });
+        }
+        let scale = sdpa_scale(head_dim)?;
         let qv = self.placed(op, q)?;
         let kv = self.placed(op, k_pool)?;
         let vv = self.placed(op, v_pool)?;
         let btv = self.placed(op, block_tables)?;
         let slv = self.placed(op, seq_lens)?;
-        let scale = sdpa_scale(u(op, dims.head_dim)?)?;
+        let bt = self.ids(op, &btv)?;
+        let sl = self.ids(op, &slv)?;
+        validate_paged_kv_attention_indices(op.name(), &dims, bt, sl)?;
         let total_rows = product(op, &[dims.batch, dims.tq, dims.heads])?;
         let out_shape = [dims.batch, dims.tq, dims.heads, dims.head_dim];
         let (out, ob) = self.out(op, &out_shape)?;
@@ -6088,7 +6148,7 @@ impl BackendModule for WgpuBackend {
             &PAGED_ATTN_FWD_K,
             &words,
             &[&qb, &kb, &vb, &btb, &slb, &ob],
-            self.lanes(total_rows)?,
+            self.groups(total_rows)?,
         )?;
         job.commit()?;
         Ok(out)
@@ -9274,3 +9334,43 @@ mod wgf;
 
 #[cfg(test)]
 mod wgfadv;
+
+#[cfg(test)]
+mod paged_kv_wgsl_tests {
+    use ojas_kernels::{wgsl_module, WgslModule};
+
+    #[test]
+    fn paged_kv_block_wgsl_validates_with_naga_and_uses_raise_range() {
+        let src = wgsl_module(WgslModule::PagedKvBlock).expect("PagedKvBlock source");
+        let module = wgpu::naga::front::wgsl::parse_str(&src)
+            .unwrap_or_else(|e| panic!("WGSL parse failed:\n{}", e.emit_to_string(&src)));
+        let mut validator = wgpu::naga::valid::Validator::new(
+            wgpu::naga::valid::ValidationFlags::all(),
+            wgpu::naga::valid::Capabilities::all(),
+        );
+        validator
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("WGSL validation failed: {e:?}"));
+
+        // Ensure all required entry points exist.
+        for ep in [
+            "paged_kv_write_f32",
+            "paged_kv_write_bf16",
+            "paged_kv_write_q8",
+            "paged_attn_fwd",
+        ] {
+            assert!(
+                module.entry_points.iter().any(|e| e.name == ep),
+                "missing WGSL entry point {ep}"
+            );
+        }
+
+        // Verify range checks use raise_range() and not raise().
+        let body = &src[src.find("fn paged_kv_write_f32").unwrap()..];
+        assert!(body.contains("raise_range()"));
+        assert!(!body.contains("if (slot >= total_slots) { raise();"));
+        assert!(!body.contains("if (sl < tq) { raise();"));
+        assert!(!body.contains("if (lb >= max_blocks) { raise();"));
+        assert!(!body.contains("if (phys >= num_blocks) { raise();"));
+    }
+}

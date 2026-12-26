@@ -111,7 +111,116 @@ fn dequant_affine_bf16_gs(
     q_out[pair] = (b0 & 0xffffu) | ((b1 & 0xffffu) << 16u);
 }
 
-// Fused quantized linear forward: y[m, o] = sum_k x[m, k] * dequant(W[o, k])
+const Q_GEMV_LANES: u32 = 64u;
+const Q_TILE_M: u32 = 32u;
+const Q_TILE_N: u32 = 32u;
+const Q_TILE_K: u32 = 32u;
+
+var<workgroup> q_red: array<f32, Q_GEMV_LANES>;
+var<workgroup> q_xs: array<f32, 1024>; // 32 x 32
+var<workgroup> q_ws: array<f32, 1024>; // 32 x 32
+
+fn q_wg_sum(lid: u32, x: f32) -> f32 {
+    q_red[lid] = x;
+    workgroupBarrier();
+    for (var s = Q_GEMV_LANES / 2u; s > 0u; s = s / 2u) {
+        if (lid < s) {
+            q_red[lid] = q_red[lid] + q_red[lid + s];
+        }
+        workgroupBarrier();
+    }
+    let res = q_red[0];
+    workgroupBarrier();
+    return res;
+}
+
+fn q_dequant_elem(
+    o: u32,
+    k: u32,
+    cols: u32,
+    wpr: u32,
+    scheme: u32,
+    bits: u32,
+    gs: u32,
+) -> f32 {
+    let w_word_base = o * wpr;
+    if (scheme == 0u) {
+        let per_word = 32u / bits;
+        let mask = (1u << bits) - 1u;
+        let groups = cols / gs;
+        let g = k / gs;
+        let s = q_flush(q_bf16_to_f32(q_ld_bf16_u16(o * groups + g, true)));
+        let b = q_flush(q_bf16_to_f32(q_ld_bf16_u16(o * groups + g, false)));
+        let word = q_packed[w_word_base + (k / per_word)];
+        let lane = k % per_word;
+        let code = f32((word >> (bits * lane)) & mask);
+        let r = q_flush(fma(s, code, b));
+        report(r);
+        let bf = bf16_bits(bitcast<u32>(r));
+        if ((bf & 0x7f80u) == 0x7f80u) { raise(); }
+        return q_bf16_to_f32(bf);
+    } else if (scheme == 1u) {
+        let blk = k >> 8u;
+        let in_blk = k & 255u;
+        let b_word = w_word_base + blk * 36u;
+        let d_u16 = q_read_byte(b_word, 0u) | (q_read_byte(b_word, 1u) << 8u);
+        let dmin_u16 = q_read_byte(b_word, 2u) | (q_read_byte(b_word, 3u) << 8u);
+        let d = q_f16_to_f32(d_u16);
+        let dmin = q_f16_to_f32(dmin_u16);
+        report(d);
+        report(dmin);
+        let grp = in_blk >> 6u;
+        let in_grp = in_blk & 63u;
+        let is_hi = in_grp >= 32u;
+        let l = in_grp & 31u;
+        let j = grp * 2u + select(0u, 1u, is_hi);
+        var sc: u32;
+        var mn: u32;
+        if (j < 4u) {
+            sc = q_read_byte(b_word, 4u + j) & 63u;
+            mn = q_read_byte(b_word, 8u + j) & 63u;
+        } else {
+            sc = (q_read_byte(b_word, 8u + j) & 0x0fu) | ((q_read_byte(b_word, j) >> 6u) << 4u);
+            mn = (q_read_byte(b_word, 8u + j) >> 4u) | ((q_read_byte(b_word, 4u + j) >> 6u) << 4u);
+        }
+        let qb = q_read_byte(b_word, 16u + grp * 32u + l);
+        let nib = select(qb & 0x0fu, qb >> 4u, is_hi);
+        return (d * f32(sc)) * f32(nib) - (dmin * f32(mn));
+    } else if (scheme == 2u) {
+        let blk = k >> 8u;
+        let in_blk = k & 255u;
+        let byte_base = blk * 210u;
+        let d_u16 = q_read_byte(w_word_base, byte_base + 208u)
+            | (q_read_byte(w_word_base, byte_base + 209u) << 8u);
+        let d = q_f16_to_f32(d_u16);
+        report(d);
+        let half = in_blk >> 7u;
+        let in_half = in_blk & 127u;
+        let quarter = in_half >> 5u;
+        let l = in_half & 31u;
+        let ql_base = byte_base + half * 64u;
+        let qh_base = byte_base + 128u + half * 32u;
+        let sc_base = byte_base + 192u + half * 8u;
+        let is_idx = l >> 4u;
+        let ql_byte = q_read_byte(w_word_base, ql_base + l + select(0u, 32u, (quarter & 1u) != 0u));
+        let qh_byte = q_read_byte(w_word_base, qh_base + l);
+        let lo4 = select(ql_byte & 0x0fu, ql_byte >> 4u, quarter >= 2u);
+        let hi2 = (qh_byte >> (quarter * 2u)) & 3u;
+        let q_val = f32(i32(lo4 | (hi2 << 4u)) - 32);
+        let s_val = f32(bitcast<i32>(q_read_byte(w_word_base, sc_base + is_idx + quarter * 2u) << 24u) >> 24u);
+        return d * s_val * q_val;
+    } else {
+        let scale = bitcast<f32>(q_scales[o]);
+        report(scale);
+        let word = q_packed[w_word_base + (k >> 2u)];
+        let byte_u = (word >> ((k & 3u) * 8u)) & 0xffu;
+        let qi = bitcast<i32>(byte_u << 24u) >> 24u;
+        return f32(qi) * scale;
+    }
+}
+
+// Workgroup-reduced quantized linear GEMV for small M (decode, M <= 4).
+// One 64-lane workgroup per (m, o) output element; lanes stride across cols and reduce in workgroup memory.
 // pw(0) = M (input rows)
 // pw(1) = rows (output features)
 // pw(2) = cols (input features)
@@ -120,13 +229,13 @@ fn dequant_affine_bf16_gs(
 // pw(5) = bits (for Affine: 4 or 8)
 // pw(6) = group_size (for Affine: 32, 64, or 128)
 // pw(7) = in_bf16 (0=F32, 1=Bf16)
-@compute @workgroup_size(256)
-fn linear_quant_fwd(
+@compute @workgroup_size(64, 1, 1)
+fn linear_quant_gemv(
     @builtin(workgroup_id) wg: vec3<u32>,
     @builtin(num_workgroups) nwg: vec3<u32>,
     @builtin(local_invocation_index) lid: u32,
 ) {
-    let idx = flat_group(wg, nwg) * 256u + lid;
+    let idx = flat_group(wg, nwg);
     let m_rows = pw(0u);
     let out_rows = pw(1u);
     let total = m_rows * out_rows;
@@ -136,134 +245,110 @@ fn linear_quant_fwd(
     let cols = pw(2u);
     let wpr = pw(3u);
     let scheme = pw(4u);
+    let bits = pw(5u);
+    let gs = pw(6u);
     let in_bf16 = pw(7u);
     let x_base = m * cols;
-    let w_word_base = o * wpr;
 
     var acc = 0.0;
-
-    if (scheme == 0u) {
-        let bits = pw(5u);
-        let gs = pw(6u);
-        let per_word = 32u / bits;
-        let mask = (1u << bits) - 1u;
-        let groups = cols / gs;
-        let wpg = gs / per_word;
-        for (var g = 0u; g < groups; g = g + 1u) {
-            let s = q_flush(q_bf16_to_f32(q_ld_bf16_u16(o * groups + g, true)));
-            let b = q_flush(q_bf16_to_f32(q_ld_bf16_u16(o * groups + g, false)));
-            for (var w = 0u; w < wpg; w = w + 1u) {
-                let word = q_packed[w_word_base + g * wpg + w];
-                for (var lane = 0u; lane < per_word; lane = lane + 1u) {
-                    let code = f32((word >> (bits * lane)) & mask);
-                    let r = q_flush(fma(s, code, b));
-                    report(r);
-                    let bf = bf16_bits(bitcast<u32>(r));
-                    if ((bf & 0x7f80u) == 0x7f80u) { raise(); }
-                    let wv = q_bf16_to_f32(bf);
-                    let k = g * gs + w * per_word + lane;
-                    acc = acc + q_ld_in(x_base + k, in_bf16) * wv;
-                }
-            }
-        }
-    } else if (scheme == 1u) {
-        // GGUF Q4_K: 256 elements / 144 bytes (36 u32 words) per super-block
-        let blocks = cols / 256u;
-        for (var blk = 0u; blk < blocks; blk = blk + 1u) {
-            let b_word = w_word_base + blk * 36u;
-            let d_u16 = q_read_byte(b_word, 0u) | (q_read_byte(b_word, 1u) << 8u);
-            let dmin_u16 = q_read_byte(b_word, 2u) | (q_read_byte(b_word, 3u) << 8u);
-            let d = q_f16_to_f32(d_u16);
-            let dmin = q_f16_to_f32(dmin_u16);
-            report(d);
-            report(dmin);
-            var sc: array<u32, 12>;
-            for (var si = 0u; si < 12u; si = si + 1u) {
-                sc[si] = q_read_byte(b_word, 4u + si);
-            }
-            for (var grp = 0u; grp < 4u; grp = grp + 1u) {
-                let is0 = grp * 2u;
-                let is1 = is0 + 1u;
-                var sc0: u32;
-                var m0: u32;
-                var sc1: u32;
-                var m1: u32;
-                if (is0 < 4u) {
-                    sc0 = sc[is0] & 63u;
-                    m0 = sc[is0 + 4u] & 63u;
-                } else {
-                    sc0 = (sc[is0 + 4u] & 0x0fu) | ((sc[is0 - 4u] >> 6u) << 4u);
-                    m0 = (sc[is0 + 4u] >> 4u) | ((sc[is0] >> 6u) << 4u);
-                }
-                if (is1 < 4u) {
-                    sc1 = sc[is1] & 63u;
-                    m1 = sc[is1 + 4u] & 63u;
-                } else {
-                    sc1 = (sc[is1 + 4u] & 0x0fu) | ((sc[is1 - 4u] >> 6u) << 4u);
-                    m1 = (sc[is1 + 4u] >> 4u) | ((sc[is1] >> 6u) << 4u);
-                }
-                let d1 = d * f32(sc0);
-                let mm1 = dmin * f32(m0);
-                let d2 = d * f32(sc1);
-                let mm2 = dmin * f32(m1);
-                let y_off = blk * 256u + grp * 64u;
-                let q_off = 16u + grp * 32u;
-                for (var l = 0u; l < 32u; l = l + 1u) {
-                    let qb = q_read_byte(b_word, q_off + l);
-                    let w0 = d1 * f32(qb & 0x0fu) - mm1;
-                    let w1 = d2 * f32(qb >> 4u) - mm2;
-                    acc = acc + q_ld_in(x_base + y_off + l, in_bf16) * w0;
-                    acc = acc + q_ld_in(x_base + y_off + 32u + l, in_bf16) * w1;
-                }
-            }
-        }
-    } else if (scheme == 2u) {
-        // GGUF Q6_K: 256 elements / 210 bytes per super-block
-        let blocks = cols / 256u;
-        for (var blk = 0u; blk < blocks; blk = blk + 1u) {
-            let byte_base = blk * 210u;
-            let d_u16 = q_read_byte(w_word_base, byte_base + 208u)
-                | (q_read_byte(w_word_base, byte_base + 209u) << 8u);
-            let d = q_f16_to_f32(d_u16);
-            report(d);
-            for (var n = 0u; n < 2u; n = n + 1u) {
-                let ql_base = byte_base + n * 64u;
-                let qh_base = byte_base + 128u + n * 32u;
-                let sc_base = byte_base + 192u + n * 8u;
-                let y_base = blk * 256u + n * 128u;
-                for (var l = 0u; l < 32u; l = l + 1u) {
-                    let is_idx = l / 16u;
-                    let ql0 = q_read_byte(w_word_base, ql_base + l);
-                    let ql1 = q_read_byte(w_word_base, ql_base + l + 32u);
-                    let qh = q_read_byte(w_word_base, qh_base + l);
-                    let q1 = f32(i32((ql0 & 0x0fu) | ((qh & 3u) << 4u)) - 32);
-                    let q2 = f32(i32((ql1 & 0x0fu) | (((qh >> 2u) & 3u) << 4u)) - 32);
-                    let q3 = f32(i32((ql0 >> 4u) | (((qh >> 4u) & 3u) << 4u)) - 32);
-                    let q4 = f32(i32((ql1 >> 4u) | (((qh >> 6u) & 3u) << 4u)) - 32);
-                    let s0 = f32(bitcast<i32>(q_read_byte(w_word_base, sc_base + is_idx) << 24u) >> 24u);
-                    let s2 = f32(bitcast<i32>(q_read_byte(w_word_base, sc_base + is_idx + 2u) << 24u) >> 24u);
-                    let s4 = f32(bitcast<i32>(q_read_byte(w_word_base, sc_base + is_idx + 4u) << 24u) >> 24u);
-                    let s6 = f32(bitcast<i32>(q_read_byte(w_word_base, sc_base + is_idx + 6u) << 24u) >> 24u);
-                    acc = acc + q_ld_in(x_base + y_base + l, in_bf16) * (d * s0 * q1);
-                    acc = acc + q_ld_in(x_base + y_base + l + 32u, in_bf16) * (d * s2 * q2);
-                    acc = acc + q_ld_in(x_base + y_base + l + 64u, in_bf16) * (d * s4 * q3);
-                    acc = acc + q_ld_in(x_base + y_base + l + 96u, in_bf16) * (d * s6 * q4);
-                }
-            }
-        }
-    } else {
-        // Int8PerChannel: 4 signed i8 codes per u32 word, F32 scale per output row
-        let scale = bitcast<f32>(q_scales[o]);
-        report(scale);
-        for (var k = 0u; k < cols; k = k + 1u) {
-            let word = q_packed[w_word_base + (k >> 2u)];
-            let byte_u = (word >> ((k & 3u) * 8u)) & 0xffu;
-            let qi = bitcast<i32>(byte_u << 24u) >> 24u;
-            let wv = f32(qi) * scale;
-            acc = acc + q_ld_in(x_base + k, in_bf16) * wv;
-        }
+    for (var k = lid; k < cols; k = k + Q_GEMV_LANES) {
+        let wv = q_dequant_elem(o, k, cols, wpr, scheme, bits, gs);
+        acc = acc + q_ld_in(x_base + k, in_bf16) * wv;
     }
 
-    report(acc);
-    q_out[idx] = bitcast<u32>(acc);
+    let sum = q_wg_sum(lid, acc);
+    if (lid == 0u) {
+        report(sum);
+        q_out[idx] = bitcast<u32>(sum);
+    }
+}
+
+// Workgroup-tiled quantized linear GEMM for prefill (M > 4): BM=32, BN=32, BK=32.
+// Workgroup: (16, 16, 1) = 256 threads, each computing a 2x2 output sub-tile.
+// Grid: (ceil(rows / 32), ceil(M / 32), 1).
+// Shared memory: q_xs[32x32] + q_ws[32x32] = 8 KiB (<= 16 KiB WGPU minimum limit).
+@compute @workgroup_size(16, 16, 1)
+fn linear_quant_fwd(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_id) lid3: vec3<u32>,
+    @builtin(local_invocation_index) lid: u32,
+) {
+    let m_rows = pw(0u);
+    let out_rows = pw(1u);
+    let cols = pw(2u);
+    let wpr = pw(3u);
+    let scheme = pw(4u);
+    let bits = pw(5u);
+    let gs = pw(6u);
+    let in_bf16 = pw(7u);
+
+    let o0 = wg.x * Q_TILE_N;
+    let m0 = wg.y * Q_TILE_M;
+    let tx = lid3.x; // 0..15
+    let ty = lid3.y; // 0..15
+
+    var acc00 = 0.0;
+    var acc01 = 0.0;
+    var acc10 = 0.0;
+    var acc11 = 0.0;
+
+    for (var k0 = 0u; k0 < cols; k0 = k0 + Q_TILE_K) {
+        // Cooperatively load 32x32 X tile and dequantize 32x32 W tile (4 elements per thread).
+        for (var step = 0u; step < 4u; step = step + 1u) {
+            let flat = lid + step * 256u;
+            let r = flat >> 5u;
+            let c = flat & 31u;
+            let gk = k0 + c;
+            let gm = m0 + r;
+            if (gm < m_rows && gk < cols) {
+                q_xs[flat] = q_ld_in(gm * cols + gk, in_bf16);
+            } else {
+                q_xs[flat] = 0.0;
+            }
+            let go = o0 + r;
+            if (go < out_rows && gk < cols) {
+                q_ws[flat] = q_dequant_elem(go, gk, cols, wpr, scheme, bits, gs);
+            } else {
+                q_ws[flat] = 0.0;
+            }
+        }
+        workgroupBarrier();
+
+        let x_row0 = ty * 32u;
+        let x_row1 = (ty + 16u) * 32u;
+        let w_row0 = tx * 32u;
+        let w_row1 = (tx + 16u) * 32u;
+        for (var p = 0u; p < Q_TILE_K; p = p + 1u) {
+            let x0 = q_xs[x_row0 + p];
+            let x1 = q_xs[x_row1 + p];
+            let w0 = q_ws[w_row0 + p];
+            let w1 = q_ws[w_row1 + p];
+            acc00 = acc00 + x0 * w0;
+            acc01 = acc01 + x0 * w1;
+            acc10 = acc10 + x1 * w0;
+            acc11 = acc11 + x1 * w1;
+        }
+        workgroupBarrier();
+    }
+
+    let gm0 = m0 + ty;
+    let gm1 = m0 + ty + 16u;
+    let go0 = o0 + tx;
+    let go1 = o0 + tx + 16u;
+    if (gm0 < m_rows && go0 < out_rows) {
+        report(acc00);
+        q_out[gm0 * out_rows + go0] = bitcast<u32>(acc00);
+    }
+    if (gm0 < m_rows && go1 < out_rows) {
+        report(acc01);
+        q_out[gm0 * out_rows + go1] = bitcast<u32>(acc01);
+    }
+    if (gm1 < m_rows && go0 < out_rows) {
+        report(acc10);
+        q_out[gm1 * out_rows + go0] = bitcast<u32>(acc10);
+    }
+    if (gm1 < m_rows && go1 < out_rows) {
+        report(acc11);
+        q_out[gm1 * out_rows + go1] = bitcast<u32>(acc11);
+    }
 }

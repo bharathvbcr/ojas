@@ -5,7 +5,7 @@
 //   3: pkv_k_pool  (read,  array<u32>) - K pool (attn)
 //   4: pkv_v_pool  (read,  array<u32>) - V pool (attn)
 //   5: pkv_idx0    (read,  array<u32>) - slot_mapping [N] (write) or block_tables [B, max_blk] (attn)
-//   6: pkv_idx1    (read,  array<u32>) - seq_lens [B] (attn)
+//   6: pkv_idx1    (read,  array<u32>) - status_in (write) or seq_lens [B] (attn)
 //   7: pkv_pool_rw (rw,    array<u32>) - mutable pool (write)
 //   8: pkv_out     (rw,    array<f32>) - output [B, Tq, H, D] (attn)
 
@@ -29,12 +29,18 @@ fn paged_kv_write_f32(
     let idx = flat_group(wg, nwg) * 256u + lid;
     let total = pw(0u);
     if (idx >= total) { return; }
+    // All seven mask words: the op's bit is in word `index >> 5`.
+    if ((pkv_idx1[0] | pkv_idx1[1] | pkv_idx1[2] | pkv_idx1[3] | pkv_idx1[4] | pkv_idx1[5] | pkv_idx1[6]) != 0u) {
+        if (idx == 0u) { raise(); }
+        return;
+    }
     let tok_stride = pw(1u);
     let total_slots = pw(2u);
     let n = idx / tok_stride;
     let rem = idx % tok_stride;
     let slot = pkv_idx0[n];
-    if (slot >= total_slots) { raise(); return; }
+    if (slot == 0xffffffffu) { return; }
+    if (slot >= total_slots) { raise_range(); return; }
     let v = pkv_src[idx];
     report(v);
     pkv_pool_rw[slot * tok_stride + rem] = bitcast<u32>(v);
@@ -52,12 +58,17 @@ fn paged_kv_write_bf16(
     let idx = flat_group(wg, nwg) * 256u + lid;
     let total_pairs = pw(0u);
     if (idx >= total_pairs) { return; }
+    if ((pkv_idx1[0] | pkv_idx1[1] | pkv_idx1[2] | pkv_idx1[3] | pkv_idx1[4] | pkv_idx1[5] | pkv_idx1[6]) != 0u) {
+        if (idx == 0u) { raise(); }
+        return;
+    }
     let words_per_tok = pw(1u);
     let total_slots = pw(2u);
     let n = idx / words_per_tok;
     let rem = idx % words_per_tok;
     let slot = pkv_idx0[n];
-    if (slot >= total_slots) { raise(); return; }
+    if (slot == 0xffffffffu) { return; }
+    if (slot >= total_slots) { raise_range(); return; }
     let v0 = pkv_src[idx * 2u];
     let v1 = pkv_src[idx * 2u + 1u];
     report(v0);
@@ -81,6 +92,10 @@ fn paged_kv_write_q8(
     let idx = flat_group(wg, nwg) * 256u + lid;
     let total = pw(0u);
     if (idx >= total) { return; }
+    if ((pkv_idx1[0] | pkv_idx1[1] | pkv_idx1[2] | pkv_idx1[3] | pkv_idx1[4] | pkv_idx1[5] | pkv_idx1[6]) != 0u) {
+        if (idx == 0u) { raise(); }
+        return;
+    }
     let hkv = pw(1u);
     let d = pw(2u);
     let last_dim = pw(3u);
@@ -88,7 +103,8 @@ fn paged_kv_write_q8(
     let n = idx / hkv;
     let h = idx % hkv;
     let slot = pkv_idx0[n];
-    if (slot >= total_slots) { raise(); return; }
+    if (slot == 0xffffffffu) { return; }
+    if (slot >= total_slots) { raise_range(); return; }
     let src_base = idx * d;
     let dst_base = (slot * hkv + h) * last_dim;
     var max_abs = 0.0;
@@ -142,30 +158,58 @@ fn pkv_load_elem(is_k: bool, slot: u32, kv_h: u32, k: u32, hkv: u32, d: u32, pag
     }
 }
 
-// pw(0) = B * Tq * H (one thread per query row)
+const PKV_LANES: u32 = 64u;
+const PKV_MAX_D: u32 = 256u;
+
+var<workgroup> pkv_red: array<f32, PKV_LANES>;
+var<workgroup> pkv_u_sl: u32;
+var<workgroup> pkv_u_phys: u32;
+
+fn pkv_wg_sum(lid: u32, x: f32) -> f32 {
+    pkv_red[lid] = x;
+    workgroupBarrier();
+    for (var s = PKV_LANES / 2u; s > 0u; s = s / 2u) {
+        if (lid < s) {
+            pkv_red[lid] = pkv_red[lid] + pkv_red[lid + s];
+        }
+        workgroupBarrier();
+    }
+    let res = pkv_red[0];
+    workgroupBarrier();
+    return res;
+}
+
+// Single-pass online-softmax workgroup-tiled paged attention forward.
+// One 64-lane workgroup per (b, tq, h) query row; Q and output accumulators stay in registers
+// (4 elements per lane for head_dim <= 256) and pkv_out is written once at the end.
+// pw(0) = B * Tq * H (total query rows; 1 workgroup per row)
 // pw(1) = Tq
 // pw(2) = H
 // pw(3) = Hkv
-// pw(4) = D
+// pw(4) = D (<= 256)
 // pw(5) = block_size
 // pw(6) = max_blocks_per_seq
 // pw(7) = num_blocks
 // pw(8) = page_dtype (0=F32, 1=Bf16, 2=Q8)
 // pw(9) = window (0 = no window)
 // pw(10) = bitcast<u32>(scale)
-@compute @workgroup_size(256)
+@compute @workgroup_size(64, 1, 1)
 fn paged_attn_fwd(
     @builtin(workgroup_id) wg: vec3<u32>,
     @builtin(num_workgroups) nwg: vec3<u32>,
     @builtin(local_invocation_index) lid: u32,
 ) {
-    let row = flat_group(wg, nwg) * 256u + lid;
+    let row = flat_group(wg, nwg);
     let total = pw(0u);
     if (row >= total) { return; }
     let tq = pw(1u);
     let heads = pw(2u);
     let hkv = pw(3u);
     let d = pw(4u);
+    if (d > PKV_MAX_D) {
+        if (lid == 0u) { raise(); }
+        return;
+    }
     let block_size = pw(5u);
     let max_blocks = pw(6u);
     let num_blocks = pw(7u);
@@ -180,61 +224,108 @@ fn paged_attn_fwd(
     let group = heads / hkv;
     let kv_h = h / group;
 
-    let sl = pkv_idx1[b];
-    if (sl < tq) { raise(); return; }
+    // Load Q row once into per-lane registers (up to 4 elements per lane for D <= 256),
+    // before the bounds guards, so a bad row cannot hide a non-finite q (NonFinite
+    // outranks OutOfRange; see common.wgsl).
+    let q_off = row * d;
+    let k0 = lid;
+    let k1 = lid + 64u;
+    let k2 = lid + 128u;
+    let k3 = lid + 192u;
+    let q0 = select(0.0, pkv_src[q_off + k0], k0 < d);
+    let q1 = select(0.0, pkv_src[q_off + k1], k1 < d);
+    let q2 = select(0.0, pkv_src[q_off + k2], k2 < d);
+    let q3 = select(0.0, pkv_src[q_off + k3], k3 < d);
+    if (k0 < d) { report(q0); }
+    if (k1 < d) { report(q1); }
+    if (k2 < d) { report(q2); }
+    if (k3 < d) { report(q3); }
+
+    if (lid == 0u) {
+        pkv_u_sl = pkv_idx1[b];
+    }
+    let sl = workgroupUniformLoad(&pkv_u_sl);
+    if (sl < tq) {
+        if (lid == 0u) { raise_range(); }
+        return;
+    }
     let pos = sl - tq + i;
     var start = 0u;
     if (window > 0u && window <= pos) {
         start = pos + 1u - window;
     }
 
-    let q_off = row * d;
-    for (var k = 0u; k < d; k = k + 1u) {
-        report(pkv_src[q_off + k]);
-        pkv_out[q_off + k] = 0.0;
-    }
+    var m_max = -3.40282347e+38;
+    var l_sum = 0.0;
+    var acc0 = 0.0;
+    var acc1 = 0.0;
+    var acc2 = 0.0;
+    var acc3 = 0.0;
 
-    // Pass 1: find max score for numerical stability.
-    var max_score = -3.40282347e+38;
+    // Single pass over keys j in [start, pos] with online softmax.
     for (var j = start; j <= pos; j = j + 1u) {
         let lb = j / block_size;
-        if (lb >= max_blocks) { raise(); return; }
-        let phys = pkv_idx0[b * max_blocks + lb];
-        if (phys >= num_blocks) { raise(); return; }
-        let slot = phys * block_size + (j % block_size);
-        var dot = 0.0;
-        for (var k = 0u; k < d; k = k + 1u) {
-            let kv = pkv_load_elem(true, slot, kv_h, k, hkv, d, page_dtype);
-            dot = dot + pkv_src[q_off + k] * kv;
+        if (lb >= max_blocks) {
+            if (lid == 0u) { raise_range(); }
+            return;
         }
+        if (lid == 0u) {
+            pkv_u_phys = pkv_idx0[b * max_blocks + lb];
+        }
+        let phys = workgroupUniformLoad(&pkv_u_phys);
+        if (phys >= num_blocks) {
+            if (lid == 0u) { raise_range(); }
+            return;
+        }
+        let slot = phys * block_size + (j % block_size);
+
+        var partial_dot = 0.0;
+        if (k0 < d) { partial_dot = partial_dot + q0 * pkv_load_elem(true, slot, kv_h, k0, hkv, d, page_dtype); }
+        if (k1 < d) { partial_dot = partial_dot + q1 * pkv_load_elem(true, slot, kv_h, k1, hkv, d, page_dtype); }
+        if (k2 < d) { partial_dot = partial_dot + q2 * pkv_load_elem(true, slot, kv_h, k2, hkv, d, page_dtype); }
+        if (k3 < d) { partial_dot = partial_dot + q3 * pkv_load_elem(true, slot, kv_h, k3, hkv, d, page_dtype); }
+        let dot = pkv_wg_sum(lid, partial_dot);
         let s = dot * scale;
-        report(s);
-        max_score = max(max_score, s);
+        if (lid == 0u) { report(s); }
+
+        if (s > m_max) {
+            let alpha = select(exp(m_max - s), 0.0, l_sum == 0.0);
+            if (k0 < d) { acc0 = acc0 * alpha + pkv_load_elem(false, slot, kv_h, k0, hkv, d, page_dtype); }
+            if (k1 < d) { acc1 = acc1 * alpha + pkv_load_elem(false, slot, kv_h, k1, hkv, d, page_dtype); }
+            if (k2 < d) { acc2 = acc2 * alpha + pkv_load_elem(false, slot, kv_h, k2, hkv, d, page_dtype); }
+            if (k3 < d) { acc3 = acc3 * alpha + pkv_load_elem(false, slot, kv_h, k3, hkv, d, page_dtype); }
+            l_sum = l_sum * alpha + 1.0;
+            m_max = s;
+        } else {
+            let p = exp(s - m_max);
+            if (k0 < d) { acc0 = acc0 + p * pkv_load_elem(false, slot, kv_h, k0, hkv, d, page_dtype); }
+            if (k1 < d) { acc1 = acc1 + p * pkv_load_elem(false, slot, kv_h, k1, hkv, d, page_dtype); }
+            if (k2 < d) { acc2 = acc2 + p * pkv_load_elem(false, slot, kv_h, k2, hkv, d, page_dtype); }
+            if (k3 < d) { acc3 = acc3 + p * pkv_load_elem(false, slot, kv_h, k3, hkv, d, page_dtype); }
+            l_sum = l_sum + p;
+        }
     }
 
-    // Pass 2: accumulate unnormalized softmax-weighted values directly into pkv_out.
-    var sum_exp = 0.0;
-    for (var j = start; j <= pos; j = j + 1u) {
-        let lb = j / block_size;
-        let phys = pkv_idx0[b * max_blocks + lb];
-        let slot = phys * block_size + (j % block_size);
-        var dot = 0.0;
-        for (var k = 0u; k < d; k = k + 1u) {
-            let kv = pkv_load_elem(true, slot, kv_h, k, hkv, d, page_dtype);
-            dot = dot + pkv_src[q_off + k] * kv;
-        }
-        let p = exp(dot * scale - max_score);
-        sum_exp = sum_exp + p;
-        for (var k = 0u; k < d; k = k + 1u) {
-            let vv = pkv_load_elem(false, slot, kv_h, k, hkv, d, page_dtype);
-            pkv_out[q_off + k] = pkv_out[q_off + k] + p * vv;
-        }
+    if (lid == 0u) { report(l_sum); }
+    let inv_sum = 1.0 / l_sum;
+    if (k0 < d) {
+        let out0 = acc0 * inv_sum;
+        report(out0);
+        pkv_out[q_off + k0] = out0;
     }
-    report(sum_exp);
-    let inv_sum = 1.0 / sum_exp;
-    for (var k = 0u; k < d; k = k + 1u) {
-        let out_v = pkv_out[q_off + k] * inv_sum;
-        report(out_v);
-        pkv_out[q_off + k] = out_v;
+    if (k1 < d) {
+        let out1 = acc1 * inv_sum;
+        report(out1);
+        pkv_out[q_off + k1] = out1;
+    }
+    if (k2 < d) {
+        let out2 = acc2 * inv_sum;
+        report(out2);
+        pkv_out[q_off + k2] = out2;
+    }
+    if (k3 < d) {
+        let out3 = acc3 * inv_sum;
+        report(out3);
+        pkv_out[q_off + k3] = out3;
     }
 }

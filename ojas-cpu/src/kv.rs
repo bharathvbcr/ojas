@@ -1333,37 +1333,7 @@ pub(crate) fn paged_kv_attention_forward(
     let sl_vals = seq_lens.u32_slice()?;
 
     // Validate seq_lens and referenced physical block indices before allocating output.
-    for (b, &sl_u32) in sl_vals.iter().enumerate() {
-        let sl = sl_u32 as usize;
-        if sl < dims.tq {
-            return Err(OjasError::OutOfRange {
-                op,
-                detail: format!("seq_lens[{b}] = {sl} < tq {}", dims.tq),
-            });
-        }
-        let blocks_needed = sl.div_ceil(dims.block_size);
-        if blocks_needed > dims.max_blocks_per_seq {
-            return Err(OjasError::OutOfRange {
-                op,
-                detail: format!(
-                    "seq_lens[{b}] = {sl} needs {blocks_needed} blocks > max_blocks_per_seq {}",
-                    dims.max_blocks_per_seq
-                ),
-            });
-        }
-        for lb in 0..blocks_needed {
-            let phys = bt_vals[b * dims.max_blocks_per_seq + lb] as usize;
-            if phys >= dims.num_blocks {
-                return Err(OjasError::OutOfRange {
-                    op,
-                    detail: format!(
-                        "block_tables[{b}, {lb}] = {phys} >= num_blocks {}",
-                        dims.num_blocks
-                    ),
-                });
-            }
-        }
-    }
+    ojas_core::shapes::validate_paged_kv_attention_indices(op, &dims, bt_vals, sl_vals)?;
 
     let scale = sdpa_scale(
         u32::try_from(dims.head_dim).map_err(|_| OjasError::OutOfRange {
