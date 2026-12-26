@@ -299,7 +299,7 @@ fn weight_block<'w>(
 /// after/base forward and backward), strips of 20 rows were 1.89 and 1.70,
 /// 41 rows 1.04 and 1.32, 62 rows 0.96 and 1.12, 83 rows 0.76 and 0.76,
 /// 125 rows 0.65 and 0.86, and 166 rows (the trainer's 1024 x 8192 chunk)
-/// 0.70 and 0.72 (`bench/results/2026-12-24-cpu-linux-ce-strips`).
+/// 0.65 and 0.67 (`bench/results/2026-12-24-cpu-linux-ce-strips`).
 const STRIP_MIN_ROWS: usize = 80;
 
 /// Rows per strip when [`fused`] can hold every logit tile of a strip across
@@ -782,7 +782,9 @@ mod tests {
     /// Strips change no bit: Exact and portable Fast, one and four threads,
     /// ignored rows and collapsed rows (a target logit hundreds above the
     /// rest), a row count that neither the chunk nor the strip divides. The
-    /// chunk gives 128-row strips, above [`super::STRIP_MIN_ROWS`].
+    /// chunk gives 128-row strips, above [`super::STRIP_MIN_ROWS`]. Where Fast
+    /// is a vendor BLAS (Accelerate on macOS, the `cblas` feature) it must take
+    /// no strips.
     #[test]
     fn strips_match_the_per_pass_tiles_bitwise() {
         let (n, d, v) = (300usize, 128usize, 1024usize);
@@ -822,6 +824,10 @@ mod tests {
         let w = Tensor::from_f32(&w, &[v, d], &ib).unwrap();
         let t = Tensor::from_u32(&targets, &[n], &ib).unwrap();
         for numerics in [Numerics::Exact, Numerics::Fast] {
+            let strips = matches!(
+                ojas_core::GemmProvider::select(numerics, ojas_core::BackendId::Cpu),
+                ojas_core::GemmProvider::CpuReference | ojas_core::GemmProvider::PortableFast
+            );
             for threads in [1usize, 4] {
                 let be = CpuBackend::with_threads(Budget::new(u64::MAX), threads)
                     .unwrap()
@@ -840,8 +846,8 @@ mod tests {
                 let (got, took_on) = run(false);
                 let what = format!("{numerics:?} t{threads}");
                 assert!(
-                    !took_off && took_on,
-                    "{what}: strips taken {took_off} {took_on}"
+                    !took_off && took_on == strips,
+                    "{what}: strips taken {took_off} {took_on}, expected {strips}"
                 );
                 assert_eq!(bits(&got.loss), bits(&want.loss), "{what} loss");
                 assert_eq!(

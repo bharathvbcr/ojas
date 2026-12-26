@@ -43,7 +43,7 @@ the 1-thread rows.
 | `linear_ce_default_chunk` (1024 rows, the trainer's 1024 x 8192 chunk) | 166 | 0.80 / 0.81 | 0.65 / 0.67 |
 | `sweep_ce_r768` | 125 | 0.87 / 0.88 | 0.71 / 0.88 |
 | `sweep_ce_r512` | 83 | 1.03 / 1.01 | 0.89 / 0.92 |
-| `sweep_ce_r384`, `_r256`, `linear_ce` | below 80, not taken | 0.96–1.01 | 0.83–0.96 |
+| `sweep_ce_r384`, `_r256`, `linear_ce` | below 80, not taken | 0.94–1.01 | 0.83–0.96 |
 | `linear_ce_whole_vocab`, `audit_fused_ce_v50304_fast` (one block, unchanged path) | — | 1.00–1.04 | 1.00–1.07 |
 | `mul` (control) | — | 0.97–1.01 | 0.93–0.96 |
 
